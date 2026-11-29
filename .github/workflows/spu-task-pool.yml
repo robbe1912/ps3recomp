@@ -1,0 +1,24 @@
+name: Host SPU task pool
+on:
+  pull_request:
+    paths: ['runtime/spu/spu_task_pool.h', 'runtime/spu/spu_workload.c', 'tests/test_spu_task_pool.c', 'tools/test_spu_task_pool.py', '.github/workflows/spu-task-pool.yml']
+  push:
+    branches: [combined, 'carry/**']
+    paths: ['runtime/spu/spu_task_pool.h', 'runtime/spu/spu_workload.c', 'tests/test_spu_task_pool.c', 'tools/test_spu_task_pool.py', '.github/workflows/spu-task-pool.yml']
+  workflow_dispatch:
+jobs:
+  pool:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - run: python tools/test_spu_task_pool.py
