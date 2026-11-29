@@ -4,8 +4,8 @@ Compiles the production header (libs/spurs/spurs_lane_count.h) with an
 authored harness and asserts the effective lane count for each kind of
 SPURS_LANES value. Checks the wiring in libs/spurs/cellSpurs.c: the override
 comes after the validity check of the value of the game, before the instance
-gets its count, and the log line shows both counts. Rejects one mutant per
-rule.
+gets its count. One-lane instances keep one lane. The log shows both counts.
+Rejects one mutant per rule.
 """
 import os
 from pathlib import Path
@@ -46,7 +46,7 @@ WIRING = [
     ('getenv("SPURS_LANES")', 1),
     ('    if (!nspus || nspus > 6) return CELL_SPURS_CORE_ERROR_INVAL;\n', 1),
     ('    const uint32_t requested_lanes = nspus;\n'
-     '    nspus = spurs_lane_count(nspus, getenv("SPURS_LANES"));\n', 1),
+     '    if (requested_lanes > 1u) nspus = spurs_lane_count(nspus, getenv("SPURS_LANES"));\n', 1),
     ('    si->nspus = (nspus > 0 && nspus <= CELL_SPURS_MAX_SPU) ? nspus : 1;\n', 1),
     ('nSpus=%u requested=%u', 1),
     ('si->prefix, spurs_ea, si->nspus, requested_lanes);', 1),
@@ -64,16 +64,18 @@ HEADER_MUTANTS = [
 ]
 SOURCE_MUTANTS = [
     ('include-lost', '#include "spurs_lane_count.h"   /* SPURS_LANES: optional lane count override */\n', ''),
-    ('override-lost', 'nspus = spurs_lane_count(nspus, getenv("SPURS_LANES"));\n', ''),
+    ('override-lost', 'if (requested_lanes > 1u) nspus = spurs_lane_count(nspus, getenv("SPURS_LANES"));\n', ''),
+    ('one-lane-instance-overridden', 'if (requested_lanes > 1u) nspus', 'nspus'),
+    ('one-lane-guard-at-one', 'if (requested_lanes > 1u) nspus', 'if (requested_lanes >= 1u) nspus'),
     ('override-before-validity-check',
      '    if (!nspus || nspus > 6) return CELL_SPURS_CORE_ERROR_INVAL;\n',
      '    nspus = spurs_lane_count(nspus, getenv("SPURS_LANES"));\n'
      '    if (!nspus || nspus > 6) return CELL_SPURS_CORE_ERROR_INVAL;\n'),
     ('count-written-first',
-     '    nspus = spurs_lane_count(nspus, getenv("SPURS_LANES"));\n'
+     '    if (requested_lanes > 1u) nspus = spurs_lane_count(nspus, getenv("SPURS_LANES"));\n'
      '    si->nspus = (nspus > 0 && nspus <= CELL_SPURS_MAX_SPU) ? nspus : 1;\n',
      '    si->nspus = (nspus > 0 && nspus <= CELL_SPURS_MAX_SPU) ? nspus : 1;\n'
-     '    nspus = spurs_lane_count(nspus, getenv("SPURS_LANES"));\n'),
+     '    if (requested_lanes > 1u) nspus = spurs_lane_count(nspus, getenv("SPURS_LANES"));\n'),
     ('log-without-requested-count', 'nSpus=%u requested=%u', 'nSpus=%u'),
     ('log-prints-count-twice', 'si->prefix, spurs_ea, si->nspus, requested_lanes);',
      'si->prefix, spurs_ea, si->nspus, si->nspus);'),
@@ -127,10 +129,28 @@ def verify_wiring(text):
         found = text.count(needle)
         assert found == times, f'{needle!r}: {found} occurrences, expected {times}'
     invalid = lines.index('    if (!nspus || nspus > 6) return CELL_SPURS_CORE_ERROR_INVAL;')
-    override = lines.index('    nspus = spurs_lane_count(nspus, getenv("SPURS_LANES"));')
+    override = lines.index('    if (requested_lanes > 1u) nspus = spurs_lane_count(nspus, getenv("SPURS_LANES"));')
     stored = lines.index('    si->nspus = (nspus > 0 && nspus <= CELL_SPURS_MAX_SPU) ? nspus : 1;')
     assert invalid < override < stored, (invalid, override, stored)
     assert stored - override == 1, stored - override
+
+
+def verify_selection(source, tag):
+    start = source.index('    const uint32_t requested_lanes = nspus;\n')
+    end = source.index('    si->nspus = ', start)
+    selection = source[start:end].replace('getenv("SPURS_LANES")', 'setting')
+    harness_text = HARNESS.read_text(encoding='utf-8')
+    wrapper = ('static uint32_t select_lanes(uint32_t nspus, const char* setting) {\n'
+               + selection + '    return nspus;\n}\n')
+    harness_text = harness_text.replace('int main(', wrapper + '\nint main(')
+    harness_text = harness_text.replace('printf("%u\\n", spurs_lane_count(', 'printf("%u\\n", select_lanes(')
+    harness = OUT / (tag + '-selection.c')
+    harness.write_text(harness_text, encoding='utf-8')
+    exe, _ = build(HEADER, harness, OUT, tag)
+    assert exe, 'selection harness did not compile'
+    for setting in [None, '', '1', '2', '6', '06', '7', 'invalid']:
+        assert count(exe, setting, 1) == 1, (tag, setting)
+    verify(exe)
 
 
 def main():
@@ -161,6 +181,14 @@ def main():
         return 1
 
     verify_wiring(source_text)
+    verify_selection(source_text, 'production-selection')
+    for name, old, new in SOURCE_MUTANTS[2:4]:
+        try:
+            verify_selection(source_text.replace(old, new), name)
+        except AssertionError as error:
+            assert 'did not compile' not in str(error), error
+        else:
+            raise AssertionError('selection mutant survived: ' + name)
     for name, old, new in SOURCE_MUTANTS:
         assert source_text.count(old) == 1, name
         changed = source_text.replace(old, new)
