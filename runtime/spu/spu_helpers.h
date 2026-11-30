@@ -375,8 +375,106 @@ SPU_SF_HOST_FN u128 spu_cflts(u128 a, int i8) { SPU_SF_HOST_ARITHMETIC u128 r; u
     for(int i=0;i<4;i++){ double v=(double)a._f32[i]*f; if(v>2147483647.0)v=2147483647.0; if(v<-2147483648.0)v=-2147483648.0; r._s32[i]=(int32_t)v; } spu_sf_host_end(env); return r; }
 SPU_SF_HOST_FN u128 spu_cfltu(u128 a, int i8) { SPU_SF_HOST_ARITHMETIC u128 r; uint32_t env=spu_sf_host_begin(); double f=exp2((double)(173-i8));
     for(int i=0;i<4;i++){ double v=(double)a._f32[i]*f; if(v<0)v=0; if(v>4294967295.0)v=4294967295.0; r._u32[i]=(uint32_t)v; } spu_sf_host_end(env); return r; }
+#if SPU_SF_X86_SIMD && (defined(__clang__) || defined(__GNUC__))
+/* The earlier path of csflt, out of line and cold (as spu__fa_slow): the
+ * product in double precision, converted by the host in the environment of
+ * the caller of the scope (spu_sf_host_begin), or of the caller itself
+ * outside a scope. */
+SPU_SF_HOST_FN __attribute__((noinline, cold)) u128 spu__csflt_slow(u128 a, int i8) { SPU_SF_HOST_ARITHMETIC u128 r; uint32_t env=spu_sf_host_begin(); double f=exp2((double)(i8-155));
+    for(int i=0;i<4;i++) r._f32[i]=(float)((double)a._s32[i]*f); spu_sf_host_end(env); return r; }
+/* csflt in a held scope: the product n * 2^k in integers on the four lanes
+ * at once (SSE2), rounded like the host converts it (x86;
+ * scripts/check_spu_csflt.py compares every bit with the earlier path).
+ * csr is the MXCSR of the caller of the scope, the environment that
+ * spu_sf_host_begin switches to; k is a scale of the decoders (i8 in
+ * 0..255, so k is -155..100).
+ *  1. A magnitude below 2^-126 rounds once, from the exact value, to the
+ *     denormal grid of 2^-149. FTZ gives a signed zero, unless the magnitude
+ *     rounded to 24 bits reaches 2^-126.
+ *  2. Else the magnitude rounds to 24 significant bits, by the rounding mode.
+ *  3. A result of 2^128 and above is an infinity with round-to-nearest and
+ *     with a rounding mode away from zero in magnitude, else the largest
+ *     finite single.
+ * The position of the highest set bit of a magnitude is the exponent of its
+ * exact double: cvtdq2pd is exact for every int32 and raises no MXCSR
+ * flag. The fraction of that double holds the 23 bits of m under the
+ * highest set bit, then the dropped bits, at fixed positions. So a fixed
+ * shift of the bits gives the leading 24 bits and the dropped bits,
+ * left-aligned, with half a unit at 0x80. */
+static inline __m128i spu__csflt_lanes(__m128i x, int k, uint32_t csr) {
+    const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi32(1), half = _mm_set1_epi32(0x80);
+    const __m128i sign = _mm_and_si128(x, _mm_set1_epi32((int)0x80000000u));
+    const __m128i mask = _mm_srai_epi32(x, 31);                        /* all ones for a negative word */
+    const __m128i m = _mm_sub_epi32(_mm_xor_si128(x, mask), mask);     /* the magnitude, 2^31 for INT_MIN */
+    const __m128i bits = _mm_castpd_si128(_mm_cvtepi32_pd(m)), bits_high = _mm_castpd_si128(_mm_cvtepi32_pd(_mm_unpackhi_epi64(m, m)));
+    const __m128i exponent = _mm_and_si128(_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(_mm_srli_epi64(bits, 52)), _mm_castsi128_ps(_mm_srli_epi64(bits_high, 52)), 0x88)),
+                                            _mm_set1_epi32(0x7FF)); /* without the sign of a negative lane */
+    const __m128i top = _mm_add_epi32(exponent, _mm_set1_epi32(-1023));   /* the position of the highest set bit, 0 for 0 */
+    /* The fraction of the double holds 52 bits of m under the highest set
+     * bit: first the 23 bits under the leading bit, then the dropped bits,
+     * at fixed positions. q: the four low dwords of the bits moved by 21. */
+    const __m128i q = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(_mm_srli_epi64(bits, 21)), _mm_castsi128_ps(_mm_srli_epi64(bits_high, 21)), 0x88));
+    const __m128i sig = _mm_or_si128(_mm_srli_epi32(q, 8), _mm_set1_epi32(0x800000));   /* the leading 24 bits */
+    const __m128i rem = _mm_and_si128(q, _mm_set1_epi32(0xFF));   /* the dropped bits, left-aligned, half a unit at 0x80 */
+    /* Step 2. A compare gives a mask of all ones: a lane that rounds up
+     * subtracts one. A tie rounds up with an odd value. */
+    const unsigned rc = csr >> 13 & 3u;
+    const __m128i away = _mm_and_si128(_mm_xor_si128(_mm_cmpeq_epi32(sign, _mm_set1_epi32((int)0x80000000u)), _mm_set1_epi32(rc == 2u ? -1 : 0)),
+                                       _mm_set1_epi32(rc == 1u || rc == 2u ? -1 : 0));   /* a directed mode rounds away from zero in magnitude */
+    __m128i increment;
+    if (rc == 0u)
+        increment = _mm_or_si128(_mm_cmpgt_epi32(rem, half), _mm_and_si128(_mm_cmpeq_epi32(rem, half), _mm_cmpeq_epi32(_mm_and_si128(sig, one), one)));
+    else
+        increment = _mm_and_si128(away, _mm_cmpgt_epi32(rem, zero));
+    /* The single: the biased exponent less one, plus the leading 24 bits,
+     * minus one for a lane that rounds up. The sum carries into the exponent. */
+    const __m128i e1 = _mm_add_epi32(top, _mm_set1_epi32(k + 126));
+    __m128i r = _mm_or_si128(sign, _mm_sub_epi32(_mm_add_epi32(_mm_slli_epi32(e1, 23), sig), increment));
+    if (k < -126 || k > 95) {
+        /* e: the biased exponent after the rounding to 24 bits. */
+        const __m128i e = _mm_sub_epi32(_mm_add_epi32(top, _mm_set1_epi32(k + 127)), _mm_cmpeq_epi32(_mm_sub_epi32(sig, increment), _mm_set1_epi32(0x1000000)));
+        if (k < -126) {
+            /* Step 1: the lanes below 2^-126. d: bits dropped to the denormal grid. */
+            const int d = -149 - k;
+            __m128i q;
+            if (d > 0) {
+                q = _mm_sra_epi32(m, _mm_cvtsi32_si128(d));            /* the count is in the low 64 bits */
+                const __m128i rest = _mm_and_si128(m, _mm_set1_epi32((1 << d) - 1)), dhalf = _mm_set1_epi32(1 << (d - 1));
+                const __m128i add = rc == 0u ? _mm_or_si128(_mm_cmpgt_epi32(rest, dhalf), _mm_and_si128(_mm_cmpeq_epi32(rest, dhalf), _mm_cmpeq_epi32(_mm_and_si128(q, one), one)))
+                                             : _mm_and_si128(away, _mm_cmpgt_epi32(rest, zero));
+                q = _mm_sub_epi32(q, add);
+            } else
+                q = _mm_sll_epi32(m, _mm_cvtsi32_si128(-d));
+            const __m128i under = _mm_cmpgt_epi32(one, e);             /* e <= 0: a carry to 2^-126 stays out */
+            const __m128i under_value = csr & 0x8000u ? sign : _mm_or_si128(sign, q);   /* FTZ: a signed zero */
+            r = _mm_or_si128(_mm_and_si128(under, under_value), _mm_andnot_si128(under, r));
+        }
+        if (k > 95) {
+            /* Step 3. */
+            const __m128i over = _mm_cmpgt_epi32(e, _mm_set1_epi32(254));
+            const __m128i inf = _mm_or_si128(away, _mm_set1_epi32(rc == 0u ? -1 : 0));
+            const __m128i over_value = _mm_or_si128(sign, _mm_or_si128(_mm_and_si128(inf, _mm_set1_epi32(0x7F800000)), _mm_andnot_si128(inf, _mm_set1_epi32(0x7F7FFFFF))));
+            r = _mm_or_si128(_mm_and_si128(over, over_value), _mm_andnot_si128(over, r));
+        }
+    }
+    return _mm_andnot_si128(_mm_cmpeq_epi32(x, zero), r);              /* a zero word gives +0 */
+}
+/* The default path of csflt is a held scope (SPU mode in the MXCSR): the
+ * form above, with no MXCSR write, no exp2 and no rounding by the host.
+ * The MXCSR is read first: the read is slow and serial, and it overlaps
+ * the thread-local reads and the lanes. */
+SPU_SF_HOST_FN u128 spu_csflt(u128 a, int i8) { SPU_SF_HOST_ARITHMETIC u128 r;
+    uint32_t csr = _mm_getcsr();
+    if (spu_sf_csr_is_spu(csr) && g_spu_sf_simd_scope && (unsigned)i8 < 256u) {
+        __m128i v = spu__csflt_lanes(_mm_loadu_si128((const __m128i *)a._u32), i8 - 155, g_spu_sf_host_csr);
+        r._u64[0] = (uint64_t)_mm_cvtsi128_si64(v); r._u64[1] = (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)); return r;
+    }
+    return spu__csflt_slow(a, i8);
+}
+#else
 SPU_SF_HOST_FN u128 spu_csflt(u128 a, int i8) { SPU_SF_HOST_ARITHMETIC u128 r; uint32_t env=spu_sf_host_begin(); double f=exp2((double)(i8-155));
     for(int i=0;i<4;i++) r._f32[i]=(float)((double)a._s32[i]*f); spu_sf_host_end(env); return r; }
+#endif
 SPU_SF_HOST_FN u128 spu_cuflt(u128 a, int i8) { SPU_SF_HOST_ARITHMETIC u128 r; uint32_t env=spu_sf_host_begin(); double f=exp2((double)(i8-155));
     for(int i=0;i<4;i++) r._f32[i]=(float)((double)a._u32[i]*f); spu_sf_host_end(env); return r; }
 static inline u128 spu_fm(u128 a, u128 b) { u128 r; if(SPU_FM_FAST(r._u32,a._u32,b._u32)) return r; return spu__fm_rest(a,b); }
