@@ -79,7 +79,7 @@ def main():
         includes = [str(ROOT / 'include'), str(ROOT / 'libs/video')]
         if Path(args.cc).name.lower() in ('clang-cl', 'clang-cl.exe', 'cl', 'cl.exe'):
             command = [args.cc, '/nologo', '/std:c17', *['/I' + path for path in includes], str(src),
-                       '/Fe' + str(exe), '/Fo' + str(out / 'fixture.obj'), 'd3d12.lib', 'dxgi.lib', 'dxguid.lib']
+                       '/Fe' + str(exe), '/Fo' + str(out / 'fixture.obj'), '/link', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib']
         else:
             command = [args.cc, '-std=gnu17', *['-I' + path for path in includes], str(src), '-o', str(exe),
                        '-ld3d12', '-ldxgi', '-ldxguid']
