@@ -635,6 +635,9 @@ if(PS3RECOMP_BUILD_TESTS OR BUILD_TESTING)
     add_test(NAME rsx_triangle_capacity COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_triangle_capacity.py" --cc "${CMAKE_C_COMPILER}")
     set_tests_properties(rsx_triangle_capacity PROPERTIES TIMEOUT 180)
+    add_test(NAME rsx_b8_init_roundtrip COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_rsx_b8_init_roundtrip.py" --cc "${CMAKE_C_COMPILER}")
+    set_tests_properties(rsx_b8_init_roundtrip PROPERTIES TIMEOUT 180)
     add_executable(test_rsx_texture_remap tests/test_rsx_texture_remap.c
         libs/video/rsx_texture_layout.c)
     target_include_directories(test_rsx_texture_remap PRIVATE include libs/video)
@@ -696,6 +699,9 @@ if(PS3RECOMP_BUILD_TESTS OR BUILD_TESTING)
         target_link_libraries(test_rsx_surface_readback_gpu PRIVATE d3d12 dxgi dxguid)
         add_test(NAME rsx_surface_readback_gpu COMMAND test_rsx_surface_readback_gpu)
         set_tests_properties(rsx_surface_readback_gpu PROPERTIES TIMEOUT 45)
+        add_test(NAME rsx_b8_gpu COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_rsx_b8_gpu.py" --cc "${CMAKE_C_COMPILER}")
+        set_tests_properties(rsx_b8_gpu PROPERTIES TIMEOUT 720)
 
         add_executable(test_rsx_depth_alias_gpu tests/rsx_depth_alias_gpu.c)
         target_include_directories(test_rsx_depth_alias_gpu PRIVATE libs/video)

@@ -3678,7 +3678,7 @@ static int off_rt_find(u32 off)
 
 /* Ensure an RT resource exists for this surface; (re)creates the RTV at
  * rt_rtv_heap[i] and the SRV at srv_heap[RT_SRV_BASE+i]. */
-static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
+static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 seed_address, u32 seed_pitch)
 {
     if (!off || !s_d3d.rt_rtv_heap || !s_d3d.srv_heap) return -1;
     if (!w) w = s_d3d.width;
@@ -3744,8 +3744,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
     /* Populate the new RT from guest memory: titles CPU-initialise their
      * render-target buffers (wave fills the height fields with texels of
      * (0,0,0, 1.0f) -- the .w is 'inverse of mass'; from an all-zero GPU
-     * resource the water simulation can never boot). Guest data is
-     * big-endian and tightly packed. */
+     * resource the water simulation can never boot). */
     {
         extern uint8_t* vm_base;
         extern u32 cellGcmResolveOffset(u32);
@@ -3753,7 +3752,11 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
                   (want_fmt == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 16u :
                   (want_fmt == DXGI_FORMAT_R32_FLOAT) ? 4u : 4u;
         u32 pitch = (w * bpp + 255) & ~255u;
-        u32 src = cellGcmResolveOffset(off);
+        int is_b8 = (rsx_fmt & 31u) == 9u;
+        int b8_seed = is_b8 && w && h && seed_address &&
+                      seed_address != 0xFFFFFFFFu && seed_pitch >= w &&
+                      (u64)seed_address + (u64)(h - 1) * seed_pitch + w <= 0x100000000ull;
+        u32 src = is_b8 ? (b8_seed ? seed_address : 0xFFFFFFFFu) : cellGcmResolveOffset(off);
         if (vm_base && src != 0xFFFFFFFFu) {
             D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
             D3D12_RESOURCE_DESC bd = {0};
@@ -3769,9 +3772,16 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
                 if (SUCCEEDED(r->up->lpVtbl->Map(r->up, 0, &nr, &mp)) && mp) {
                     const u8* sp = vm_base + src;
                     for (u32 y = 0; y < h; y++) {
-                        const u8* srow = sp + (u64)y * w * bpp;
+                        const u8* srow = sp + (u64)y * (b8_seed ? seed_pitch : w * bpp);
                         u8* drow = (u8*)mp + (u64)y * pitch;
-                        if (want_fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
+                        if (b8_seed) {
+                            for (u32 x = 0; x < w; x++) {
+                                drow[x*4+0] = srow[x];
+                                drow[x*4+1] = srow[x];
+                                drow[x*4+2] = srow[x];
+                                drow[x*4+3] = 255;
+                            }
+                        } else if (want_fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
                             /* guest A8R8G8B8 (bytes A,R,G,B) -> R,G,B,A */
                             for (u32 x = 0; x < w; x++) {
                                 drow[x*4+0] = srow[x*4+1];
@@ -4514,12 +4524,14 @@ static void render_frame(void)
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
         if (dr->is_vp && dr->rt_off) {
-            int index=off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt);
+            int index=off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt,
+                                 dr->cpu_address[0], dr->cpu_pitch[0]);
             cpu_surface_bind(index,dr,0);
         }
         for (int _m = 0; _m < 3; _m++)
             if (dr->is_vp && dr->rt_mrt[_m])
-                {int index=off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt);cpu_surface_bind(index,dr,(unsigned)_m+1);}
+                {int index=off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt,
+                                      dr->cpu_address[_m+1], dr->cpu_pitch[_m+1]);cpu_surface_bind(index,dr,(unsigned)_m+1);}
     }
 
     /* Per-frame VP textures + guest-FP pipelines: for each VP draw, upload the

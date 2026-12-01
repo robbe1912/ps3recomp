@@ -1,0 +1,667 @@
+/* Authored pitched B8 target -> production seeding spans -> D3D12 WARP
+ * upload -> production readback -> byte comparison with the authored guest
+ * bytes.
+ *
+ * check_rsx_b8_gpu.py copies these production spans verbatim from
+ * libs/video/rsx_d3d12_backend.c into the placeholders below:
+ *   PRODUCTION_FORMAT      rsx_surface_dxgi: RSX surface format -> host format
+ *   PRODUCTION_TARGET      off_rt_get: the target resource and its record
+ *   PRODUCTION_LAYOUT      off_rt_get: bpp, host pitch, guest source, seed gate
+ *   PRODUCTION_PACKING     off_rt_get: guest rows -> mapped upload rows
+ *   PRODUCTION_COPY        off_rt_get: upload footprint and CopyTextureRegion
+ *   PRODUCTION_BARRIER     off_rt_get: COPY_DEST -> PIXEL_SHADER_RESOURCE
+ *   PRODUCTION_TRANSITION  off_rt_transition: state-tracked barrier
+ *
+ * Authored here, outside the spans: the D3D12 device (WARP, debug layer),
+ * the upload buffer, the sentinel clear, the readback copy, vm_base,
+ * cellGcmResolveOffset, the seed inputs and every guard.
+ *
+ * One case:
+ *   1. Author the guest bytes: 65x5 B8 pixels at guest pitch 72. Guards
+ *      surround the rows. A readback area at guest pitch 80 holds 0xEE.
+ *   2. Production target, then a sentinel clear (magenta, blue 0xFF).
+ *   3. Production layout selects the seed. A valid seed creates the guarded
+ *      upload buffer. Production packing writes its rows. Production copy
+ *      uploads them. An invalid seed uploads nothing and the sentinel stays.
+ *   4. Production barrier, production transition to COPY_SOURCE, readback
+ *      copy, production rsx_surface_readback_rows into the guest at pitch 80.
+ *   5. Compare every guest byte with the expected bytes.
+ *
+ * Pitches: host_pitch is the production upload row pitch (4 bytes per pixel,
+ * 256-aligned). readback_pitch is the D3D12 footprint pitch. Guest pitch 72
+ * is the seed source pitch. Guest pitch 80 is the readback destination pitch.
+ * The two guest pitches differ so that the fixture cannot confuse them.
+ *
+ * The D3D12 debug layer is required. A message at severity ERROR or
+ * CORRUPTION fails the case. Every released object must reach refcount 0.
+ *
+ * Limits: the upload buffer is production's bd.Width = pitch*h plus one
+ * trailing 512-byte guard. The production footprint starts at upload offset
+ * 0, so no guard can precede the rows. The sentinel clear, the readback copy
+ * and the RTV before it are fixture plumbing. Production reads a target back
+ * in rsx_cpu_surface.inc with the same rsx_surface_readback_rows call. This
+ * fixture does not test the record-time inputs or target reuse. It cannot
+ * test an accepted source range ending exactly at 4 GiB. It runs no title
+ * and no hardware GPU. */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dxgi1_4.h>
+#include <d3d12.h>
+#include <d3d12sdklayers.h>
+#include "rsx_commands.h" /* u8, u32, u64 of the production spans */
+#include "rsx_surface_readback.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Authored guest B8 target: 65x5 pixels, one byte each, guest pitch 72. The
+ * guest stores one blue byte per pixel (rsx_surface_readback.h). The seven
+ * bytes after each row are guest padding. The readback area at 0x1800 holds
+ * the packed rows at guest pitch 80; its fifteen padding bytes per row stay
+ * 0xEE. */
+#define B8_FORMAT        9u      /* RSX surface format B8 */
+#define B8_W             65u
+#define B8_H             5u
+#define B8_SEED_PITCH    72u     /* guest pitch of the seed rows */
+#define B8_OUT_PITCH     80u     /* guest pitch of the readback rows */
+#define B8_SURFACE_OFF   0x100u  /* raw RSX offset of the target */
+#define LOCAL_BASE       0x1000u /* cellGcmResolveOffset: localAddress */
+#define B8_SRC           (LOCAL_BASE + B8_SURFACE_OFF) /* located seed address */
+#define B8_OUT           0x1800u /* readback destination in guest memory */
+#define GUEST_BYTES      0x2000u
+/* The widest four-byte read ends at byte offset (H-1)*W*4 + (W-1)*4 + 3 = 1299, inside the guard. */
+#define HOST_GUARD_BYTES 512u    /* after the upload rows of pitch*h bytes */
+#define B8_PAST_4GB_ADDRESS 0xFFFFFFFCu /* The pitched rows end past 4 GB. */
+#define SENTINEL_B8      0xff    /* blue of the magenta clear */
+#define PAD_BYTE         0xa5    /* guest seed row padding */
+#define GUARD_BYTE       0x5a    /* guest memory around the authored areas */
+#define MP_FILL          0x3c    /* upload rows before seeding */
+#define HOST_GUARD_BYTE  0xc3    /* upload buffer past the rows */
+#define OUT_FILL         0xee    /* readback area before packing */
+static const float SENTINEL_COLOR[4] = {1.f, 0.f, 1.f, 1.f};
+
+static unsigned char guest[GUEST_BYTES], pristine[GUEST_BYTES], expected_bytes[GUEST_BYTES];
+uint8_t *vm_base = guest;
+u32 cellGcmResolveOffset(u32 offset) { return LOCAL_BASE + offset; }
+
+/* Adapters: the OffRT fields and the s_d3d members that the spans name. */
+typedef struct {
+    ID3D12Resource*       res;
+    ID3D12Resource*       up;
+    u32                   off, w, h;
+    u32                   dxgi;
+    D3D12_RESOURCE_STATES st;
+    int                   used;
+} OffRT;
+static struct {
+    ID3D12Device*              device;
+    ID3D12GraphicsCommandList* cmd_list;
+    OffRT                      off_rt[1];
+} s_d3d;
+
+static ID3D12Debug* debug_layer;
+static IDXGIFactory4* factory;
+static IDXGIAdapter* warp;
+static ID3D12InfoQueue* messages;
+static ID3D12CommandQueue* queue;
+static ID3D12CommandAllocator* allocator;
+static ID3D12Fence* fence;
+static ID3D12DescriptorHeap* rtv_heap;
+static ID3D12Resource* readback_buffer;
+static D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+static UINT64 readback_bytes, fence_value;
+static HANDLE event_handle;
+
+/* Case state. */
+static int seeded, validation_control;
+static unsigned validation_errors, live_objects, host_mismatches, padding_writes, guard_writes;
+static u32 host_pitch, case_seed_address, case_seed_pitch, readback_pitch;
+static char first_validation[256];
+
+static void check(HRESULT result, const char* operation)
+{
+    if (FAILED(result)) {
+        fprintf(stderr, "FAIL D3D12 %s: HRESULT=0x%08lX\n", operation, (unsigned long)result);
+        exit(2);
+    }
+}
+
+static int bytes_are(const unsigned char* p, size_t n, unsigned char v)
+{
+    for (size_t i = 0; i < n; i++) if (p[i] != v) return 0;
+    return 1;
+}
+
+static size_t first_difference(const unsigned char* a, const unsigned char* b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) if (a[i] != b[i]) return i;
+    return n;
+}
+
+/* Release one COM object. The refcount must reach 0. */
+#define RELEASE(obj) do { if (obj) { ULONG left_ = (obj)->lpVtbl->Release(obj); \
+    if (left_) { fprintf(stderr, "FAIL live object %s: refcount %lu\n", #obj, (unsigned long)left_); live_objects++; } } \
+    (obj) = NULL; } while (0)
+
+/* Every debug layer message is printed. ERROR and CORRUPTION count as failures. */
+static void drain_validation(const char* what)
+{
+    validation_errors = 0; first_validation[0] = 0;
+    if (!messages) return;
+    UINT64 count = messages->lpVtbl->GetNumStoredMessages(messages);
+    for (UINT64 i = 0; i < count; ++i) {
+        SIZE_T size = 0;
+        check(messages->lpVtbl->GetMessage(messages, i, NULL, &size), "validation message size");
+        D3D12_MESSAGE* message = (D3D12_MESSAGE*)malloc(size);
+        if (!message) { fprintf(stderr, "FAIL allocation\n"); exit(2); }
+        check(messages->lpVtbl->GetMessage(messages, i, message, &size), "validation message");
+        fprintf(stderr, "D3D12 %s: severity=%d %s\n", what, (int)message->Severity,
+                message->pDescription ? message->pDescription : "");
+        if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) {
+            if (!validation_errors)
+                snprintf(first_validation, sizeof first_validation, "%.200s",
+                         message->pDescription ? message->pDescription : "");
+            validation_errors++;
+        }
+        free(message);
+    }
+    messages->lpVtbl->ClearStoredMessages(messages);
+}
+
+static void submit_and_wait(void)
+{
+    ID3D12CommandList* commands[1];
+    commands[0] = (ID3D12CommandList*)s_d3d.cmd_list;
+    check(s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list), "close");
+    queue->lpVtbl->ExecuteCommandLists(queue, 1, commands);
+    check(queue->lpVtbl->Signal(queue, fence, ++fence_value), "signal");
+    if (fence->lpVtbl->GetCompletedValue(fence) < fence_value) {
+        check(fence->lpVtbl->SetEventOnCompletion(fence, fence_value, event_handle), "fence event");
+        if (WaitForSingleObject(event_handle, 30000) != WAIT_OBJECT_0) {
+            fprintf(stderr, "FAIL GPU fence deadline\n");
+            exit(3);
+        }
+    }
+}
+
+static void reset_list(void)
+{
+    check(allocator->lpVtbl->Reset(allocator), "allocator reset");
+    check(s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, allocator, NULL), "list reset");
+}
+
+@PRODUCTION_FORMAT@
+
+@PRODUCTION_TRANSITION@
+
+/* The production target. Returns -1 as off_rt_get does when creation fails. */
+static int create_target(u32 slot, u32 off, u32 w, u32 h, DXGI_FORMAT want_fmt)
+{
+@PRODUCTION_TARGET@
+    return 0;
+}
+
+/* Fixture plumbing: an RTV and a magenta clear, so that an uploaded pixel
+ * and a skipped pixel differ. The RTV call is the one off_rt_get makes. */
+static void clear_target(void)
+{
+    D3D12_CPU_DESCRIPTOR_HANDLE rh;
+    rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(rtv_heap, &rh);
+    s_d3d.device->lpVtbl->CreateRenderTargetView(s_d3d.device, s_d3d.off_rt[0].res, NULL, rh);
+    off_rt_transition(0, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    s_d3d.cmd_list->lpVtbl->ClearRenderTargetView(s_d3d.cmd_list, rh, SENTINEL_COLOR, 0, NULL);
+    off_rt_transition(0, D3D12_RESOURCE_STATE_COPY_DEST);
+}
+
+/* The upload buffer off_rt_get creates (bd.Width = pitch*h, GENERIC_READ,
+ * row major) plus the trailing guard. */
+static void create_guarded_upload(OffRT* r, u32 pitch, u32 h)
+{
+    D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd = {0};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = (u64)pitch * h + HOST_GUARD_BYTES;
+    bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    check(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hu, D3D12_HEAP_FLAG_NONE, &bd,
+          D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&r->up), "upload buffer");
+}
+
+static void copy_upload(u32 slot, DXGI_FORMAT want_fmt, u32 w, u32 h, u32 pitch)
+{
+    OffRT* r = &s_d3d.off_rt[slot];
+@PRODUCTION_COPY@
+}
+
+static void promote(u32 slot)
+{
+    OffRT* r = &s_d3d.off_rt[slot];
+    {
+@PRODUCTION_BARRIER@
+    }
+}
+
+/* Seeded upload rows while mapped: every pixel is (b, b, b, 255) with the
+ * authored guest byte b, the row padding is still MP_FILL and the trailing
+ * guard is still HOST_GUARD_BYTE. */
+static void audit_seeded_rows(const void* mp, u32 pitch, u32 w, u32 h)
+{
+    const unsigned char* rows = (const unsigned char*)mp;
+    for (u32 y = 0; y < h; y++) {
+        if (!bytes_are(rows + (size_t)y * pitch + w * 4, pitch - w * 4, MP_FILL)) padding_writes++;
+        for (u32 x = 0; x < w; x++) {
+            unsigned char b = pristine[case_seed_address + (size_t)y * case_seed_pitch + x];
+            const unsigned char* px = rows + (size_t)y * pitch + x * 4;
+            if (px[0] == b && px[1] == b && px[2] == b && px[3] == 255) continue;
+            host_mismatches++;
+        }
+    }
+    if (!bytes_are(rows + (size_t)pitch * h, HOST_GUARD_BYTES, HOST_GUARD_BYTE)) guard_writes++;
+}
+
+static void author_guest(void)
+{
+    memset(guest, GUARD_BYTE, sizeof guest);
+    for (u32 y = 0; y < B8_H; y++) {
+        unsigned char* row = guest + B8_SRC + y * B8_SEED_PITCH;
+        memset(row, PAD_BYTE, B8_SEED_PITCH);
+        for (u32 x = 0; x < B8_W; x++) row[x] = (unsigned char)(1 + y * B8_W + x);
+    }
+    for (u32 y = 0; y < B8_H; y++)
+        memset(guest + B8_OUT + y * B8_OUT_PITCH, OUT_FILL, B8_OUT_PITCH);
+    memcpy(pristine, guest, sizeof guest);
+}
+
+/* The guest after a correct case: the authored bytes, with the readback
+ * pixels set to the authored byte (seeded) or to the sentinel (gate). */
+static void build_expected(int expect_seeded)
+{
+    memcpy(expected_bytes, pristine, sizeof expected_bytes);
+    for (u32 y = 0; y < B8_H; y++) for (u32 x = 0; x < B8_W; x++)
+        expected_bytes[B8_OUT + y * B8_OUT_PITCH + x] = expect_seeded ?
+            pristine[case_seed_address + (size_t)y * case_seed_pitch + x] : SENTINEL_B8;
+}
+
+/* Where a wrong readback byte came from. Four-byte seeding delivers guest
+ * byte y*W*4 + x*4 + 3 for pixel (x,y) where the B8 blue byte is y*pitch + x. */
+static const char* origin(unsigned got, u32 x, u32 y)
+{
+    static char text[112];
+    u64 four = (u64)y * B8_W * 4 + (u64)x * 4 + 3;
+    if (got == OUT_FILL) return "unwritten destination byte";
+    if (got == SENTINEL_B8) return "sentinel clear: the pixel was never uploaded";
+    if (got == MP_FILL) return "upload row padding byte";
+    if (got == PAD_BYTE) return "guest row padding byte";
+    if (got == GUARD_BYTE) return "guest guard byte";
+    for (size_t i = 0; i < GUEST_BYTES; i++) if (pristine[i] == got) {
+        snprintf(text, sizeof text, "guest byte at surface%+lld%s", (long long)i - (long long)B8_SRC,
+                 i - B8_SRC == four ? " (the four-byte A8R8G8B8 position for this pixel)" : "");
+        return text;
+    }
+    return "unknown byte";
+}
+
+typedef int (*seed_fn)(u32 slot, u32 off, u32 w, u32 h, u32 rsx_fmt, u32 seed_address, u32 seed_pitch);
+typedef void (*pack_fn)(void* mp, u32 pitch, u32 w, u32 h, u32 seed_address, u32 seed_pitch);
+
+/* The production seeding with the authored guarded upload buffer: the
+ * production layout selects the seed, production packing writes the rows,
+ * production copy uploads them, the production barrier promotes the target.
+ * A seed the layout rejects uploads nothing. */
+static int seed_production(u32 slot, u32 off, u32 w, u32 h, u32 rsx_fmt, u32 seed_address, u32 seed_pitch)
+{
+    DXGI_FORMAT want_fmt = rsx_surface_dxgi(rsx_fmt);
+    if (create_target(slot, off, w, h, want_fmt)) return -1;
+    OffRT* r = &s_d3d.off_rt[slot];
+    clear_target();
+@PRODUCTION_LAYOUT@
+    host_pitch = pitch;
+    if (vm_base && src != 0xFFFFFFFFu) {
+        create_guarded_upload(r, pitch, h);
+        void* mp = NULL; D3D12_RANGE nr = {0,0};
+        check(r->up->lpVtbl->Map(r->up, 0, &nr, &mp), "map upload");
+        if (!mp) { fprintf(stderr, "FAIL upload map returned NULL\n"); exit(2); }
+        memset(mp, MP_FILL, (size_t)pitch * h);
+        memset((u8*)mp + (size_t)pitch * h, HOST_GUARD_BYTE, HOST_GUARD_BYTES);
+@PRODUCTION_PACKING@
+        audit_seeded_rows(mp, pitch, w, h);
+        r->up->lpVtbl->Unmap(r->up, 0, NULL);
+        copy_upload(slot, want_fmt, w, h, pitch);
+        seeded = 1;
+    }
+    promote(slot);
+    return 0;
+}
+
+/* Authored variants: the production target, copy, barrier and the authored
+ * guarded upload, with an authored packer instead of the production packing. */
+static void authored_upload(u32 slot, DXGI_FORMAT want_fmt, u32 w, u32 h, u32 pitch,
+                            pack_fn pack, u32 seed_address, u32 seed_pitch)
+{
+    OffRT* r = &s_d3d.off_rt[slot];
+    create_guarded_upload(r, pitch, h);
+    void* mp = NULL; D3D12_RANGE nr = {0,0};
+    check(r->up->lpVtbl->Map(r->up, 0, &nr, &mp), "map upload");
+    if (!mp) { fprintf(stderr, "FAIL upload map returned NULL\n"); exit(2); }
+    memset(mp, MP_FILL, (size_t)pitch * h);
+    memset((u8*)mp + (size_t)pitch * h, HOST_GUARD_BYTE, HOST_GUARD_BYTES);
+    pack(mp, pitch, w, h, seed_address, seed_pitch);
+    audit_seeded_rows(mp, pitch, w, h);
+    r->up->lpVtbl->Unmap(r->up, 0, NULL);
+    copy_upload(slot, want_fmt, w, h, pitch);
+    seeded = 1;
+}
+
+/* Authored reference, not production: the intended contract. B8 seeds from
+ * seed_address at seed_pitch, one guest byte b per pixel as host RGBA
+ * (b, b, b, 255). No seed when the draw record has no address or no usable
+ * pitch, or when the rows end past the 32-bit guest space. */
+static void pack_reference(void* mp, u32 pitch, u32 w, u32 h, u32 seed_address, u32 seed_pitch)
+{
+    for (u32 y = 0; y < h; y++) {
+        const u8* srow = vm_base + seed_address + (u64)y * seed_pitch;
+        u8* drow = (u8*)mp + (u64)y * pitch;
+        for (u32 x = 0; x < w; x++) {
+            u8 value = srow[x];
+            drow[x*4+0] = value; drow[x*4+1] = value; drow[x*4+2] = value; drow[x*4+3] = 255;
+        }
+    }
+}
+
+/* Authored model of the four-byte seeding at fork da87e68: four guest bytes
+ * per pixel at a tight w*4 stride, A,R,G,B -> R,G,B,A, from the surface
+ * offset, with no seed gate. The runner requires the round trip to expose it. */
+static void pack_argb4(void* mp, u32 pitch, u32 w, u32 h, u32 seed_address, u32 seed_pitch)
+{
+    (void)seed_address; (void)seed_pitch;
+    const u8* sp = vm_base + cellGcmResolveOffset(B8_SURFACE_OFF);
+    for (u32 y = 0; y < h; y++) {
+        const u8* srow = sp + (u64)y * w * 4;
+        u8* drow = (u8*)mp + (u64)y * pitch;
+        for (u32 x = 0; x < w; x++) {
+            drow[x*4+0] = srow[x*4+1]; drow[x*4+1] = srow[x*4+2];
+            drow[x*4+2] = srow[x*4+3]; drow[x*4+3] = srow[x*4+0];
+        }
+    }
+}
+
+static int seed_reference(u32 slot, u32 off, u32 w, u32 h, u32 rsx_fmt, u32 seed_address, u32 seed_pitch)
+{
+    DXGI_FORMAT want_fmt = rsx_surface_dxgi(rsx_fmt);
+    u32 pitch = (w * 4 + 255) & ~255u;
+    if (want_fmt != DXGI_FORMAT_R8G8B8A8_UNORM || create_target(slot, off, w, h, want_fmt)) return -1;
+    clear_target();
+    host_pitch = pitch;
+    if (seed_address && seed_address != 0xFFFFFFFFu && seed_pitch >= w &&
+        (u64)seed_address + (u64)(h - 1) * seed_pitch + w <= 0x100000000ull)
+        authored_upload(slot, want_fmt, w, h, pitch, pack_reference, seed_address, seed_pitch);
+    promote(slot);
+    return 0;
+}
+
+static int seed_argb4(u32 slot, u32 off, u32 w, u32 h, u32 rsx_fmt, u32 seed_address, u32 seed_pitch)
+{
+    (void)seed_address; (void)seed_pitch;
+    DXGI_FORMAT want_fmt = rsx_surface_dxgi(rsx_fmt);
+    u32 pitch = (w * 4 + 255) & ~255u;
+    if (want_fmt != DXGI_FORMAT_R8G8B8A8_UNORM || create_target(slot, off, w, h, want_fmt)) return -1;
+    clear_target();
+    host_pitch = pitch;
+    authored_upload(slot, want_fmt, w, h, pitch, pack_argb4, seed_address, seed_pitch);
+    promote(slot);
+    return 0;
+}
+
+/* Fixture plumbing: the D3D12 footprint of the target and a readback copy
+ * into a READBACK heap buffer. */
+static void record_readback(void)
+{
+    OffRT* r = &s_d3d.off_rt[0];
+    D3D12_RESOURCE_DESC td;
+    r->res->lpVtbl->GetDesc(r->res, &td);
+    D3D12_HEAP_PROPERTIES hr = {0}; hr.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC bd = {0};
+    memset(&footprint, 0, sizeof footprint); readback_bytes = 0;
+    s_d3d.device->lpVtbl->GetCopyableFootprints(s_d3d.device, &td, 0, 1, 0, &footprint, NULL, NULL, &readback_bytes);
+    if (footprint.Footprint.Format != td.Format || footprint.Footprint.Width != B8_W ||
+        footprint.Footprint.Height != B8_H || footprint.Footprint.Depth != 1) {
+        fprintf(stderr, "FAIL D3D12 footprint does not describe the target\n");
+        exit(2);
+    }
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = readback_bytes;
+    bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    check(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hr, D3D12_HEAP_FLAG_NONE, &bd,
+          D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&readback_buffer), "readback buffer");
+    D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
+    src.pResource = r->res; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.pResource = readback_buffer; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = footprint;
+    s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
+    readback_pitch = footprint.Footprint.RowPitch;
+}
+
+/* The production guest packing call of rsx_cpu_surface.inc: the mapped
+ * readback rows become pitched B8 guest bytes. */
+static int pack_readback(void)
+{
+    void* mapped = NULL;
+    D3D12_RANGE range = {0, (SIZE_T)readback_bytes};
+    check(readback_buffer->lpVtbl->Map(readback_buffer, 0, &range, &mapped), "map readback");
+    if (!mapped) { fprintf(stderr, "FAIL readback map returned NULL\n"); exit(2); }
+    int packed = rsx_surface_readback_rows(vm_base + B8_OUT, (size_t)B8_OUT_PITCH * B8_H, B8_OUT_PITCH,
+                                           mapped, (size_t)readback_bytes, readback_pitch,
+                                           B8_W, B8_H, B8_FORMAT);
+    D3D12_RANGE empty = {0,0};
+    readback_buffer->lpVtbl->Unmap(readback_buffer, 0, &empty);
+    return packed;
+}
+
+/* One GPU case: seed, upload, promote, read back, compare. expect_seeded is
+ * 1 for a valid seed and 0 for a seed the layout must reject. */
+static int gpu_case(const char* variant, seed_fn seed, u32 seed_address, u32 seed_pitch, int expect_seeded, const char* name)
+{
+    author_guest();
+    seeded = 0; host_pitch = 0; readback_pitch = 0;
+    host_mismatches = padding_writes = guard_writes = 0;
+    case_seed_address = seed_address; case_seed_pitch = seed_pitch;
+    if (seed(0, B8_SURFACE_OFF, B8_W, B8_H, B8_FORMAT, seed_address, seed_pitch)) {
+        fprintf(stderr, "FAIL seeding rejected the B8 target: variant=%s case=%s\n", variant, name);
+        return 1;
+    }
+    OffRT* r = &s_d3d.off_rt[0];
+    if (memcmp(guest, pristine, sizeof guest)) {
+        fprintf(stderr, "FAIL seeding modified guest memory: variant=%s case=%s first=0x%zX\n",
+                variant, name, first_difference(guest, pristine, sizeof guest));
+        return 1;
+    }
+    if (!r->res || r->off != B8_SURFACE_OFF || r->w != B8_W || r->h != B8_H ||
+        r->dxgi != (u32)DXGI_FORMAT_R8G8B8A8_UNORM) {
+        fprintf(stderr, "FAIL target record: variant=%s case=%s\n", variant, name);
+        return 1;
+    }
+    if (seeded != expect_seeded) {
+        fprintf(stderr, "FAIL upload decision: variant=%s case=%s seeded=%d expected=%d\n",
+                variant, name, seeded, expect_seeded);
+        return 1;
+    }
+    if (expect_seeded) {
+        u32 production_host_pitch = rsx_surface_readback_host_pitch(B8_W, B8_FORMAT, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        if (host_pitch != production_host_pitch || host_pitch <= seed_pitch) {
+            fprintf(stderr, "FAIL host pitch: variant=%s case=%s host_pitch=%u readback_host_pitch=%u guest_pitch=%u\n",
+                    variant, name, host_pitch, production_host_pitch, seed_pitch);
+            return 1;
+        }
+    }
+    if (!validation_control) off_rt_transition(0, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    record_readback();
+    submit_and_wait();
+    drain_validation(name);
+    if (validation_control) {
+        if (validation_errors) {
+            fprintf(stderr, "FAIL D3D12 validation: %s: %u error(s), first: %s\n", name, validation_errors, first_validation);
+            return 1;
+        }
+        fprintf(stderr, "FAIL validation control: the debug layer reported no error for a copy from a PIXEL_SHADER_RESOURCE target\n");
+        return 1;
+    }
+    if (validation_errors) {
+        fprintf(stderr, "FAIL D3D12 validation: variant=%s case=%s errors=%u first: %s\n", variant, name, validation_errors, first_validation);
+        return 1;
+    }
+    check(s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device), "device status");
+    int packed = pack_readback();
+    RELEASE(readback_buffer);
+    RELEASE(r->up);
+    RELEASE(r->res);
+    reset_list();
+    if (expect_seeded && readback_pitch != host_pitch) {
+        fprintf(stderr, "FAIL readback pitch: variant=%s case=%s readback_pitch=%u host_pitch=%u\n", variant, name, readback_pitch, host_pitch);
+        return 1;
+    }
+    if (packed) {
+        fprintf(stderr, "FAIL production readback rejected the layout: variant=%s case=%s packed=%d\n", variant, name, packed);
+        return 1;
+    }
+    if (seeded && (host_mismatches || padding_writes || guard_writes)) {
+        fprintf(stderr, "FAIL seeded upload rows: variant=%s case=%s pixel_mismatches=%u/%u row_padding_writes=%u guard_writes=%u\n",
+                variant, name, host_mismatches, B8_W * B8_H, padding_writes, guard_writes);
+    }
+    build_expected(expect_seeded);
+    unsigned mismatches = 0, four_hits = 0, from_padding = 0, from_guard = 0, from_sentinel = 0, from_fill = 0, outside = 0;
+    u32 first_x = 0, first_y = 0; unsigned char first_expected = 0, first_got = 0; size_t first_outside = 0;
+    for (u32 y = 0; y < B8_H; y++) for (u32 x = 0; x < B8_W; x++) {
+        size_t i = B8_OUT + (size_t)y * B8_OUT_PITCH + x;
+        unsigned char got = guest[i], want = expected_bytes[i];
+        if (got == want) continue;
+        u64 four = (u64)y * B8_W * 4 + (u64)x * 4 + 3;
+        if (expect_seeded && got == pristine[B8_SRC + four]) four_hits++;
+        if (got == PAD_BYTE) from_padding++;
+        if (got == GUARD_BYTE) from_guard++;
+        if (got == SENTINEL_B8) from_sentinel++;
+        if (got == OUT_FILL) from_fill++;
+        if (!mismatches++) { first_x = x; first_y = y; first_expected = want; first_got = got; }
+    }
+    for (size_t i = 0; i < sizeof guest; i++) if (guest[i] != expected_bytes[i]) {
+        int pixel = 0;
+        for (u32 y = 0; y < B8_H && !pixel; y++)
+            for (u32 x = 0; x < B8_W; x++) if (i == B8_OUT + (size_t)y * B8_OUT_PITCH + x) { pixel = 1; break; }
+        if (!pixel && !outside++) first_outside = i;
+    }
+    if (mismatches)
+        fprintf(stderr, "FAIL %s: variant=%s case=%s mismatches=%u/%u four_byte_position=%u from_row_padding=%u "
+                        "from_guest_guard=%u sentinel_survived=%u unwritten=%u first=(%u,%u) expected=0x%02X got=0x%02X origin=%s\n",
+                four_hits * 2 >= mismatches ? "four-byte initialization" : "B8_GPU_MISMATCH",
+                variant, name, mismatches, B8_W * B8_H, four_hits, from_padding, from_guard, from_sentinel, from_fill,
+                first_x, first_y, (unsigned)first_expected, (unsigned)first_got, origin(first_got, first_x, first_y));
+    if (outside)
+        fprintf(stderr, "FAIL B8_GPU_OUTSIDE: variant=%s case=%s bytes_outside_readback_pixels=%u first=0x%zX\n",
+                variant, name, outside, first_outside);
+    if (mismatches || outside || host_mismatches || padding_writes || guard_writes) {
+        fprintf(stderr, "FAIL: %s B8 target bytes survive seeding, upload and readback (%s)\n", variant, name);
+        return 1;
+    }
+    if (expect_seeded)
+        printf("PASS %s %s: %ux%u B8 target seed_address=0x%X guest_pitch=%u out_pitch=%u host_pitch=%u readback_pitch=%u pixels=%u validation_errors=0\n",
+               variant, name, B8_W, B8_H, seed_address, seed_pitch, B8_OUT_PITCH, host_pitch, readback_pitch, B8_W * B8_H);
+    else
+        printf("PASS %s seed gate %s (seed_address=0x%X seed_pitch=%u): upload skipped, sentinel 0xFF in %u pixels, guest unchanged, validation_errors=0\n",
+               variant, name, seed_address, seed_pitch, B8_W * B8_H);
+    return 0;
+}
+
+/* Enable the debug layer before creating the WARP device. */
+static int create_device(void)
+{
+    HRESULT hr = D3D12GetDebugInterface(&IID_ID3D12Debug, (void**)&debug_layer);
+    if (FAILED(hr)) {
+        fprintf(stderr, "FAIL D3D12GetDebugInterface (HRESULT=0x%08lX)\n", (unsigned long)hr);
+        return 2;
+    }
+    debug_layer->lpVtbl->EnableDebugLayer(debug_layer);
+    check(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory), "DXGI factory");
+    check(factory->lpVtbl->EnumWarpAdapter(factory, &IID_IDXGIAdapter, (void**)&warp), "WARP adapter");
+    check(D3D12CreateDevice((IUnknown*)warp, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&s_d3d.device), "device");
+    if (FAILED(s_d3d.device->lpVtbl->QueryInterface(s_d3d.device, &IID_ID3D12InfoQueue, (void**)&messages))) {
+        fprintf(stderr, "FAIL the debug layer did not attach to the device\n");
+        return 1;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd = {0};
+    check(s_d3d.device->lpVtbl->CreateCommandQueue(s_d3d.device, &qd, &IID_ID3D12CommandQueue, (void**)&queue), "queue");
+    check(s_d3d.device->lpVtbl->CreateCommandAllocator(s_d3d.device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+          &IID_ID3D12CommandAllocator, (void**)&allocator), "allocator");
+    check(s_d3d.device->lpVtbl->CreateCommandList(s_d3d.device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, NULL,
+          &IID_ID3D12GraphicsCommandList, (void**)&s_d3d.cmd_list), "list");
+    check(s_d3d.device->lpVtbl->CreateFence(s_d3d.device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void**)&fence), "fence");
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 1;
+    check(s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd, &IID_ID3D12DescriptorHeap, (void**)&rtv_heap), "RTV heap");
+    event_handle = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!event_handle) { fprintf(stderr, "FAIL event\n"); return 1; }
+    return 0;
+}
+
+static int release_device(void)
+{
+    RELEASE(readback_buffer);
+    RELEASE(s_d3d.off_rt[0].up);
+    RELEASE(s_d3d.off_rt[0].res);
+    RELEASE(s_d3d.cmd_list);
+    RELEASE(allocator);
+    RELEASE(fence);
+    RELEASE(queue);
+    RELEASE(rtv_heap);
+    drain_validation("release");
+    if (messages) { messages->lpVtbl->Release(messages); messages = NULL; }
+    RELEASE(s_d3d.device);
+    RELEASE(warp);
+    RELEASE(factory);
+    RELEASE(debug_layer);
+    if (event_handle) CloseHandle(event_handle);
+    return validation_errors ? 1 : 0;
+}
+
+int main(int argc, char** argv)
+{
+    const char* variant = argc > 1 ? argv[1] : "production";
+    seed_fn seed = NULL;
+    int gates = 0, failed;
+    if (!strcmp(variant, "production")) { seed = seed_production; gates = 1; }
+    else if (!strcmp(variant, "reference-b8")) { seed = seed_reference; gates = 1; }
+    else if (!strcmp(variant, "argb4")) seed = seed_argb4;
+    else if (!strcmp(variant, "validation-control")) { seed = seed_production; validation_control = 1; }
+    else { fprintf(stderr, "unknown variant %s\n", variant); return 2; }
+    int device_status = create_device();
+    if (device_status) return device_status;
+    failed = gpu_case(variant, seed, B8_SRC, B8_SEED_PITCH, 1, "roundtrip");
+    if (!failed && gates) failed = gpu_case(variant, seed, B8_SRC, B8_W, 1, "pitch equals width");
+    /* off_rt_get must upload nothing when the draw record carries no usable
+     * seed: pitch 0, a pitch shorter than the width, address 0, the
+     * 0xFFFFFFFF sentinel, or rows that end past the 32-bit guest space.
+     * Expected: the sentinel survives in every pixel and guest memory is
+     * unchanged. A seeding that ignores the gate reads past the authored guest
+     * buffer for the last case and exits with a fault code. */
+    {
+        static const struct { u32 address, pitch; const char* name; } gate_table[] = {
+            {B8_SRC, 0, "pitch 0"},
+            {B8_SRC, B8_W - 1, "pitch shorter than width"},
+            {0, B8_SEED_PITCH, "address 0"},
+            {0xFFFFFFFFu, B8_SEED_PITCH, "address 0xFFFFFFFF"},
+            {B8_PAST_4GB_ADDRESS, B8_SEED_PITCH, "rows past the 32-bit guest space"}};
+        size_t i = 0;
+        while (!failed && gates && i < sizeof gate_table / sizeof gate_table[0]) {
+            failed = gpu_case(variant, seed, gate_table[i].address, gate_table[i].pitch, 0, gate_table[i].name);
+            i++;
+        }
+    }
+    if (release_device()) failed = 1;
+    if (live_objects) { fprintf(stderr, "FAIL live D3D12 objects after release: %u\n", live_objects); failed = 1; }
+    if (failed) { fprintf(stderr, "FAIL: %s\n", variant); return 1; }
+    printf("PASS %s: D3D12 debug layer on WARP, live_objects=0\n", variant);
+    return 0;
+}

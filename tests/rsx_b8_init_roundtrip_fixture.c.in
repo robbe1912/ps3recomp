@@ -1,0 +1,303 @@
+/* Authored pitched B8 target -> production seeding seam -> production
+ * rsx_surface_readback_rows -> byte-for-byte comparison with the authored
+ * guest bytes. check_rsx_b8_init_roundtrip.py copies the three production
+ * spans below verbatim from libs/video/rsx_d3d12_backend.c when it builds
+ * this file, at the PRODUCTION_FORMAT, PRODUCTION_LAYOUT and PRODUCTION_PACKING
+ * placeholders:
+ *   rsx_surface_dxgi    RSX surface format -> host format
+ *   off_rt_get layout   bpp, host pitch, guest source
+ *   off_rt_get packing  guest rows -> mapped upload rows
+ * Authored here, outside the seam: the upload buffer that off_rt_get creates
+ * with bd.Width = pitch*h and maps as mp, the CopyTextureRegion and barrier
+ * that move those rows into the target, vm_base, cellGcmResolveOffset, and
+ * the seed inputs seed_address and seed_pitch. Production takes the seed
+ * from the draw record (cpu_address[target], cpu_pitch[target], filled by
+ * cpu_surface_capture at record time, rsx_cpu_surface.inc), because
+ * off_rt_get runs in the render_frame pre-pass after recording. This file
+ * does not execute off_rt_get or D3D12. If the production seeding starts
+ * reading a new name, add it to the authored adapters below. */
+#include "rsx_commands.h" /* u8, u32, u64 of the production spans */
+#include "rsx_surface_readback.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(__has_include)
+#  if __has_include(<dxgiformat.h>)
+#    include <dxgiformat.h>
+#    define B8_ROUNDTRIP_DXGIFORMAT 1
+#  endif
+#endif
+#ifdef B8_ROUNDTRIP_DXGIFORMAT
+_Static_assert(DXGI_FORMAT_R32G32B32A32_FLOAT == 2, "dxgiformat.h value");
+_Static_assert(DXGI_FORMAT_R16G16B16A16_FLOAT == 10, "dxgiformat.h value");
+_Static_assert(DXGI_FORMAT_R8G8B8A8_UNORM == 28, "dxgiformat.h value");
+_Static_assert(DXGI_FORMAT_R32_FLOAT == 41, "dxgiformat.h value");
+#else
+/* The dxgiformat.h values, for a host without that header. */
+typedef int DXGI_FORMAT;
+enum { DXGI_FORMAT_R32G32B32A32_FLOAT = 2, DXGI_FORMAT_R16G16B16A16_FLOAT = 10,
+       DXGI_FORMAT_R8G8B8A8_UNORM = 28, DXGI_FORMAT_R32_FLOAT = 41 };
+#endif
+
+/* Authored guest B8 target: 5x3 pixels, one byte each, guest pitch 8. The
+ * guest stores one blue byte per pixel (rsx_surface_readback.h); the three
+ * bytes after each row are guest padding. */
+#define B8_FORMAT        9u      /* RSX surface format B8 */
+#define B8_W             5u
+#define B8_H             3u
+#define B8_PITCH         8u
+#define B8_SURFACE_OFF   0x100u  /* raw RSX offset of the target */
+#define LOCAL_BASE       0x1000u /* cellGcmResolveOffset: localAddress */
+#define B8_SRC           (LOCAL_BASE + B8_SURFACE_OFF) /* located seed address */
+#define GUEST_BYTES      0x2000u
+/* The widest four-byte read, (H-1)*W*4 + W*4 = 60 bytes, ends inside the guard. */
+#define MP_BYTES         4096u   /* upload buffer; pitch*h is 768 for this target */
+#define HOST_GUARD_BYTES 64u
+#define PAD_BYTE         0xa5    /* guest row padding */
+#define GUARD_BYTE       0x5a    /* guest memory around the pitched target */
+#define HOST_GUARD_BYTE  0xc3    /* host memory around the upload buffer */
+#define MP_FILL          0x3c    /* upload buffer before seeding */
+#define OUT_FILL         0xee    /* readback destination before the copy */
+/* 0xFFFFFFFC + 8*3 = 0x100000014: the rows end past the 32-bit guest space. */
+#define B8_PAST_4GB_ADDRESS 0xFFFFFFFCu
+
+static unsigned char guest[GUEST_BYTES], pristine[GUEST_BYTES];
+static unsigned char host[HOST_GUARD_BYTES + MP_BYTES + HOST_GUARD_BYTES];
+static unsigned char out[B8_PITCH * B8_H];
+uint8_t *vm_base = guest;
+u32 cellGcmResolveOffset(u32 offset) { return 0x800u + offset; }
+/* off of the target, its size and format, then the draw record seed:
+ * cpu_address[target] as a located guest address, cpu_pitch[target]. */
+typedef int (*seed_fn)(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 seed_address, u32 seed_pitch, void *mp);
+
+static void author_guest(void)
+{
+    memset(guest, GUARD_BYTE, sizeof guest);
+    for (u32 y = 0; y < B8_H; y++) {
+        unsigned char *row = guest + B8_SRC + y * B8_PITCH;
+        memset(row, PAD_BYTE, B8_PITCH);
+        for (u32 x = 0; x < B8_W; x++) row[x] = (unsigned char)(1 + y * B8_W + x);
+    }
+    memcpy(pristine, guest, sizeof guest);
+}
+
+@PRODUCTION_FORMAT@
+static u32 host_pitch; /* stride of the upload rows a seeding wrote */
+/* The production seeding with authored upload storage. */
+static int init_production(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 seed_address, u32 seed_pitch, void *mp)
+{
+    DXGI_FORMAT want_fmt = rsx_surface_dxgi(rsx_fmt);
+@PRODUCTION_LAYOUT@
+    /* off_rt_get here creates an upload buffer of pitch*h bytes and maps it as mp. */
+    if (vm_base && src != 0xFFFFFFFFu) {
+@PRODUCTION_PACKING@
+    }
+    host_pitch = pitch;
+    return 0;
+}
+
+/* Authored reference seeding, not production: the intended contract. B8
+ * seeds from seed_address at seed_pitch, one guest byte b per pixel stored
+ * as the host RGBA (b, b, b, 255), the presentation of a B8 byte in this
+ * repo (rsx_live_draw.c decode_texel TEX_FMT_B8, rsx_texture_layout.c
+ * rsx_texture_component_remap). Its blue is what the readback extracts.
+ * No seed when the draw record has no address or no pitch, or when the rows
+ * end past the 32-bit guest space (the surface copy bounds of
+ * rsx_cpu_surface.inc). It proves that the authored bytes, the host layout,
+ * the gate and the production readback agree, so a production failure is
+ * the production seeding. */
+static int init_reference_b8(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 seed_address, u32 seed_pitch, void *mp)
+{
+    u32 pitch = (w * 4 + 255) & ~255u;
+    if (rsx_surface_dxgi(rsx_fmt) != DXGI_FORMAT_R8G8B8A8_UNORM) return -1;
+    if (!seed_address || seed_address == 0xFFFFFFFFu || seed_pitch < w ||
+        (u64)seed_address + (u64)(h - 1) * seed_pitch + w > 0x100000000ull) return 0;
+    for (u32 y = 0; y < h; y++) {
+        const u8 *srow = vm_base + seed_address + (u64)y * seed_pitch;
+        u8 *drow = (u8 *)mp + (u64)y * pitch;
+        for (u32 x = 0; x < w; x++) {
+            u8 b = srow[x];
+            drow[x*4+0] = b; drow[x*4+1] = b; drow[x*4+2] = b; drow[x*4+3] = 255;
+        }
+    }
+    host_pitch = pitch;
+    return 0;
+}
+
+/* Authored model of the production seeding at fork da87e68
+ * (rsx_d3d12_backend.c 3772-3781): four guest bytes per pixel at a tight w*4
+ * stride, A,R,G,B -> R,G,B,A, from the surface offset, with no seed gate.
+ * The runner requires the round trip to expose it. */
+static int init_argb4_model(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 seed_address, u32 seed_pitch, void *mp)
+{
+    u32 pitch = (w * 4 + 255) & ~255u;
+    const u8 *sp = vm_base + B8_SRC;
+    if (rsx_surface_dxgi(rsx_fmt) != DXGI_FORMAT_R8G8B8A8_UNORM) return -1;
+    for (u32 y = 0; y < h; y++) {
+        const u8 *srow = sp + (u64)y * w * 4;
+        u8 *drow = (u8 *)mp + (u64)y * pitch;
+        for (u32 x = 0; x < w; x++) {
+            drow[x*4+0] = srow[x*4+1]; drow[x*4+1] = srow[x*4+2];
+            drow[x*4+2] = srow[x*4+3]; drow[x*4+3] = srow[x*4+0];
+        }
+    }
+    host_pitch = pitch;
+    return 0;
+}
+
+#define REQUIRE(x,label) do { if (!(x)) { fprintf(stderr, "FAIL: %s\n", label); return 1; } } while (0)
+static int bytes_are(const unsigned char *p, size_t n, unsigned char v)
+{
+    for (size_t i = 0; i < n; i++) if (p[i] != v) return 0;
+    return 1;
+}
+/* Where a wrong byte came from. Four-byte seeding delivers guest byte
+ * y*w*4 + x*4 + 3 for pixel (x,y) where the B8 blue byte is y*pitch + x. */
+static const char *origin(unsigned got, u32 x, u32 y)
+{
+    static char text[96];
+    u64 four = (u64)y * B8_W * 4 + (u64)x * 4 + 3;
+    if (got == OUT_FILL) return "unwritten destination byte";
+    if (got == MP_FILL) return "unwritten upload buffer byte (seeding wrote nothing)";
+    if (got == PAD_BYTE) return "guest row padding byte";
+    if (got == GUARD_BYTE) return "guest guard byte past the pitched target";
+    if (got == HOST_GUARD_BYTE) return "host guard byte";
+    for (size_t i = 0; i < GUEST_BYTES; i++) if (pristine[i] == got) {
+        snprintf(text, sizeof text, "guest byte at surface%+lld%s", (long long)(i - B8_SRC),
+                 i - B8_SRC == four ? " (the four-byte A8R8G8B8 position for this pixel)" : "");
+        return text;
+    }
+    return "unknown byte";
+}
+static int roundtrip(seed_fn seed, const char *variant)
+{
+    unsigned char *mp = host + HOST_GUARD_BYTES;
+    author_guest();
+    memset(host, HOST_GUARD_BYTE, sizeof host);
+    memset(mp, MP_FILL, MP_BYTES);
+    REQUIRE(seed(B8_SURFACE_OFF, B8_W, B8_H, B8_FORMAT, B8_SRC, B8_PITCH, mp) == 0,
+            "seeding accepts the B8 target");
+    REQUIRE(!memcmp(guest, pristine, sizeof guest), "seeding must not modify guest memory");
+    REQUIRE(bytes_are(host, HOST_GUARD_BYTES, HOST_GUARD_BYTE) &&
+          bytes_are(mp + MP_BYTES, HOST_GUARD_BYTES, HOST_GUARD_BYTE),
+          "seeding must not write outside the upload buffer");
+    REQUIRE(host_pitch >= B8_W * 4 && (u64)(B8_H - 1) * host_pitch + B8_W * 4 <= MP_BYTES,
+          "upload rows fit the readback source");
+    for (u32 y = 0; y < B8_H; y++)
+        REQUIRE(bytes_are(mp + y * host_pitch + B8_W * 4, host_pitch - B8_W * 4, MP_FILL),
+                "seeding leaves upload row padding untouched");
+    REQUIRE(bytes_are(mp + host_pitch * B8_H, MP_BYTES - host_pitch * B8_H, MP_FILL),
+            "seeding does not write past the upload buffer");
+    REQUIRE(memcmp(pristine + B8_SRC, pristine + B8_SRC + B8_PITCH, B8_W) != 0, "authored rows differ");
+    /* The seeded host bytes, before the readback: (b, b, b, 255) per pixel. */
+    unsigned host_mismatches = 0;
+    u32 host_x = 0, host_y = 0; unsigned char host_got[4] = {0, 0, 0, 0};
+    for (u32 y = 0; y < B8_H; y++) for (u32 x = 0; x < B8_W; x++) {
+        unsigned char b = pristine[B8_SRC + y * B8_PITCH + x];
+        const unsigned char *px = mp + (size_t)y * host_pitch + x * 4;
+        if (px[0] == b && px[1] == b && px[2] == b && px[3] == 255) continue;
+        if (!host_mismatches++) { host_x = x; host_y = y; memcpy(host_got, px, 4); }
+    }
+    if (host_mismatches)
+        fprintf(stderr, "FAIL seeded host bytes: variant=%s mismatches=%u/%u first=(%u,%u) "
+                        "expected=(b,b,b,FF) got=(%02X,%02X,%02X,%02X)\n",
+                variant, host_mismatches, B8_W * B8_H, host_x, host_y,
+                (unsigned)host_got[0], (unsigned)host_got[1], (unsigned)host_got[2], (unsigned)host_got[3]);
+    /* The production readback at the guest pitch the draw record carries. */
+    memset(out, OUT_FILL, sizeof out);
+    REQUIRE(rsx_surface_readback_rows(out, sizeof out, B8_PITCH, mp, MP_BYTES, host_pitch,
+                                    B8_W, B8_H, B8_FORMAT) == 0,
+          "production readback accepts the layout");
+    unsigned mismatches = 0, four_hits = 0, from_padding = 0, from_guard = 0;
+    u32 first_x = 0, first_y = 0; unsigned char first_expected = 0, first_got = 0;
+    for (u32 y = 0; y < B8_H; y++) for (u32 x = 0; x < B8_W; x++) {
+        unsigned char expected = pristine[B8_SRC + y * B8_PITCH + x], got = out[y * B8_PITCH + x];
+        if (got == expected) continue;
+        u64 four = (u64)y * B8_W * 4 + (u64)x * 4 + 3;
+        if (got == pristine[B8_SRC + four]) four_hits++;
+        if (got == PAD_BYTE) from_padding++;
+        if (got == GUARD_BYTE) from_guard++;
+        if (!mismatches++) { first_x = x; first_y = y; first_expected = expected; first_got = got; }
+    }
+    if (mismatches)
+        fprintf(stderr, "FAIL %s: variant=%s mismatches=%u/%u four_byte_position=%u "
+                        "from_row_padding=%u from_guest_guard=%u first=(%u,%u) expected=0x%02X got=0x%02X origin=%s\n",
+                four_hits * 2 >= mismatches ? "four-byte initialization" : "B8_ROUNDTRIP_MISMATCH",
+                variant, mismatches, B8_W * B8_H, four_hits, from_padding, from_guard,
+                first_x, first_y, (unsigned)first_expected, (unsigned)first_got, origin(first_got, first_x, first_y));
+    if (host_mismatches || mismatches) {
+        fprintf(stderr, "FAIL: %s B8 target bytes survive seeding and readback\n", variant);
+        return 1;
+    }
+    for (u32 y = 0; y < B8_H; y++)
+        REQUIRE(bytes_are(out + y * B8_PITCH + B8_W, B8_PITCH - B8_W, OUT_FILL),
+              "readback leaves guest row padding untouched");
+    printf("PASS %s: %ux%u B8 target at pitch %u round-trips %u guest bytes\n",
+           variant, B8_W, B8_H, B8_PITCH, B8_W * B8_H);
+    return 0;
+}
+
+/* off_rt_get must seed nothing when the draw record carries no usable seed:
+ * pitch 0, address 0, the 0xFFFFFFFF resolve sentinel (rsx_cpu_surface.inc
+ * cpu_surface_bind), or rows that end past the 32-bit guest space.
+ * Expected: no write to the upload buffer, guest unchanged. A seeding that
+ * ignores the gate reads past the authored guest buffer for the last two
+ * cases and exits with a fault code; the runner reports every nonzero exit
+ * as a failure. */
+static int gate_case(seed_fn seed, const char *variant, u32 seed_address, u32 seed_pitch, const char *name)
+{
+    unsigned char *mp = host + HOST_GUARD_BYTES;
+    author_guest();
+    memset(host, HOST_GUARD_BYTE, sizeof host);
+    memset(mp, MP_FILL, MP_BYTES);
+    REQUIRE(seed(B8_SURFACE_OFF, B8_W, B8_H, B8_FORMAT, seed_address, seed_pitch, mp) == 0, name);
+#define GATE_REQUIRE(cond, what) do { if (!(cond)) { \
+    fprintf(stderr, "FAIL seed gate %s (%s): %s\n", name, variant, what); return 1; } } while (0)
+    GATE_REQUIRE(!memcmp(guest, pristine, sizeof guest), "seeding modified guest memory");
+    GATE_REQUIRE(bytes_are(host, HOST_GUARD_BYTES, HOST_GUARD_BYTE) &&
+                 bytes_are(mp + MP_BYTES, HOST_GUARD_BYTES, HOST_GUARD_BYTE),
+                 "seeding wrote outside the upload buffer");
+    GATE_REQUIRE(bytes_are(mp, MP_BYTES, MP_FILL), "seeding wrote the upload buffer");
+#undef GATE_REQUIRE
+    printf("PASS %s: seed gate %s leaves the upload buffer untouched\n", variant, name);
+    return 0;
+}
+static int argb_case(void)
+{
+    unsigned char *mp = host + HOST_GUARD_BYTES;
+    unsigned char result[B8_W * B8_H * 4];
+    unsigned char *src = guest + cellGcmResolveOffset(B8_SURFACE_OFF);
+    author_guest();
+    for (u32 y = 0; y < B8_H; y++) for (u32 x = 0; x < B8_W; x++) {
+        u8 *pixel = src + (y * B8_W + x) * 4;
+        pixel[0] = (u8)(0x40 + x); pixel[1] = (u8)(0x80 + y);
+        pixel[2] = (u8)(0xC0 + x); pixel[3] = (u8)(0x10 + y);
+    }
+    memset(host, HOST_GUARD_BYTE, sizeof host);
+    memset(mp, MP_FILL, MP_BYTES);
+    REQUIRE(init_production(B8_SURFACE_OFF, B8_W, B8_H, 8, B8_SRC, B8_PITCH, mp) == 0,
+            "ARGB initialization accepts the target");
+    REQUIRE(rsx_surface_readback_rows(result, sizeof result, B8_W * 4, mp, MP_BYTES,
+                                    host_pitch, B8_W, B8_H, 8) == 0,
+            "ARGB readback accepts the target");
+    REQUIRE(!memcmp(result, src, sizeof result), "ARGB target retains all four guest channels");
+    puts("PASS production: ARGB target retains four channels");
+    return 0;
+}
+int main(int argc, char **argv)
+{
+    const char *variant = argc > 1 ? argv[1] : "production";
+    seed_fn seed = NULL;
+    if (!strcmp(variant, "production")) seed = init_production;
+    else if (!strcmp(variant, "reference-b8")) seed = init_reference_b8;
+    else if (!strcmp(variant, "argb4")) return roundtrip(init_argb4_model, variant); /* no gate: fork model */
+    else { fprintf(stderr, "unknown variant %s\n", variant); return 2; }
+    if (roundtrip(seed, variant)) return 1;
+    if (gate_case(seed, variant, B8_SRC, 0, "pitch 0") ||
+        gate_case(seed, variant, B8_SRC, B8_W - 1, "pitch shorter than width") ||
+        gate_case(seed, variant, 0, B8_PITCH, "address 0") ||
+        gate_case(seed, variant, 0xFFFFFFFFu, B8_PITCH, "address 0xFFFFFFFF") ||
+        gate_case(seed, variant, B8_PAST_4GB_ADDRESS, B8_PITCH, "rows past the 32-bit guest space")) return 1;
+    if (!strcmp(variant, "production") && argb_case()) return 1;
+    return 0;
+}
