@@ -243,11 +243,14 @@ static void scene_bound_draw(u32 op, u32 base, unsigned units, ID3D12PipelineSta
       s_bound_output_op=op;s_bound_output_pending=1;
     }
     const u64 vb_bytes=(u64)dr->vertex_count*256;
-    if(!s_d3d.vp_vb_mapped || !vb_bytes || (u64)dr->vb_byte_offset+vb_bytes>(u64)s_d3d.vp_capacity*256)
+    const u8* vb_src=NULL; u64 vb_limit=0;
+    if(dr->vb_buf){u32 arena_size=0;vb_src=(const u8*)vc_arena_cpu(dr->vb_buf-1u,&arena_size);vb_limit=arena_size;}
+    else if(s_d3d.vp_vb_mapped){vb_src=(const u8*)s_d3d.vp_vb_mapped+(u64)s_d3d.vp_parity*s_d3d.vp_capacity*256;vb_limit=(u64)s_d3d.vp_capacity*256;}
+    if(!vb_src || !vb_bytes || (u64)dr->vb_byte_offset+vb_bytes>vb_limit)
       scene_timeline_fail("served vertex range invalid");
     char vb_path[544];n=snprintf(vb_path,sizeof(vb_path),"%s.served_vb.bin",path);
     if(n<0 || (size_t)n>=sizeof(vb_path))scene_timeline_fail("vertex payload path too long");
-    bound_blob(vb_path,(const char*)s_d3d.vp_vb_mapped+(u64)s_d3d.vp_parity*s_d3d.vp_capacity*256+dr->vb_byte_offset,(size_t)vb_bytes);
+    bound_blob(vb_path,(const char*)vb_src+dr->vb_byte_offset,(size_t)vb_bytes);
     const size_t slot=(size_t)s_d3d.vp_parity*MAX_DRAWS+dr->cb_slot;
     const char* suffix[]={"served_b0.bin","served_b1.bin","vs.dxbc"};
     for(unsigned k=0;k<3;k++){

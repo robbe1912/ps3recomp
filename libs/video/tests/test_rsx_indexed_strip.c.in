@@ -35,6 +35,7 @@ static void reference_vertex(const rsx_state* s,u32 i,VPSlot* out)
 static void rsx_vtx_pos_dbg(const rsx_state* s,const float* v,u32 n)
 { (void)s;(void)v;(void)n;++fetches; }
 @FETCH_VERTEX_FUNCTION@
+static struct { VPSlot* dst; u64 room; rsx_index_strip cursor; const rsx_state* owner; u32 epoch; int fan; } s_vc_io;
 @INDEXED_STRIP_FUNCTION@
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"FAIL line%d: %s\n",__LINE__,#x);return 1;}}while(0)
 static void be32(u8* p,u32 w)

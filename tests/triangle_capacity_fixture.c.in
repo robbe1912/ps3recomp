@@ -30,6 +30,9 @@ static u32 upload_strip_vp(const rsx_state*s,u32 f,u32 n,int fan){(void)fan;retu
 static u32 upload_strip_vp_indexed(const rsx_state*s,u32 f,u32 n,int fan){return upload_strip_vp(s,f,n,fan);}
 static u32 upload_quads_from_rsx(u32 f,u32 n){(void)f;return n;}
 static u32 upload_vertices_from_rsx(u32 f,u32 n){(void)f;return n;}
+static int vc_enabled(void){return 0;}
+static u32 vc_upload(const rsx_state*s,u32 f,u32 n,int kind,int bypass,u32*rec,u32*buf){(void)s;(void)f;(void)n;(void)kind;(void)bypass;(void)rec;(void)buf;return 0;}
+static void vc_join_run(u32 rec,u32 rec_buf,u32 emitted){(void)rec;(void)rec_buf;(void)emitted;}
 
 @HELPER@
 @CALLBACKS@

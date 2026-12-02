@@ -33,6 +33,7 @@ static void reference_vertex(const rsx_state* s,u32 i,VPSlot* out)
 { for(int a=0;a<16;++a)rsx_fetch_attrib(s,a,i,out[a].v); }
 static void read_vp_vertex(const rsx_state* s,u32 i,VPSlot* out)
 { ++fetches;reference_vertex(s,i,out); }
+static struct { VPSlot* dst; u64 room; rsx_index_strip cursor; const rsx_state* owner; u32 epoch; int fan; } s_vc_io;
 @INDEXED_STRIP_FUNCTION@
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"FAIL line%d: %s\n",__LINE__,#x);return 1;}}while(0)
 static void be32(u8* p,u32 w)

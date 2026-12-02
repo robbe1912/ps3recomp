@@ -25,7 +25,7 @@ def main():
     current = (ROOT / 'libs/video/rsx_d3d12_backend.c').read_text()
     cases = [('current', current, False)]
     # An unconditional capacity reservation restores the original ordering defect.
-    mutant = current.replace('if (!(s_d3d.current_rsx_state && s_d3d.current_rsx_state->vp_ucode_bytes >= 16 &&\n          vp_triangle_can_merge(primitive, first, s_d3d.vp_vb_offset)))', 'if (1)').replace('if (!vp_triangle_can_merge(primitive, first, s_d3d.vp_vb_offset))', 'if (1)')
+    mutant = current.replace('if (!(s_d3d.current_rsx_state && s_d3d.current_rsx_state->vp_ucode_bytes >= 16 &&\n          vp_triangle_can_merge(primitive, first, s_d3d.vp_vb_offset, 0, 1)))', 'if (1)').replace('if (!can_merge_pre)', 'if (1)')
     if mutant == current:
         raise RuntimeError('preflight control did not modify source')
     cases.append(('reservation-before-merge', mutant, True))

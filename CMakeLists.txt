@@ -720,6 +720,9 @@ if(PS3RECOMP_BUILD_TESTS OR BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_rsx_address.py"
             "$<TARGET_FILE:test_rsx_address_gpu>" "$<TARGET_FILE:test_rsx_address_tables>")
         set_tests_properties(rsx_address PROPERTIES TIMEOUT 300)
+        add_test(NAME rsx_vertex_cache COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_rsx_vertex_cache.py" --cc "${CMAKE_C_COMPILER}")
+        set_tests_properties(rsx_vertex_cache PROPERTIES TIMEOUT 120)
     endif()
     if(WIN32)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/libs/input/cellPad.c")
