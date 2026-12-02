@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../spu_dma.h"
+#include "../spu_inplace_merge_runtime.inc"
+static SPU_THREAD_LOCAL mfc_engine* active_mfc;
+spu_ipm_state* spu_ipm_for(spu_context* ctx) { (void)ctx; return &active_mfc->ipm; }
 
 static uint8_t memory[0x40000];
 uint8_t* vm_base = memory;
@@ -40,6 +43,7 @@ static int exercise(unsigned worker,unsigned iteration,int mode)
     spu_context* ctx=(spu_context*)calloc(1,sizeof(*ctx));
     check(ctx!=NULL,"allocate context");spu_context_init(ctx,worker);
     mfc_engine mfc;mfc_engine_init(&mfc);
+    active_mfc = &mfc;
     const uint32_t tag=5,bit=1u<<tag,other=1u<<31,ea=0x10000+worker*0x100;
     uint8_t pattern[32];for(unsigned i=0;i<32;i++)pattern[i]=(uint8_t)(iteration*3+i);
     memcpy(ctx->ls+0x1000,pattern,32);memset(memory+ea,0xA5,32);
@@ -73,6 +77,8 @@ static int exercise(unsigned worker,unsigned iteration,int mode)
     if(mode==0){check(memcmp(ctx->ls+0x1000,pattern,32)==0,"empty LS unchanged");check(memory[ea]==0xA5,"empty VM unchanged");}
     if(mode==1){check(memcmp(ctx->ls+0x1000,pattern,16)==0,"GET/PUT LS bytes");check(memcmp(memory+ea,pattern,16)==0,"GET/PUT VM bytes");}
     if(mode==2)check(memcmp(memory+ea,pattern,32)==0,"both resumed PUT elements");
+    mfc_engine_destroy(&mfc);
+    active_mfc = NULL;
     free(ctx);return 0;
 }
 static volatile LONG arrived,go;

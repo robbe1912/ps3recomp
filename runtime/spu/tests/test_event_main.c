@@ -16,6 +16,7 @@
 #include "spu_recomp.h"
 #include "spu_helpers.h"
 #include "spu_dma.h"
+#include "spu_inplace_merge_runtime.inc"
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -45,6 +46,7 @@ static int evq_receive(ev_queue* q, ev_t* out) {     /* blocking-style pop */
 static uint8_t  g_mem[1024];
 uint8_t*        vm_base = g_mem;
 static mfc_engine g_mfc;
+spu_ipm_state* spu_ipm_for(spu_context* ctx) { (void)ctx; return &g_mfc.ipm; }
 static ev_queue g_spu_evq;   /* event queue connected to the SPU (group id 7) */
 
 u128 spu_rdch(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return spu_zero(); }
@@ -90,6 +92,7 @@ int main(void) {
 
     /* Run the SPU job: produce a result via DMA PUT, raise completion interrupt. */
     spu_func_00000000(&ctx);
+    mfc_engine_destroy(&g_mfc);
 
     /* PPU side: receive the completion event (sys_event_queue_receive). */
     ev_t evt;

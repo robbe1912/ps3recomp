@@ -13,6 +13,7 @@
 #include "spu_recomp.h"
 #include "spu_helpers.h"
 #include "spu_dma.h"
+#include "spu_inplace_merge_runtime.inc"
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -22,6 +23,7 @@ static uint8_t g_mem[1024];
 uint8_t* vm_base = g_mem;
 
 static mfc_engine g_mfc;
+spu_ipm_state* spu_ipm_for(spu_context* ctx) { (void)ctx; return &g_mfc.ipm; }
 static uint32_t   g_mbox = 0;   /* SPU -> PPU outbound mailbox */
 static int        g_mbox_wrote = 0;
 
@@ -76,5 +78,6 @@ int main(void) {
 
     if (put_ok && mbox_ok)
         printf("  PASS: SPU job produced shared-memory output AND signalled PPU completion.\n");
+    mfc_engine_destroy(&g_mfc);
     return (put_ok && mbox_ok) ? 0 : 1;
 }

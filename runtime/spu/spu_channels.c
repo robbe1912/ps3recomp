@@ -22,7 +22,6 @@ void spu_halt(spu_context*); /* Policy trampolines can precede its definition. *
 #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
 #include "ps3emu/spu_host_line_commit.h"
 #include <stdint.h>
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <setjmp.h>
@@ -349,6 +348,13 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
  * ===========================================================================*/
 #include "spu_mfc_registry.h"
 
+spu_ipm_state* spu_ipm_for(spu_context* spu)
+{
+    return &mfc_for(spu)->ipm;
+}
+
+#include "spu_inplace_merge_runtime.inc"
+
 /* ===========================================================================
  * Atomic reservation (GETLLAR / PUTLLC / PUTLLUC) -- real lock-line semantics
  *
@@ -416,6 +422,9 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
 
     uint32_t ea  = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
     uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
+    /* Atomic GET replaces LS bytes but does not establish a merge baseline.
+     * Invalidate both the normal read and the uncommitted-EA zero-fill path. */
+    if (cmd == MFC_GETLLAR_CMD) spu_ipm_invalidate(ctx, lsa, MFC_ATOMIC_LINE);
     uint8_t* ls  = &ctx->ls[lsa];
     uint8_t* mem = vm_base + ea;
 #if PS3_ATOMIC_OBSERVATION
@@ -683,6 +692,9 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
             memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
             { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
               spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
+            /* A committed atomic store consumes prior merge eligibility.
+             * Mode zero also invalidates LS and EA aliases without learning. */
+            (void)spu_ipm_put_snap_mode(ctx, lsa, ea, MFC_ATOMIC_LINE, 0);
             memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
             /* A committing PUTLLC is a line write like any other, so every
              * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
@@ -796,6 +808,9 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         #endif
         { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
           spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
+        /* Both unconditional opcodes consume eligibility, including aliases
+         * recorded at another LS address or another effective address. */
+        (void)spu_ipm_put_snap_mode(ctx, lsa, ea, MFC_ATOMIC_LINE, 0);
         memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
         /* Unconditional, so it invalidates EVERY reservation on the line --
          * this SPU's included, which is why the notify runs before the
@@ -2571,6 +2586,7 @@ void spu_indirect_branch(spu_context* ctx)
              * the game's real taskset (0x45F1B000) -> policy DMA'd garbage. */
             extern uint32_t g_ydkj_real_taskset_ea;
             uint32_t ts = g_ydkj_real_taskset_ea ? g_ydkj_real_taskset_ea : 0x0F000000u;
+            spu_ipm_invalidate(ctx, 0x27B8u, 8u);
             ctx->ls[0x27B8]=0x00; ctx->ls[0x27B9]=0x00; ctx->ls[0x27BA]=0x00; ctx->ls[0x27BB]=0x00;
             ctx->ls[0x27BC]=(uint8_t)(ts>>24); ctx->ls[0x27BD]=(uint8_t)(ts>>16); ctx->ls[0x27BE]=(uint8_t)(ts>>8); ctx->ls[0x27BF]=(uint8_t)ts;
             if (ctx->pc == 0xA00u) { static int _n=0; if (_n++ < 4)

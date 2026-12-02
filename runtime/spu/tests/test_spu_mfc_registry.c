@@ -12,6 +12,7 @@
 typedef struct { unsigned identity; } spu_context;
 typedef struct { unsigned tag_mask, queue_count; } mfc_engine;
 static void mfc_engine_init(mfc_engine *e) { memset(e, 0, sizeof(*e)); }
+static void mfc_engine_destroy(mfc_engine *e) { (void)e; }
 static volatile LONG locks;
 static void counted_lock(SRWLOCK *lock) {
     InterlockedIncrement(&locks);

@@ -73,7 +73,13 @@ void spu_lifted_thread_setup(spu_context* ctx, const spu_lifted_thread_desc* d)
 {
     if (!ctx || !d) return;
 
+    /* Reset only after execution stops. The registry does not read ctx. */
+    spu_coh_unregister(ctx);
+    spu_mfc_release(ctx);
     spu_context_init(ctx, d->tid);
+    /* The PPU can access a thread's LS at any time after publication.
+     * Exclude it before execution; generation checks cannot close that race. */
+    __atomic_store_n(&ctx->ipm_ls_exposed, 1, __ATOMIC_RELEASE);
     ctx->spu_id       = d->tid;
     ctx->spu_group_id = d->group_id;
     ctx->pc           = d->entry & SPU_LS_MASK;

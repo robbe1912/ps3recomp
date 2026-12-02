@@ -14,6 +14,7 @@
 #include "spu_recomp.h"
 #include "spu_helpers.h"
 #include "spu_dma.h"
+#include "spu_inplace_merge_runtime.inc"
 #include "spu_workload.h"
 #include "test_workload_image.h"
 #include <stdio.h>
@@ -24,6 +25,7 @@
 static uint8_t g_mem[1024];
 uint8_t* vm_base = g_mem;
 static mfc_engine g_mfc;
+spu_ipm_state* spu_ipm_for(spu_context* ctx) { (void)ctx; return &g_mfc.ipm; }
 
 u128 spu_rdch(spu_context* ctx, uint32_t ch) {
     (void)ctx;
@@ -79,6 +81,7 @@ int main(void) {
     const uint32_t kArg = 0x0000ABCDu;
     memset(g_mem, 0, sizeof(g_mem));
     int hit = spu_workload_dispatch(kWorkloadElf, kWorkloadElfSize, kArg);
+    mfc_engine_destroy(&g_mfc);
 
     uint32_t got_arg    = be32(&g_mem[0]);    /* LS[0x100] word0 = r3 (task arg)  */
     uint32_t got_marker = be32(&g_mem[16]);   /* LS[0x110] word0 = baked-in marker */

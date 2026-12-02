@@ -64,22 +64,27 @@ static mfc_engine* mfc_for(spu_context* ctx)
 void spu_mfc_release(spu_context* ctx)
 {
     if (!ctx) return;
+    spu_mfc_slot* released = NULL;
     AcquireSRWLockExclusive(&s_mfc_claim_lock);
     InterlockedIncrement64(&s_mfc_generation);
     for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
         if ((*link)->ctx != ctx) continue;
-        spu_mfc_slot* slot = *link;
-        *link = slot->next;
-        free(slot);
+        released = *link;
+        *link = released->next;
         break;
     }
     ReleaseSRWLockExclusive(&s_mfc_claim_lock);
+    if (released) {
+        mfc_engine_destroy(&released->mfc);
+        free(released);
+    }
 }
 
 /* Exit safety net for contexts unwound off a departing thread's stack.
  * Pointer comparisons suffice: the abandoned context need not be readable. */
 void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
 {
+    spu_mfc_slot* released = NULL;
     AcquireSRWLockExclusive(&s_mfc_claim_lock);
     InterlockedIncrement64(&s_mfc_generation);
     for (spu_mfc_slot** link = &s_mfc_slots; *link;) {
@@ -87,10 +92,17 @@ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
         uintptr_t owner = (uintptr_t)slot->ctx;
         if (owner >= lo && owner < hi) {
             *link = slot->next;
-            free(slot);
+            slot->next = released;
+            released = slot;
         } else {
             link = &slot->next;
         }
     }
     ReleaseSRWLockExclusive(&s_mfc_claim_lock);
+    while (released) {
+        spu_mfc_slot* slot = released;
+        released = slot->next;
+        mfc_engine_destroy(&slot->mfc);
+        free(slot);
+    }
 }

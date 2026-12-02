@@ -1,6 +1,7 @@
 #include "spu_recomp.h"
 #include "spu_helpers.h"
 #include "spu_dma.h"
+#include "spu_inplace_merge_runtime.inc"
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -12,6 +13,7 @@ static uint8_t g_mem[1024];
 uint8_t* vm_base = g_mem;
 
 static mfc_engine g_mfc;
+spu_ipm_state* spu_ipm_for(spu_context* ctx) { (void)ctx; return &g_mfc.ipm; }
 static uint32_t g_out = 0;
 static int g_wrote = 0;
 
@@ -63,5 +65,6 @@ int main(void) {
                "     so _u32[0] on an LE host returns the BE bytes byte-swapped.\n"
                "     spu_ls_read32 uses explicit BE assembly (and works).\n");
     }
+    mfc_engine_destroy(&g_mfc);
     return (dma_ok && wrch_ok) ? 0 : 1;
 }

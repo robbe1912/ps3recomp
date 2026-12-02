@@ -18,6 +18,7 @@
 #include "spu_context.h"
 #include "spu_policy_counters.h"
 #include "spu_coherency.h"
+#include "spu_inplace_merge.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -123,6 +124,8 @@ typedef struct mfc_engine {
     uint32_t    last_cmd;
     uint32_t    repeats;
     int         has_last_command;
+
+    spu_ipm_state ipm;
 } mfc_engine;
 
 /* External: pointer to host mapping of PS3 main memory.
@@ -132,10 +135,17 @@ extern uint8_t* vm_base;
 /* ---------------------------------------------------------------------------
  * Initialization
  * -----------------------------------------------------------------------*/
+/* Initialize uninitialized or destroyed storage. Destroy a live engine before
+ * reinitializing it because its merge state owns heap allocations. */
 static inline void mfc_engine_init(mfc_engine* mfc)
 {
     memset(mfc, 0, sizeof(*mfc));
     mfc->tag_completed = 0xFFFFFFFF; /* all tags idle = completed */
+}
+
+static inline void mfc_engine_destroy(mfc_engine* mfc)
+{
+    spu_ipm_release(&mfc->ipm);
 }
 
 /* ---------------------------------------------------------------------------
@@ -174,8 +184,8 @@ static inline int mfc_is_fence(uint32_t cmd)
  * Execute a single DMA transfer between local store and main memory.
  * Returns 0 on success, -1 on error.
  */
-static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
-                                   uint32_t size, uint32_t cmd)
+static inline int mfc_do_transfer_mode(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                      uint32_t size, uint32_t cmd, int allow_merge)
 {
     /* Upper16 command-channel bits carry replacement/transfer class IDs. */
     if ((cmd & 0xFFFFu) == MFC_SDCRZ_CMD) {
@@ -204,6 +214,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
          * follows the existing plain-MFC-write model; issuer reservation
          * behavior for storage controls is not separately modeled here. */
         spu_lockline_lock();
+        spu_ipm_invalidate_ea(spu, (uint32_t)ea, size);
         memset(vm_base + (uint32_t)ea, 0, size);
         for (uint32_t offset = 0; offset < size; offset += 128u)
             spu_coh_notify_write_except((uint32_t)ea + offset, spu);
@@ -569,6 +580,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
             static int _n = 0; if (_n++ < 20)
                 fprintf(stderr, "[nulldma] img%u GET ea=0x%08X size=%u -> ZEROED (skipped)\n",
                         spu->image_id, (uint32_t)ea, size);
+            spu_ipm_invalidate(spu, lsa, size);
             memset(ls_ptr, 0, size);
             return 0;
         }
@@ -604,6 +616,14 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
           } }
         /* GET: main memory -> local store */
         memcpy(ls_ptr, ea_ptr, size);
+        if (spu_ipm_on()) {
+            if (allow_merge)
+                spu_ipm_note_get(spu, lsa, (uint32_t)ea, size, ls_ptr);
+            else
+                /* A resumed list has no retained issuer. Its GET replaces LS
+                 * bytes but must not establish eligibility or train a key. */
+                spu_ipm_invalidate(spu, lsa, size);
+        }
         /* SPU_STACKEA_WATCH (b): scan the just-loaded payload for a 0xD00Cxxxx
          * dword = the completion-word EA arriving in a job buffer. */
         { static int s_se = -1; if (s_se < 0) s_se = getenv("SPU_STACKEA_WATCH") ? 1 : 0;
@@ -686,16 +706,18 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                 if (spu_coh_is_reserved(a)) { span_reserved = 1; break; }
                 if (a == a1) break;
             }
+            uint8_t* ipm_snap = spu_ipm_on()
+                ? spu_ipm_put_snap_mode(spu, lsa, (uint32_t)ea, size, allow_merge) : NULL;
             if (span_reserved) {
                 spu_lockline_lock();
-                memcpy(ea_ptr, ls_ptr, size);
+                spu_ipm_copy(ea_ptr, ls_ptr, size, ipm_snap);
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
                     if (a == a1) break;
                 }
                 spu_lockline_unlock();
             } else {
-                memcpy(ea_ptr, ls_ptr, size);
+                spu_ipm_copy(ea_ptr, ls_ptr, size, ipm_snap);
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) {
                         spu_lockline_lock();
@@ -754,6 +776,12 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
     return 0;
 }
 
+static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                   uint32_t size, uint32_t cmd)
+{
+    return mfc_do_transfer_mode(spu, lsa, ea, size, cmd, 1);
+}
+
 /*
  * Execute a DMA list command (scatter/gather).
  * The list resides in the SPU's local store at `lsa`.
@@ -765,9 +793,10 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
  * SPU event 0x2 (MFC DMA list stall-and-notify) and returns -- the WWS
  * jobmanager's interrupt handler processes the arrived portion and writes
  * MFC_WrListStallAck to resume the rest (mfc_list_stall_ack below). */
-static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
-                               uint32_t num_left, uint32_t dest_lsa,
-                               uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
+static inline int mfc_run_list_mode(spu_context* spu, uint32_t elem_lsa,
+                                   uint32_t num_left, uint32_t dest_lsa,
+                                   uint64_t ea_base, uint32_t base_cmd, uint32_t tag,
+                                   int allow_merge)
 {
     for (uint32_t i = 0; i < num_left; i++) {
         uint32_t el = (elem_lsa + i * 8) & SPU_LS_MASK;
@@ -788,7 +817,8 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
              * 1/2/4/8-byte transfers. The EA supplies its byte offset within
              * the first quadword. Keep the rounded cursor for stall/resume. */
             uint32_t transfer_lsa = (dest_lsa & ~15u) | (eal & 15u);
-            int rc = mfc_do_transfer(spu, transfer_lsa, ea, xfer_size, base_cmd);
+            int rc = mfc_do_transfer_mode(spu, transfer_lsa, ea, xfer_size, base_cmd,
+                                          allow_merge);
             if (rc != 0) return rc;
             dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
         }
@@ -829,6 +859,13 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
         }
     }
     return 0;
+}
+
+static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
+                               uint32_t num_left, uint32_t dest_lsa,
+                               uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
+{
+    return mfc_run_list_mode(spu, elem_lsa, num_left, dest_lsa, ea_base, base_cmd, tag, 1);
 }
 
 /* Resume a parked list after MFC_WrListStallAck names its tag group. May park
@@ -873,9 +910,11 @@ static inline int mfc_list_stall_ack(struct mfc_engine* mfc, spu_context* spu,
         fprintf(stderr, "\n");
       }
     }
-    int rc = mfc_run_list(spu, spu->list_stall_elem_lsa[t], spu->list_stall_remaining[t],
-                          spu->list_stall_dest_lsa[t], spu->list_stall_ea_base[t],
-                          spu->list_stall_cmd[t], t);
+    /* The parked command does not retain its issuing image. The acknowledger
+     * must not grant merge eligibility or train its own image's learned keys. */
+    int rc = mfc_run_list_mode(spu, spu->list_stall_elem_lsa[t], spu->list_stall_remaining[t],
+                               spu->list_stall_dest_lsa[t], spu->list_stall_ea_base[t],
+                               spu->list_stall_cmd[t], t, 0);
     if (!(spu->list_stall_mask & (1u << t)))      /* ran to the end: tag done */
         mfc->tag_completed |= (1u << t);
     return rc;

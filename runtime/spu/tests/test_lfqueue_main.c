@@ -14,6 +14,7 @@
 #include "spu_recomp.h"
 #include "spu_helpers.h"
 #include "spu_dma.h"
+#include "spu_inplace_merge_runtime.inc"
 #include "cellSync.h"
 #include <stdio.h>
 #include <stdint.h>
@@ -35,6 +36,7 @@ static int evq_receive(ev_queue* q, ev_t* o) {
 static uint8_t  g_mem[1024];
 uint8_t*        vm_base = g_mem;
 static mfc_engine g_mfc;
+spu_ipm_state* spu_ipm_for(spu_context* ctx) { (void)ctx; return &g_mfc.ipm; }
 static ev_queue g_spu_evq;
 
 #define WORK_EA    0x100
@@ -80,6 +82,7 @@ int main(void) {
 
     /* SPU consumes the queued item (DMA), echoes it to RESULT_EA, raises event. */
     spu_func_00000000(&ctx);
+    mfc_engine_destroy(&g_mfc);
 
     /* PPU: receive completion, read result, drain the queue. */
     ev_t evt; int got_evt = (evq_receive(&g_spu_evq, &evt) == 0);

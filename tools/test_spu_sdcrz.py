@@ -30,3 +30,12 @@ with tempfile.TemporaryDirectory(prefix="spu-sdcrz-") as tmp:
     subprocess.run([str(binary)], check=True, timeout=10, env=env, cwd=tmp)
     subprocess.run([str(binary), "repeat-ownership"], check=True, timeout=10,
                    env={**env, "SPU_DMA_REPEAT_LIMIT": "4"}, cwd=tmp)
+    subprocess.run([str(binary), "ipm-sdcrz"], check=True, timeout=10,
+                   env={**env, "SPU_INPLACE_MERGE": "1",
+                        "SPU_INPLACE_MERGE_IMAGES": "211"}, cwd=tmp)
+    subprocess.run([str(binary), "ipm-atomic"], check=True, timeout=10,
+                   env={**env, "SPU_INPLACE_MERGE": "1",
+                        "SPU_INPLACE_MERGE_IMAGES": "211"}, cwd=tmp)
+    subprocess.run([str(binary), "ipm-list"], check=True, timeout=10,
+                   env={**env, "SPU_INPLACE_MERGE": "1",
+                        "SPU_INPLACE_MERGE_IMAGES": "211"}, cwd=tmp)

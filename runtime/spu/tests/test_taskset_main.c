@@ -14,6 +14,7 @@
 #include "spu_recomp.h"
 #include "spu_helpers.h"
 #include "spu_dma.h"
+#include "spu_inplace_merge_runtime.inc"
 #include "cellSync.h"
 #include <stdio.h>
 #include <stdint.h>
@@ -34,6 +35,7 @@ static int evq_receive(ev_queue* q, ev_t* o) {
 static uint8_t  g_mem[2048];
 uint8_t*        vm_base = g_mem;
 static mfc_engine g_mfc;
+spu_ipm_state* spu_ipm_for(spu_context* ctx) { (void)ctx; return &g_mfc.ipm; }
 static ev_queue g_taskset_evq;     /* taskset completion event queue */
 
 #define WORK_EA   0x180            /* SPU task input slot  */
@@ -69,6 +71,7 @@ static void taskset_run(spurs_taskset* ts) {
         spu_context ctx; spu_context_init(&ctx, 0);
         mfc_engine_init(&g_mfc);
         spu_func_00000000(&ctx);                           /* run the lifted SPU task body           */
+        mfc_engine_destroy(&g_mfc);
         ts->done++;
     }
 }

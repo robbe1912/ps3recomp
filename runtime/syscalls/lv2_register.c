@@ -1881,7 +1881,8 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
  * PPU-fallback handlers). Allocates on demand. */
 uint8_t* spu_thread_get_local_store(uint32_t tid)
 {
-    return spu_thread_get_or_alloc_ls(spu_find_thread(tid));
+    spu_thread_t* t = spu_find_thread(tid);
+    return spu_thread_get_or_alloc_ls(t);
 }
 
 uint32_t spu_thread_local_store_size(void) { return SPU_LS_SIZE; }
@@ -1898,7 +1899,11 @@ uint32_t spu_thread_get_group_id(uint32_t tid)
 void spu_thread_publish_ctx(uint32_t tid, void* c)
 {
     spu_thread_t* t = spu_find_thread(tid);
-    if (t) t->live_ctx = c;
+    if (t) {
+        /* Disable merging before publishing a context to another thread. */
+        if (c) __atomic_store_n(&((spu_context*)c)->ipm_ls_exposed, 1, __ATOMIC_RELEASE);
+        t->live_ctx = c;
+    }
 }
 
 /* Public: consume the pending inbound-mailbox command for a SPU thread, if any.

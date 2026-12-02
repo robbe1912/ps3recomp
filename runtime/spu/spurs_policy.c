@@ -25,6 +25,7 @@
 #include "spu_native_owned.h"
 #include "spu_context.h"
 #include "spu_coherency.h"
+#include "spu_inplace_merge.h"
 #include "../platform/win32_compat.h"
 #include "spu_workload.h"
 #include "spu_coherency.h"
@@ -247,6 +248,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
 
     /* SpursKernelContext at LS 0x100 (fields big-endian, like all guest data). */
     uint8_t* ls = ctx->ls;
+    spu_ipm_invalidate(ctx, 0x1C0u, 0x28u);
 #define KBE32(off, v) do { uint32_t _v = (v); ls[(off)] = (uint8_t)(_v >> 24); \
         ls[(off)+1] = (uint8_t)(_v >> 16); ls[(off)+2] = (uint8_t)(_v >> 8);   \
         ls[(off)+3] = (uint8_t)_v; } while (0)

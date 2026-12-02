@@ -393,6 +393,9 @@ typedef struct spu_context {
      * manager then ran its buffer loop a second time on the job's registers
      * and died in its own assert (the song-freeze). */
     uint32_t drain_ret_pc; /* 0: none; SPU_LS_SIZE: a live return to LS 0 */
+
+    /* Host-visible contexts use ordinary DMA before execution starts. */
+    uint32_t ipm_ls_exposed;
 } spu_context;
 
 /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module

@@ -12,6 +12,7 @@
 #include "spu_recomp.h"
 #include "spu_helpers.h"
 #include "spu_dma.h"
+#include "spu_inplace_merge_runtime.inc"
 #include "spu_lifted_job.h"
 #include <stdio.h>
 #include <stdint.h>
@@ -20,6 +21,7 @@
 static uint8_t  g_mem[1u << 20];        /* 1 MB shared "main memory" */
 uint8_t*        vm_base = g_mem;
 static mfc_engine g_mfc;
+spu_ipm_state* spu_ipm_for(spu_context* ctx) { (void)ctx; return &g_mfc.ipm; }
 static uint32_t g_evt = 0; static int g_evt_wrote = 0;
 
 u128 spu_rdch(spu_context* ctx, uint32_t ch) { (void)ctx; (void)ch; return spu_zero(); }
@@ -56,6 +58,7 @@ int main(void) {
     static uint8_t local_store[SPU_LS_SIZE];
     memset(local_store, 0, sizeof(local_store));
     int32_t rc = spu_run_lifted_job(spu_func_00000000, local_store, ARG_EA);
+    mfc_engine_destroy(&g_mfc);
 
     uint32_t result = be32(&g_mem[ARG_EA + 0x40]);   /* job wrote here, relative to its arg */
     int arg_ok   = (result == kInput);               /* job used the PPU-supplied arg EA */

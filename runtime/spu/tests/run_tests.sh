@@ -16,6 +16,8 @@ TOOLS="$REPO/tools"
 RUNTIME_SPU="$REPO/runtime/spu"
 
 GCC="${1:-${GCC:-gcc}}"
+THREAD_FLAGS=()
+[ "${OS:-}" = Windows_NT ] || THREAD_FLAGS=(-pthread)
 
 pass=0
 fail=0
@@ -44,7 +46,7 @@ for gen in "$HERE"/gen_test_*.py; do
     EXTRA=""
     [ -f "$HERE/test_${name}.deps" ] && . "$HERE/test_${name}.deps"
 
-    if "$GCC" -std=c11 -O2 -I "$gen_out" -I "$RUNTIME_SPU" \
+    if "$GCC" -std=gnu11 -O2 "${THREAD_FLAGS[@]}" -I "$gen_out" -I "$RUNTIME_SPU" \
         "$gen_out/spu_recomp.c" "$main" $EXTRA -o "$exe" \
         2> "$HERE/build_${name}.log"; then
         out=$("$exe" 2>&1) && rc=$? || rc=$?
