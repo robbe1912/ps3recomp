@@ -7664,7 +7664,7 @@ static u32 vc_upload(const rsx_state* state, u32 first, u32 count, int kind, int
     st.kind = (u32)kind; st.idx_ea = idx_ea; st.count = count; st.isz = isz;
     st.restart_en = state->restart_index_enable; st.restart = state->restart_index;
     st.stride = VP_VERT_STRIDE; st.n = b.count; st.nofreq = (u32)b.nofreq;
-    memcpy(st.active, b.active, sizeof st.active);
+    memcpy(st.active, b.active, b.count);
     memcpy(st.sl, b.slots, sizeof(rsx_vertex_fetch_slot) * b.count);
     memcpy(st.c, b.constants, sizeof st.c);
     u64 key = XXH3_64bits(&st, sizeof st); if (!key) key = 1;
