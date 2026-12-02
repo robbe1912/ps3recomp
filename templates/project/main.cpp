@@ -37,6 +37,7 @@
  * passthrough to <windows.h>; off Windows the toolkit's shim supplies the same
  * names over pthreads and mmap, so the call sites below are written once. */
 #include "win32_compat.h"
+#include "vm_watch.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -50,6 +51,9 @@
  * there is nothing to shim: the 15.6 ms default timer granularity this works
  * around is a Windows problem. */
 #include <timeapi.h>
+#endif
+#ifndef _WIN32
+#include <sys/mman.h>
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -276,7 +280,10 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
         uintptr_t base  = (uintptr_t)vm_base;
         if (vm_base && fault >= base && fault < base + VM_SIZE) {
             void* page = (void*)(fault & ~(uintptr_t)0xFFFF);
-            if (VirtualAlloc(page, 0x10000, MEM_COMMIT, PAGE_READWRITE))
+            vm_watch_change_begin(page, 0x10000);
+            void* committed = VirtualAlloc(page, 0x10000, MEM_COMMIT, PAGE_READWRITE);
+            vm_watch_change_end(page, 0x10000, committed != nullptr);
+            if (committed)
                 return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
@@ -295,7 +302,14 @@ static bool alloc_guest_vm(void)
      * front and lazily backed by the OS: only pages the title touches cost
      * anything. It stops below the 0xE0000000 mark, so ppu_vm_size arms the
      * loader's bounds check for what is left. */
-    vm_base = (uint8_t*)calloc(1, 0xE0000000u);
+    const char* watch = getenv("PS3RECOMP_VM_WRITE_WATCH");
+    if (watch && strcmp(watch, "1") == 0) {
+        vm_base = (uint8_t*)mmap(NULL, 0xE0000000u, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (vm_base == MAP_FAILED) vm_base = nullptr;
+    } else {
+        vm_base = (uint8_t*)calloc(1, 0xE0000000u);
+    }
     ppu_vm_size = 0xE0000000u;
 #endif
     return vm_base != nullptr;
@@ -333,6 +347,7 @@ int main(int argc, char** argv)
         fprintf(stderr, "ERROR: could not allocate the guest address space\n");
         return 1;
     }
+    vm_watch_enable();
 
     uint32_t entry = ppu_load_elf(argv[1]);
     if (!entry) {

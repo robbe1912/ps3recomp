@@ -31,6 +31,10 @@
 #include "../ppu_tls.h"
 #include "../../platform/win32_compat.h"      /* Sleep, GetTickCount64, threads on POSIX */
 #include "../../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
+#include "../../memory/vm_watch.h"
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 /* The lifted ppu_recomp.h already defines `struct ppu_context` (identical to
  * runtime/ppu/ppu_context.h by design -- "keep the two in sync"). A syscall
  * header included later (sys_ppu_thread.h -> lv2_syscall_table.h -> ppu_context.h)
@@ -1075,7 +1079,10 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
         uintptr_t base  = (uintptr_t)vm_base;
         if (vm_base && fault >= base && fault < base + VM_SIZE) {
             void* page = (void*)(fault & ~(uintptr_t)0xFFFF);
-            if (VirtualAlloc(page, 0x10000, MEM_COMMIT, PAGE_READWRITE))
+            vm_watch_change_begin(page, 0x10000);
+            void* committed = VirtualAlloc(page, 0x10000, MEM_COMMIT, PAGE_READWRITE);
+            vm_watch_change_end(page, 0x10000, committed != nullptr);
+            if (committed)
                 return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
@@ -1139,10 +1146,18 @@ int main(int argc, char** argv)
     vm_base = (uint8_t*)VirtualAlloc(NULL, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
     ppu_vm_size = 0;   /* full 32-bit space backed -> OOB guard unnecessary */
 #else
-    vm_base = (uint8_t*)calloc(1, 0xE0000000u);
+    const char* watch = getenv("PS3RECOMP_VM_WRITE_WATCH");
+    if (watch && strcmp(watch, "1") == 0) {
+        vm_base = (uint8_t*)mmap(NULL, 0xE0000000u, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (vm_base == MAP_FAILED) vm_base = nullptr;
+    } else {
+        vm_base = (uint8_t*)calloc(1, 0xE0000000u);
+    }
     ppu_vm_size = 0xE0000000u;
 #endif
     if (!vm_base) { printf("vm alloc failed\n"); return 1; }
+    vm_watch_enable();
 
     uint32_t entry = ppu_load_elf(elf);
     if (!entry) { printf("load failed\n"); return 1; }

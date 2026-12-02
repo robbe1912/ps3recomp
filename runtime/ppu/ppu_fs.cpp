@@ -18,6 +18,7 @@
 #include "ps3emu/nid.h"      /* ps3_compute_nid */
 #include "ps3emu/guest_call.h" /* ps3_invoke_guest: AIO completion is a guest OPD */
 #include "sdata_decrypt.h"   /* SDATA/EDAT (NPD) decryption for cellFsSdataOpen */
+#include "../memory/vm_watch_hooks.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -413,7 +414,9 @@ static void cellFsRead(ppu_context* ctx)
     long fpos_before = ftell(g_files[fd]);
     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
     fs_prefault(buf, nbytes);
+    vm_note_write(buf, (size_t)nbytes);
     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);   /* raw bytes, no swap */
+    vm_note_write_check(ferror(g_files[fd]) && errno == EFAULT, "cellFsRead");
     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
      * The intro cinematic is 28 seconds and this port renders it at a few frames
      * a second, so it cannot be watched to its end -- truncating the stream makes
@@ -865,8 +868,11 @@ static void cellFsAioRead(ppu_context* ctx)
         fs_prefault(buf, size);
         /* AIO reads are absolute -- they do not disturb the fd's own file
          * position, and the guest interleaves them freely across threads. */
-        if (HOST_FSEEK64(g_files[fd], offset) == 0)
+        if (HOST_FSEEK64(g_files[fd], offset) == 0) {
+            vm_note_write(buf, (size_t)size);
             n = fread(vm_base + buf, 1, (size_t)size, g_files[fd]);
+            vm_note_write_check(ferror(g_files[fd]) && errno == EFAULT, "cellFsAioRead");
+        }
         err = CELL_OK;
     }
     if (getenv("PS3_FSLOG"))

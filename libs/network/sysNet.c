@@ -50,6 +50,7 @@
 #include "sysNet.h"
 #include "../../runtime/ppu/ppu_context.h"
 #include "../../runtime/ppu/ppu_memory.h"
+#include "../../runtime/memory/vm_watch_hooks.h"
 #include "../../include/ps3emu/nid.h"
 #include "np_psnr.h"   /* np_psnr_p2p_port, NAT traversal on the P2P socket */
 
@@ -633,7 +634,13 @@ int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
 {
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
+    vm_note_write(EA(buf), len);
     int n = recv(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
+#ifdef _WIN32
+    vm_note_write_check(n == HOST_SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "recv");
+#else
+    vm_note_write_check(n == HOST_SOCKET_ERROR && errno == EFAULT, "recv");
+#endif
     if (net_trace() && n != HOST_SOCKET_ERROR) trace("recv", s, n, NULL);
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
 }
@@ -652,8 +659,14 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
         if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
         memset(&a, 0, sizeof(a));
         alen = sizeof(a);
+        vm_note_write(EA(buf), len);
         n = recvfrom(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len,
                      host_recv_flags(flags), (struct sockaddr*)&a, &alen);
+#ifdef _WIN32
+        vm_note_write_check(n == HOST_SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "recvfrom");
+#else
+        vm_note_write_check(n == HOST_SOCKET_ERROR && errno == EFAULT, "recvfrom");
+#endif
         if (n == HOST_SOCKET_ERROR) return host_fail();
         if (s_sockets[s].p2p && n > 0) {
             uint32_t un = (uint32_t)n;

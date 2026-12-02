@@ -9,6 +9,8 @@
 #include "sysPrxForUser.h"
 #include <ps3emu/guest_call.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32: translate + byte-swap */
+#include "../../runtime/memory/vm_watch_hooks.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -1092,12 +1094,14 @@ s32 sys_get_random_number(void* buf, u64 size)
 {
     if (!buf || size == 0) return CELL_EFAULT;
     buf = yz_g2h(buf);   /* guest EA -> host pointer before the OS fills it */
+    vm_note_host_write(buf, (size_t)size);
 
 #ifdef _WIN32
     /* Use BCryptGenRandom on Windows */
     #include <bcrypt.h>
     NTSTATUS status = BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)size,
                                        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    vm_note_write_check((uint32_t)status == 0xC0000005u, "sys_get_random_number");
     if (status != 0) {
         /* Fallback: fill with simple pseudo-random */
         u8* p = (u8*)buf;
@@ -1109,6 +1113,7 @@ s32 sys_get_random_number(void* buf, u64 size)
     FILE* f = fopen("/dev/urandom", "rb");
     if (f) {
         fread(buf, 1, (size_t)size, f);
+        vm_note_write_check(ferror(f) && errno == EFAULT, "sys_get_random_number");
         fclose(f);
     } else {
         u8* p = (u8*)buf;

@@ -16,6 +16,7 @@
 
 #include "../../include/ps3emu/ps3types.h"
 #include "../../include/ps3emu/error_codes.h"
+#include "vm_watch_hooks.h"
 
 #include <stdint.h>
 #include <stddef.h>
@@ -242,6 +243,8 @@ static inline int32_t vm_init(void)
         return CELL_ENOMEM;
     }
 #endif
+    vm_watch_forget_host(vm_base + VM_MAIN_MEM_BASE, VM_MAIN_MEM_SIZE, 1);
+    vm_watch_forget_host(vm_base + VM_STACK_BASE, VM_STACK_REGION, 1);
 
     /* The invariant every host-pointer-to-guest-address truncation rests on.
      * The reservations above hold it by construction; this is here so that a
@@ -262,12 +265,14 @@ static inline int32_t vm_init(void)
 static inline void vm_shutdown(void)
 {
     if (!vm_base) return;
+    vm_watch_change_begin(vm_base, (size_t)VM_TOTAL_SIZE);
 
 #ifdef _WIN32
     VirtualFree(vm_base, 0, MEM_RELEASE);
 #else
     munmap(vm_base, (size_t)VM_TOTAL_SIZE);
 #endif
+    vm_watch_change_end(vm_base, (size_t)VM_TOTAL_SIZE, 0);
 
     vm_base = NULL;
 }
@@ -280,14 +285,15 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
 {
     if (!VM_READY) return CELL_EFAULT;
     size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
+    vm_watch_change_begin(vm_base + addr, size);
 
 #ifdef _WIN32
-    if (!VirtualAlloc(vm_base + addr, size, MEM_COMMIT, PAGE_READWRITE))
-        return CELL_ENOMEM;
+    int ok = VirtualAlloc(vm_base + addr, size, MEM_COMMIT, PAGE_READWRITE) != NULL;
 #else
-    if (vm__mprotect_pages(addr, size, PROT_READ | PROT_WRITE) != 0)
-        return CELL_ENOMEM;
+    int ok = vm__mprotect_pages(addr, size, PROT_READ | PROT_WRITE) == 0;
 #endif
+    vm_watch_change_end(vm_base + addr, size, ok);
+    if (!ok) return CELL_ENOMEM;
 
     return CELL_OK;
 }
@@ -296,6 +302,7 @@ static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int wri
 {
     if (!VM_READY) return CELL_EFAULT;
     size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
+    vm_watch_change_begin(vm_base + addr, size);
 
 #ifdef _WIN32
     DWORD prot = PAGE_NOACCESS;
@@ -306,17 +313,17 @@ static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int wri
     else if (exec)             prot = PAGE_EXECUTE;
 
     DWORD old;
-    if (!VirtualProtect(vm_base + addr, size, prot, &old))
-        return CELL_EFAULT;
+    int ok = VirtualProtect(vm_base + addr, size, prot, &old) != 0;
 #else
     int prot = PROT_NONE;
     if (read)  prot |= PROT_READ;
     if (write) prot |= PROT_WRITE;
     if (exec)  prot |= PROT_EXEC;
 
-    if (vm__mprotect_pages(addr, size, prot) != 0)
-        return CELL_EFAULT;
+    int ok = vm__mprotect_pages(addr, size, prot) == 0;
 #endif
+    vm_watch_change_end(vm_base + addr, size, ok && read && write && !exec);
+    if (!ok) return CELL_EFAULT;
 
     return CELL_OK;
 }

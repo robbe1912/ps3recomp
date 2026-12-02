@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdio.h>
 #include "../platform/win32_compat.h"
+#include "../memory/vm_watch_hooks.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -66,7 +67,14 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
           uint8_t* p = vm_base + ((uintptr_t)pg[i] << 16);
           if (VirtualQuery(p, &mbi, sizeof mbi) == 0) return 0;
           if (mbi.State != MEM_COMMIT) {
-              if (!VirtualAlloc(p, 0x10000, MEM_COMMIT, PAGE_READWRITE)) return 0;
+#ifdef _WIN32
+              vm_watch_change_begin(p, 0x10000);
+#endif
+              int committed = VirtualAlloc(p, 0x10000, MEM_COMMIT, PAGE_READWRITE) != NULL;
+#ifdef _WIN32
+              vm_watch_change_end(p, 0x10000, committed);
+#endif
+              if (!committed) return 0;
           } else if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) {
               return 0;
           }

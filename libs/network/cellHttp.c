@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
+#include "../../runtime/memory/vm_watch_hooks.h"
 
 /* ---------------------------------------------------------------------------
  * Platform socket abstraction
@@ -716,7 +717,13 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
         /* buf is a guest address (the overflow copy above already translates
          * it); recv() into the raw value wrote to the host address of the same
          * number whenever a body outgrew the header read. */
+        vm_note_host_write(GUEST_PTR(buf, char*) + filled, want);
         int n = recv(t->sock, GUEST_PTR(buf, char*) + filled, (int)want, 0);
+#ifdef _WIN32
+        vm_note_write_check(n < 0 && WSAGetLastError() == WSAEFAULT, "cellHttp recv");
+#else
+        vm_note_write_check(n < 0 && errno == EFAULT, "cellHttp recv");
+#endif
         if (n < 0) {
             /* Error - if we already have some data, return it */
             if (filled > 0)

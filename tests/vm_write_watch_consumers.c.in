@@ -1,0 +1,82 @@
+/* Authored file bytes and host allocations only. */
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <bcrypt.h>
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include "runtime/memory/vm_watch.h"
+#include "libs/filesystem/cellFsUtility.h"
+#include "libs/network/cellSsl.h"
+
+uint8_t* vm_base;
+#define VM_SIZE (64u << 20)
+static uint8_t g_vm_page_bitmap[8192];
+#define GUEST_PTR(p, T) ((T)((p) ? (void*)(vm_base + (uint32_t)(uintptr_t)(p)) : (void*)0))
+/* Model only the file reader's big-endian scalar output. */
+static void vm_write64(uint32_t ea, uint64_t value)
+{
+    for (unsigned i = 0; i < 8; ++i) vm_base[ea + i] = (uint8_t)(value >> (56 - i * 8));
+}
+@FILE_READER@
+@SSL_RANDOM@
+@COMMIT_HANDLER@
+@DMA_COMMIT@
+
+int main(int argc, char** argv)
+{
+    assert(argc == 2);
+    vm_base = VirtualAlloc(NULL, VM_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert(vm_base);
+    assert(AddVectoredExceptionHandler(1, vm_commit_veh));
+    assert(vm_watch_enable());
+
+    const uint32_t file_ea = 0x100000, path_ea = 0x1000, result_ea = 0x2000;
+    strcpy((char*)vm_base + path_ea, argv[1]);
+    uint64_t before = vm_watch(file_ea, 8192); assert(before);
+    assert(cellFsUtilReadFile((const char*)(uintptr_t)path_ea, (void*)(uintptr_t)file_ea,
+                             8192, (u64*)(uintptr_t)result_ea) == CELL_OK);
+    for (unsigned i = 0; i < 8192; ++i) assert(vm_base[file_ea + i] == (uint8_t)(i * 13 + 5));
+    assert(vm_base[result_ea + 6] == 0x20 && vm_base[result_ea + 7] == 0);
+    assert(!vm_clean_since(file_ea, 8192, before) && !vm_watch(file_ea, 16));
+    puts("PASS production file reader keeps authored bytes");
+
+    const uint32_t random_ea = 0x200000;
+    before = vm_watch(random_ea, 64); assert(before);
+    errno = EFAULT;
+    assert(cellSslGetRandomNumber(vm_base + random_ea, 64) == CELL_OK);
+    assert(!vm_clean_since(random_ea, 64, before) && !vm_watch(random_ea, 64));
+    puts("PASS production random writer invalidates the range");
+
+    const uint32_t order = 0x280000;
+    vm_watch_stats_t before_stats = {0}, after_stats = {0};
+    vm_watch_stats(&before_stats);
+    before = vm_watch(order, 0x2000); assert(before);
+    vm_base[order] = 0x4c;
+    vm_watch_stats(&after_stats);
+    assert(vm_base[order] == 0x4c && after_stats.faults == before_stats.faults + 1);
+    assert(!vm_clean_since(order, 0x1000, before) && vm_clean_since(order + 0x1000, 0x1000, before));
+    puts("PASS watch handler runs before demand commit");
+
+    const uint32_t block = 0x300000;
+    before = vm_watch(block + 0x2000, 64); assert(before);
+    assert(VirtualFree(vm_base + block, 4096, MEM_DECOMMIT));
+    vm_base[block] = 0x6a;
+    assert(vm_base[block] == 0x6a && !vm_clean_since(block + 0x2000, 64, before));
+    puts("PASS production demand commit invalidates neighboring pages");
+
+    const uint32_t dma = 0x400000;
+    before = vm_watch(dma + 0x2000, 64); assert(before);
+    assert(VirtualFree(vm_base + dma, 4096, MEM_DECOMMIT));
+    assert(mfc_ea_range_committed(dma, 16));
+    vm_base[dma] = 0x7b;
+    assert(vm_base[dma] == 0x7b && !vm_clean_since(dma + 0x2000, 64, before));
+    puts("PASS production DMA commit invalidates neighboring pages");
+    return 0;
+}

@@ -687,7 +687,9 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         }
         size_t read_size = (size_t)set->fileSize;
         if (read_size > set->fileBufSize) read_size = set->fileBufSize;
+        vm_note_host_write(set->fileBuf, read_size);
         size_t got = fread(set->fileBuf, 1, read_size, fp);
+        vm_note_write_check(ferror(fp) && errno == EFAULT, "cellSaveData read");
         int failed = ferror(fp);
         if (fclose(fp) != 0) failed = 1;
         return failed ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : (s32)got;
