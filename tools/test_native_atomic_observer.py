@@ -55,8 +55,18 @@ def run(name,enabled,ppu_source=ppu_body,spu_source=spu_body,api=header):
     template=(ROOT/'tests/native_atomic_observer_ppu.cpp').read_text()
     assert template.count('/* FIXTURE_PRODUCTION_INSERT */')==1
     ppufile.write_text(template.replace('/* FIXTURE_PRODUCTION_INSERT */',ppu_source))
-    spufile.write_text('#include "native_atomic_observer_support.h"\n'+spu_source+
-        '\nint issue219_atomic(spu_context*c,uint32_t cmd){return spu_mfc_atomic(c,cmd);}\n')
+    # Authored stand-ins for the merge runtime. This fixture has no MFC
+    # registry and no merge configuration, so the experiment stays off here.
+    spufile.write_text('#include "native_atomic_observer_support.h"\n'
+        '#include "runtime/spu/spu_inplace_merge.h"\n'
+        'static spu_ipm_state fixture_ipm_state;\n'
+        'spu_ipm_state* spu_ipm_for(spu_context* s) { (void)s; return &fixture_ipm_state; }\n'
+        'int spu_ipm_on(void) { return 0; }\n'
+        'int spu_ipm_image_allowed(int image_id) { (void)image_id; return 0; }\n'
+        'int spu_ipm_learned(uint64_t key, int image_id, int any_image) '
+        '{ (void)key; (void)image_id; (void)any_image; return 0; }\n'
+        'void spu_ipm_learn(uint64_t key, int image_id) { (void)key; (void)image_id; }\n'
+        +spu_source+'\nint issue219_atomic(spu_context*c,uint32_t cmd){return spu_mfc_atomic(c,cmd);}\n')
     files=[ppufile,spufile,ROOT/'tests/native_atomic_observer_driver.cpp'];objects=[]
     for i,f in enumerate(files):
         obj=directory/(str(i)+('.obj' if msvc else '.o'));objects.append(obj)
