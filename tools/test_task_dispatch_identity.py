@@ -45,10 +45,11 @@ def main():
     begin = source.rfind('typedef struct {', 0, end)
     if begin < 0:
         raise ValueError('Actual async job type changed')
+    job_type = source[begin:end]
     fixture = args.fixture.read_text()
     if (repo/'runtime/platform/thread_name.h').exists():
         fixture = '#include "thread_name.h"\n' + fixture
-    compiled = fixture.replace('/* ACTUAL_JOB_TYPE */', source[begin:end]).replace('/* ACTUAL_DISPATCH_APIS */', bodies)
+    compiled = fixture.replace('/* ACTUAL_JOB_TYPE */', job_type).replace('/* ACTUAL_DISPATCH_APIS */', bodies)
     out = ROOT/'temp/checks'/datetime.datetime.now(datetime.timezone.utc).strftime('task-identity-%Y%m%dT%H%M%S.%fZ')
     out.mkdir(parents=True)
     unit = out/'fixture.c'
@@ -58,6 +59,8 @@ def main():
         definitions.append('EXPLICIT_TASK_API')
     if lifecycle:
         definitions.append('LIFECYCLE_API')
+    if 'spu_task_pool_item' in job_type:
+        definitions.append('TASK_POOL_API')
     if 'task_arg' in async_body.split('{', 1)[0]:
         definitions.append('ASYNC_HAS_ARGUMENT')
     includes = [repo/'runtime/spu', repo/'runtime/platform', repo/'tests']
@@ -82,7 +85,7 @@ def main():
         fixture_sha256=hashlib.sha256(args.fixture.read_bytes()).hexdigest(),
         exe_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(), command=command,
         returncode=run.returncode, explicit_api=explicit,
-        scope='Complete dispatch APIs; fingerprint interleaving and spawn adapters, no real threads or guest execution.'), indent=2))
+        scope='Complete dispatch APIs; fingerprint interleaving, spawn adapters and pool hand-off, no real threads or guest execution.'), indent=2))
     print('\n'.join(line for line in run.stdout.decode(errors='replace').splitlines()
                     if line.startswith(('FAIL', 'task identity fixture'))))
     print('Evidence:', out)
