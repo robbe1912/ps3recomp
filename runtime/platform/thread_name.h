@@ -10,8 +10,8 @@
  * include this header mid-file, next to the CreateThread call being named.
  * The implementation is in thread_name.c.
  */
-#ifndef PS3EMU_THREAD_NAME_H
-#define PS3EMU_THREAD_NAME_H
+#ifndef PS3RECOMP_PLATFORM_THREAD_NAME_H
+#define PS3RECOMP_PLATFORM_THREAD_NAME_H
 
 #include <stdint.h>
 
@@ -28,4 +28,4 @@ void ps3_thread_setname(uintptr_t thread_handle, const char* name);
 }
 #endif
 
-#endif /* PS3EMU_THREAD_NAME_H */
+#endif /* PS3RECOMP_PLATFORM_THREAD_NAME_H */
