@@ -100,9 +100,9 @@ def notify_build(directory, source):
     (directory/'build.log').write_text(built.stdout+built.stderr)
     assert built.returncode==0, 'Notify fixture must compile: '+str(directory/'build.log')
     return binary
-def notify_run(binary, mode="notify"):
+def notify_run(binary, mode="notify", extra=None):
     try:
-        r=subprocess.run([str(binary),mode],env=dict(env,SPURS_KERNEL_NOTIFY='1'),cwd=binary.parent,
+        r=subprocess.run([str(binary),mode],env=dict(env,SPURS_KERNEL_NOTIFY='1',**(extra or {})),cwd=binary.parent,
                          capture_output=True,text=True,timeout=20)
     except subprocess.TimeoutExpired:
         return None
@@ -115,14 +115,24 @@ print(r.stdout,end='')
 r=notify_run(out/'notify'/('fixture.exe' if os.name=='nt' else 'fixture'), 'fairness')
 assert r is not None and r.returncode==0, 'Elapsed fallback fairness failed: '+str(out/'notify')
 print(r.stdout,end='')
+# SPURS_KICK_EVENT=1: the same scenarios with the kick delivered through the
+# event; the 60 s timed pass means only the event can admit the work.
+KICK={'SPURS_KICK_EVENT':'1'}
+for mode in ('notify','fairness'):
+    r=notify_run(out/'notify'/('fixture.exe' if os.name=='nt' else 'fixture'), mode, KICK)
+    assert r is not None and r.returncode==0, 'Kick-event '+mode+' scenario failed: '+str(out/'notify')
+print('PASS notify and fairness scenarios with SPURS_KICK_EVENT=1')
 notify_mutants=[]
 if args.mutants:
-    start=production.index('            ULONGLONG now = GetTickCount64();')
-    end=production.index('            si->kicks = 0;',start)
-    changed=production[:start]+"""            if (!si->kicks && !si->stopping)
-                SleepConditionVariableSRW(&si->kick, &si->lock, SPURS_KERNEL_POLL_MS, 0);
-            timed = !si->kicks;
-"""+production[end:]
+    # A kick that keeps the pass untimed, and is not consumed, starves the
+    # fallback under continuous kicks.
+    before=('            timed = now >= next_poll;\n'
+            '            if (timed) next_poll = now + SPURS_KERNEL_POLL_100NS;\n'
+            '            si->kicks = 0;\n')
+    assert production.count(before)==1
+    changed=production.replace(before,
+        '            timed = now >= next_poll && !si->kicks;\n'
+        '            if (timed) next_poll = now + SPURS_KERNEL_POLL_100NS;\n')
     assert changed != production
     r=notify_run(notify_build(out/'notify-starved-fallback',changed), 'fairness')
     assert r is not None and r.returncode!=0 and 'elapsed fallback starved' in r.stdout+r.stderr
@@ -133,7 +143,7 @@ if args.mutants:
         ('no-publication-kick','    if (value) spurs_kick(si);\n    {   static int _n = 0;','    {   static int _n = 0;','ReadyCountStore notification'),
         ('no-returned-lane-kick','        spurs_kick(si);   /* a lane is free: admit kicked demand now */\n','','returned-lane notification'),
         ('untimed-admits-idle','if (!kicked && (!timed || (si->pass_no','if (!kicked && ((si->pass_no','untimed pass admitted unkicked work'),
-        ('stop-without-kick','si->stopping = 1; WakeAllConditionVariable(&si->wake); WakeAllConditionVariable(&si->kick);\n    ReleaseSRWLockExclusive(&si->lock);\n    if (si->coordinator)',
+        ('stop-without-kick','si->stopping = 1; WakeAllConditionVariable(&si->wake); spurs_poll_wake(si->poll_timer);\n    ReleaseSRWLockExclusive(&si->lock);\n    if (si->coordinator)',
                               'si->stopping = 1; WakeAllConditionVariable(&si->wake);\n    ReleaseSRWLockExclusive(&si->lock);\n    if (si->coordinator)',None)]:
         assert production.count(before)==1, name
         r=notify_run(notify_build(out/('notify-'+name),production.replace(before,after)))
@@ -143,6 +153,18 @@ if args.mutants:
             assert r is not None and r.returncode!=0 and failure in r.stdout+r.stderr, 'Mutant escaped or failed for another reason: '+name
         notify_mutants.append(name)
         print('PASS notify mutant '+name+' rejected')
+    # With SPURS_KICK_EVENT=1 a kick that does not set the event, or a wait
+    # that does not include it, leaves admission to the 60 s timed pass.
+    for name,before,after in [
+        ('kick-event-not-set','    if (si->kick_event) SetEvent(si->kick_event);\n    else spurs_poll_wake(si->poll_timer);',
+                              '    if (!si->kick_event) spurs_poll_wake(si->poll_timer);'),
+        ('wait-without-kick-event','                    WaitForMultipleObjects(2, wake, FALSE, INFINITE);\n',
+                                   '                    WaitForSingleObject(si->poll_timer, INFINITE);\n')]:
+        assert production.count(before)==1, name
+        r=notify_run(notify_build(out/('notify-'+name),production.replace(before,after)),'notify',KICK)
+        assert r is None or r.returncode!=0, 'Kick-event mutant escaped: '+name
+        notify_mutants.append(name)
+        print('PASS kick-event mutant '+name+' rejected')
 
 cases=[]
 if args.mutants:
