@@ -22,6 +22,24 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      # Same pin as windows.yml (#828). The runner image's MSVC STL 14.52 stops
+      # with STL1000 under the image's own LLVM 20.1.8. The pinned, hash-checked
+      # LLVM goes first on PATH, so the clang-cl the test picks is this one.
+      - name: Install LLVM 22 (clang-cl)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = '22.1.8'
+          $sha = '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c'
+          $exe = "$env:RUNNER_TEMP\LLVM-$ver-win64.exe"
+          Invoke-WebRequest "https://github.com/llvm/llvm-project/releases/download/llvmorg-$ver/LLVM-$ver-win64.exe" -OutFile $exe
+          $got = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $sha) { throw "LLVM installer sha256 $got, expected $sha" }
+          $dir = "$env:RUNNER_TEMP\llvm-$ver"
+          Start-Process -FilePath $exe -ArgumentList '/S', "/D=$dir" -Wait
+          if (-not (Test-Path "$dir\bin\clang-cl.exe")) { throw "clang-cl.exe missing after install" }
+          "$dir\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
       - run: python tools/test_spurs_attribute_hle.py --mutants
       - if: always()
         uses: actions/upload-artifact@v4
