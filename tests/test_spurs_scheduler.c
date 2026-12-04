@@ -22,6 +22,15 @@ static DWORD fixture_wait_single(HANDLE handle, DWORD ms) {
     if ((uintptr_t)handle == atomic_load(&fixture_park_timer)) atomic_store(&fixture_parked, 1);
     return WaitForSingleObject(handle, ms);
 }
+/* SPURS_KICK_EVENT=1: the coordinator waits on its kick event and the timer. */
+static DWORD fixture_wait_multiple(DWORD count, const HANDLE* handles, BOOL all, DWORD ms) {
+    for (DWORD i = 0; i < count; i++)
+        if ((uintptr_t)handles[i] == atomic_load(&fixture_park_timer)) atomic_store(&fixture_parked, 1);
+    return WaitForMultipleObjects(count, handles, all, ms);
+}
+#ifndef _WIN32
+typedef void* PTIMERAPCROUTINE;   /* the platform shim takes the routine as void* */
+#endif
 static BOOL fixture_set_timer(HANDLE handle, const LARGE_INTEGER* due, LONG period,
                               PTIMERAPCROUTINE completion, LPVOID arg, BOOL resume) {
     if ((uintptr_t)handle == atomic_load(&fixture_park_timer) && due->QuadPart == -1)
@@ -31,11 +40,13 @@ static BOOL fixture_set_timer(HANDLE handle, const LARGE_INTEGER* due, LONG peri
 #define QueryPerformanceCounter fixture_qpc
 #define QueryPerformanceFrequency fixture_qpf
 #define WaitForSingleObject fixture_wait_single
+#define WaitForMultipleObjects fixture_wait_multiple
 #define SetWaitableTimer fixture_set_timer
 #define spu_workload_dispatch_async fixture_unbounded_dispatch
 #include "../libs/spurs/cellSpurs.c"
 #undef spu_workload_dispatch_async
 #undef SetWaitableTimer
+#undef WaitForMultipleObjects
 #undef WaitForSingleObject
 #undef QueryPerformanceFrequency
 #undef QueryPerformanceCounter

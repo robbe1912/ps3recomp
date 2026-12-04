@@ -466,6 +466,7 @@ static struct SpursInst {
     /* SPURS_KERNEL_NOTIFY=1 only: the coordinator waits on this timer between
      * passes, and `kicks` counts publications it has not yet scanned for. */
     HANDLE poll_timer;
+    HANDLE kick_event;   /* SPURS_KICK_EVENT=1: the wake of a kick; NULL: the timer wakes */
     u32 kicks;
     HANDLE coordinator;
     struct SpursPmSlot slots[6];
@@ -565,18 +566,21 @@ static void spurs_kick(struct SpursInst* si)
 {
     if (!spurs_kernel_notify()) return;
     si->kicks++;
-    spurs_poll_wake(si->poll_timer);
+    if (si->kick_event) SetEvent(si->kick_event);
+    else spurs_poll_wake(si->poll_timer);
 }
 
 /* End the notify wait. The coordinator has ended. A kick reads the handle
  * under si->lock, so the handle is cleared under it. */
 static void spurs_poll_timer_close(struct SpursInst* si)
 {
-    HANDLE timer;
+    HANDLE timer, event;
     AcquireSRWLockExclusive(&si->lock);
     timer = si->poll_timer; si->poll_timer = NULL;
+    event = si->kick_event; si->kick_event = NULL;
     ReleaseSRWLockExclusive(&si->lock);
     if (timer) CloseHandle(timer);
+    if (event) CloseHandle(event);
 }
 
 static DWORD WINAPI spurs_kernel_thread(LPVOID p);
@@ -1890,7 +1894,14 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                  * timer to expire at once. */
                 spurs_poll_arm(si->poll_timer, next_poll);
                 ReleaseSRWLockExclusive(&si->lock);
-                WaitForSingleObject(si->poll_timer, INFINITE);
+                /* A kick that set the event before this wait ends it at
+                 * once; one consumed under the lock leaves a spare pass. */
+                if (si->kick_event) {
+                    HANDLE wake[2] = { si->kick_event, si->poll_timer };
+                    WaitForMultipleObjects(2, wake, FALSE, INFINITE);
+                } else {
+                    WaitForSingleObject(si->poll_timer, INFINITE);
+                }
                 AcquireSRWLockExclusive(&si->lock);
                 now = spurs_kernel_now();
             }
@@ -1984,6 +1995,7 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
     /* The notify wait needs its timer. Without one the coordinator keeps the
      * reference cadence of Sleep(1). */
     si->poll_timer = spurs_kernel_notify() ? spurs_poll_timer_create() : NULL;
+    si->kick_event = si->poll_timer ? spurs_kick_event_create() : NULL;
     memset(si->active, 0, sizeof(si->active));
     memset(si->idle, 0, sizeof(si->idle));
     for (u32 sn = 0; sn < si->nspus; sn++) {

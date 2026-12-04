@@ -40,17 +40,28 @@ WIRING = [
     ('uint64_t next_poll = notify ? spurs_kernel_now() + SPURS_KERNEL_POLL_100NS : 0;', 1),
     ('            uint64_t now = spurs_kernel_now();', 1),
     ('                spurs_poll_arm(si->poll_timer, next_poll);\n'
-     '                ReleaseSRWLockExclusive(&si->lock);\n'
-     '                WaitForSingleObject(si->poll_timer, INFINITE);\n'
+     '                ReleaseSRWLockExclusive(&si->lock);\n', 1),
+    ('                if (si->kick_event) {\n'
+     '                    HANDLE wake[2] = { si->kick_event, si->poll_timer };\n'
+     '                    WaitForMultipleObjects(2, wake, FALSE, INFINITE);\n'
+     '                } else {\n'
+     '                    WaitForSingleObject(si->poll_timer, INFINITE);\n'
+     '                }\n'
      '                AcquireSRWLockExclusive(&si->lock);\n'
      '                now = spurs_kernel_now();\n', 1),
+    ('    HANDLE kick_event;', 1),
+    ('    if (si->kick_event) SetEvent(si->kick_event);\n'
+     '    else spurs_poll_wake(si->poll_timer);', 1),
+    ('si->kick_event = si->poll_timer ? spurs_kick_event_create() : NULL;', 1),
+    ('    event = si->kick_event; si->kick_event = NULL;\n', 1),
+    ('    if (event) CloseHandle(event);\n', 1),
     ('            timed = now >= next_poll;\n'
      '            if (timed) next_poll = now + SPURS_KERNEL_POLL_100NS;\n', 1),
     ('si->poll_timer = spurs_kernel_notify() ? spurs_poll_timer_create() : NULL;', 1),
     ('spurs_poll_wake(si->poll_timer);', 3),
     ('spurs_poll_timer_close(si);', 2),
-    ('    timer = si->poll_timer; si->poll_timer = NULL;\n'
-     '    ReleaseSRWLockExclusive(&si->lock);\n'
+    ('    timer = si->poll_timer; si->poll_timer = NULL;\n', 1),
+    ('    ReleaseSRWLockExclusive(&si->lock);\n'
      '    if (timer) CloseHandle(timer);\n', 1),
     ('CloseHandle(si->poll_timer)', 0),
     ('GetTickCount64', 0),
@@ -77,6 +88,10 @@ HEADER_MUTANTS = [
      'due.QuadPart = deadline > now ? (LONGLONG)(deadline - now) : -1;'),
     ('wake-arms-one-second', '    due.QuadPart = -1;\n    SetWaitableTimer',
      '    due.QuadPart = -10000000;\n    SetWaitableTimer'),
+    ('kick-event-without-switch', "    if (!e || e[0] != '1' || e[1]) return NULL;\n", ''),
+    ('kick-event-any-prefix', "e[0] != '1' || e[1]", "e[0] != '1'"),
+    ('kick-event-manual-reset', 'return CreateEventW(NULL, FALSE, FALSE, NULL);',
+     'return CreateEventW(NULL, TRUE, FALSE, NULL);'),
 ]
 SOURCE_MUTANTS = [
     # name, text in libs/spurs/cellSpurs.c, replacement
@@ -87,11 +102,18 @@ SOURCE_MUTANTS = [
     ('clock-not-read-after-wait', '                now = spurs_kernel_now();\n', ''),
     ('period-in-ticks', 'next_poll = now + SPURS_KERNEL_POLL_100NS;', 'next_poll = now + SPURS_KERNEL_POLL_MS;'),
     ('wait-holds-lock',
-     '                ReleaseSRWLockExclusive(&si->lock);\n'
-     '                WaitForSingleObject(si->poll_timer, INFINITE);\n'
-     '                AcquireSRWLockExclusive(&si->lock);\n',
-     '                WaitForSingleObject(si->poll_timer, INFINITE);\n'),
-    ('kick-without-wake', '    si->kicks++;\n    spurs_poll_wake(si->poll_timer);', '    si->kicks++;'),
+     '                spurs_poll_arm(si->poll_timer, next_poll);\n'
+     '                ReleaseSRWLockExclusive(&si->lock);\n',
+     '                spurs_poll_arm(si->poll_timer, next_poll);\n'),
+    ('kick-without-wake', '    if (si->kick_event) SetEvent(si->kick_event);\n    else spurs_poll_wake(si->poll_timer);', ''),
+    ('kick-without-event', '    if (si->kick_event) SetEvent(si->kick_event);\n    else spurs_poll_wake(si->poll_timer);',
+     '    spurs_poll_wake(si->poll_timer);'),
+    ('wait-without-event', '                    WaitForMultipleObjects(2, wake, FALSE, INFINITE);\n',
+     '                    WaitForSingleObject(si->poll_timer, INFINITE);\n'),
+    ('event-without-timer', 'si->kick_event = si->poll_timer ? spurs_kick_event_create() : NULL;',
+     'si->kick_event = spurs_kick_event_create();'),
+    ('event-handle-not-cleared', '    event = si->kick_event; si->kick_event = NULL;\n', '    event = si->kick_event;\n'),
+    ('event-not-closed', '    if (event) CloseHandle(event);\n', ''),
     ('stop-without-wake',
      'si->stopping = 1; WakeAllConditionVariable(&si->wake); spurs_poll_wake(si->poll_timer);\n'
      '    ReleaseSRWLockExclusive(&si->lock);\n    if (si->coordinator)',
@@ -110,7 +132,10 @@ def compiler_command(compiler, harness, out, exe):
     if msvc_style:
         return [compiler, '/nologo', '/O2', '/clang:-Wno-everything', str(harness),
                 '/Fo' + str(out) + os.sep, '/Fe' + str(exe)]
-    return [compiler, '-std=c11', '-O2', str(harness), '-o', str(exe)]
+    # Off Windows the Win32 calls come from the platform shim, built and linked
+    # the way the Linux and macOS workflows build test_win32_compat.
+    return [compiler, '-std=gnu17', '-O2', str(harness),
+            str(ROOT / 'runtime/platform/win32_compat.c'), '-o', str(exe), '-lpthread']
 
 
 def build(out, harness):
@@ -160,6 +185,11 @@ def verify(exe):
     elapsed = sorted(int(fields['elapsed']) for fields in busy)
     assert elapsed[0] >= 15000, elapsed
     assert sum(value < TICK for value in elapsed) >= 4, elapsed
+    # Off Windows a millisecond tick also stays below TICK: a 0.3 ms busy wait
+    # reads 0 or 10000 on a millisecond clock, about 3000 on the counter.
+    fine = of_kind(records, 'fine')
+    assert len(fine) == 8, records
+    assert sum(2000 <= int(fields['elapsed']) < 10000 for fields in fine) >= 4, fine
 
     # The timer ends a wait at its deadline, below the tick.
     timer, = of_kind(records, 'timer')
@@ -183,6 +213,23 @@ def verify(exe):
     # The shortest sample shows the rule; load on the host lengthens the others.
     assert min(int(fields['elapsed']) for fields in signaled) < TICK, signaled
     assert 20000 <= min(int(fields['elapsed']) for fields in rearmed) < TICK, rearmed
+
+    # SPURS_KICK_EVENT: only the value 1 makes the event.
+    made = [fields['made'] for fields in of_kind(records, 'kick_switch')]
+    assert made == ['0', '0', '0', '1'], made
+    # A kick through the event ends a long wait on the event and the timer.
+    kick, = of_kind(records, 'kick')
+    assert kick['wait'] == '0' and 15000 <= int(kick['elapsed']) < 2500000, kick
+    kick_thread, = of_kind(records, 'kick_thread')
+    assert kick_thread['created'] == '1', kick_thread
+    # A kick before the wait ends it through the event; the event resets
+    # itself, so the next wait ends at the deadline of the timer.
+    pending = of_kind(records, 'pending')
+    reset = of_kind(records, 'reset')
+    assert len(pending) == len(reset) == 3, records
+    assert all(fields['wait'] == '0' for fields in pending), pending
+    assert all(fields['wait'] == '1' for fields in reset), reset
+    assert min(int(fields['elapsed']) for fields in pending) < TICK, pending
 
 
 def verify_wiring(source):

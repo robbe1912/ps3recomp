@@ -82,6 +82,21 @@ static inline int spurs_poll_arm(HANDLE timer, uint64_t deadline)
     return SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
 }
 
+/* SPURS_KICK_EVENT=1 (default off, read when the scheduler starts): a kick
+ * also sets an auto-reset event, and the coordinator waits on the event and
+ * the timer. A high-resolution timer armed to expire at once still ends the
+ * wait late: on a Windows 11 desktop (i7-12700K) a wait on such a timer ended
+ * 385 us (p10), 510 us (p50) and 990 us (p90) after the arm; an event ended
+ * it 2 us, 3 us and 58 us after SetEvent. The timer keeps the fallback
+ * deadline; the event only replaces the wake of a kick. 0 when the switch is
+ * off or the event cannot be made: the kick then keeps the timer wake. */
+static inline HANDLE spurs_kick_event_create(void)
+{
+    const char* e = getenv("SPURS_KICK_EVENT");
+    if (!e || e[0] != '1' || e[1]) return NULL;
+    return CreateEventW(NULL, FALSE, FALSE, NULL);
+}
+
 /* Make the timer signal at once. */
 static inline void spurs_poll_wake(HANDLE timer)
 {
