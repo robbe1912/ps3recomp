@@ -25,7 +25,7 @@ int main(int argc, char **argv) {
     }
     program(14, facing);
     assert(!strstr(plain, "SV_IsFrontFace"));
-    assert(strstr(facing, "bool rsx_front : SV_IsFrontFace"));
-    assert(strstr(facing, "input.rsx_front ? float4(1,1,1,1) : float4(-1,-1,-1,-1)"));
+    assert(strstr(facing, "bool _rsx_front : SV_IsFrontFace"));
+    assert(strstr(facing, "input._rsx_front ? float4(1,1,1,1) : float4(-1,-1,-1,-1)"));
     puts("PASS production FACING input and conditional system-value declaration");
 }

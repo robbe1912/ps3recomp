@@ -15,8 +15,8 @@
 #ifdef _DEBUG
 #include <crtdbg.h>
 #endif
-typedef struct { struct { unsigned address, border_color, filter; } textures[16]; } rsx_state;
-typedef struct { struct { unsigned address, border, filter; int set; } tex[16]; unsigned fp_addr; } D3D12DrawRecord;
+typedef struct { struct { unsigned address, border_color, filter, control0; } textures[16]; } rsx_state;
+typedef struct { struct { unsigned address, border, filter, ctrl0; int set; } tex[16]; unsigned fp_addr; } D3D12DrawRecord;
 typedef struct FakeHeap {
     ID3D12DescriptorHeap api;
     D3D12_SAMPLER_DESC descriptors[2048];

@@ -21,9 +21,11 @@ def function(name):
         end += 1
     return source[match.start():end]
 
-functions = '\n'.join(function(name) for name in
-                      ['rd_be16', 'rd_be32', 'spu_elf_image_size', 'ts_running',
-                       'ts_lock', 'ts_unlock', 'spu_taskset_task_exited'])
+functions = 'static uint32_t s_ts2[16]; static int s_n_ts2;\n#define SPU_ROUND_MAX 64\nstatic volatile uint64_t s_round[SPU_ROUND_MAX];\n'
+functions += '\n'.join(function(name) for name in
+                       ['rd_be16', 'rd_be32', 'spu_elf_image_size', 'ts_running',
+                        'ts_lock', 'ts_unlock', 'spu_taskset_is_v2', 'spu_taskset2_set_exit',
+                        'spu_taskset_round_drop', 'spu_taskset_start_pending', 'spu_taskset_task_exited'])
 fixture = (root / 'runtime/spu/tests/test_spu_taskset_elf_flags.c').read_text()
 fixture = fixture.replace('/* PRODUCTION_FUNCTIONS */', functions)
 env = {k: v for k, v in os.environ.items()

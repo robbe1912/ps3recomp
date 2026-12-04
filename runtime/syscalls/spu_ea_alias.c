@@ -29,6 +29,7 @@
 
 #include <stdint.h>
 #include <stdatomic.h>
+#include "user_arena.h"
 
 /* Allocation and mapper paths can register concurrently. Serialize writers
  * here while leaving all guest-address readers lock-free. */
@@ -79,8 +80,8 @@ static int spu_alias_in_table(uint32_t ea)
  * before a mixed-page reader can scan them. The internal blocking mutex
  * serializes writers; published range entries are immutable. */
 #define SPU_ALIAS_PAGE_SHIFT 12u
-#define SPU_ALIAS_WINDOW_LO  0x45000000u
-#define SPU_ALIAS_WINDOW_HI  0x50000000u
+#define SPU_ALIAS_WINDOW_LO  (PS3_USER_ARENA_BASE + 0x05000000u)
+#define SPU_ALIAS_WINDOW_HI  (PS3_USER_ARENA_BASE + 0x10000000u)
 #define SPU_ALIAS_PAGES      ((SPU_ALIAS_WINDOW_HI - SPU_ALIAS_WINDOW_LO) >> SPU_ALIAS_PAGE_SHIFT)
 enum { SPU_ALIAS_PAGE_IDENTITY = 0, SPU_ALIAS_PAGE_ALIAS = 1, SPU_ALIAS_PAGE_MIXED = 2 };
 static _Atomic uint8_t s_alias_page[SPU_ALIAS_PAGES];
@@ -181,13 +182,10 @@ uint32_t sysmem_spu_alias_fixup(uint32_t ea)
      * PS3 kernel range 0x90000000+ is never an SPU DMA target. Applied
      * BEFORE the +0x05000000 window so both aliases compose. */
     if ((ea & 0x80000000u) != 0u && ea < 0x90000000u)
-        return 0x40000000u | (ea & 0x3FFFFFFFu); /* bg_276: 0x00440440 is
-         * EBOOT .text; the posted queue arena lives at 0x4004xxxx+, so the
-         * bit31 mapping is into the sys_memory container arena, not low
-         * memory. [mfc-alias] probe in spu_channels.c verifies live. */
+        return PS3_USER_ARENA_BASE | (ea & 0x3FFFFFFFu);
     /* Registration determines the valid alias extent; larger allocation
      * arenas may place a registered primary above the old 0x50000000 end. */
-    if (ea < 0x45000000u) return ea;
+    if (ea < SPU_ALIAS_WINDOW_LO) return ea;
     uint32_t prim = ea - 0x05000000u;
     if (ea < SPU_ALIAS_WINDOW_HI) {
         const uint8_t state = atomic_load_explicit(

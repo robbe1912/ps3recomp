@@ -35,20 +35,25 @@ MUTANTS = [
 ]
 
 
-def build_and_run(name, source_text, compiler):
+def build_and_run(name, source_text, compiler, high):
     # Mirror the tree so the fixture's #include "../spu_ea_alias.c" resolves.
     folder = OUT / name
     tests = folder / 'tests'
     tests.mkdir(parents=True, exist_ok=True)
     (folder / 'spu_ea_alias.c').write_text(source_text, encoding='utf-8')
     shutil.copyfile(FIXTURE, tests / FIXTURE.name)
+    shutil.copyfile(SOURCE.with_name('user_arena.h'), folder / 'user_arena.h')
     exe = tests / ('fixture.exe' if os.name == 'nt' else 'fixture')
     src = str(tests / FIXTURE.name)
     if Path(compiler).stem.lower() in ('clang-cl', 'cl'):
         cmd = [compiler, '/nologo', '/O2', '/W3', '/WX', '/D_CRT_SECURE_NO_WARNINGS', src,
                '/Fo' + str(tests) + os.sep, '/Fe' + str(exe)]
+        if high:
+            cmd.insert(1, '/DPS3_USER_ARENA_HIGH=1')
     else:
         cmd = [compiler, '-std=gnu17', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread', src, '-o', str(exe)]
+        if high:
+            cmd.insert(1, '-DPS3_USER_ARENA_HIGH=1')
     b = subprocess.run(cmd, capture_output=True, text=True, errors='replace')
     (folder / 'build.log').write_text(' '.join(cmd) + '\n' + b.stdout + b.stderr, encoding='utf-8')
     if b.returncode:
@@ -67,23 +72,25 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     source = SOURCE.read_text(encoding='utf-8')
     report = dict(game_inputs=False)
-    prod = build_and_run('production', source, args.compiler)
-    report['production'] = prod
-    print(prod.get('output') or prod.get('log'))
-    ok = prod.get('build') == 0 and prod.get('returncode') == 0
-    if args.mutants:
-        report['mutants'] = {}
-        for name, before, after in MUTANTS:
-            assert source.count(before) == 1, name
-            mutated = source.replace(before, after)
-            if name == 'no-writer-lock':
-                mutated = mutated.replace('    spu_alias_record_unlock();', '    if (0) spu_alias_record_unlock();')
-            rec = build_and_run('mutant-' + name, mutated, args.compiler)
-            killed = rec.get('build') == 0 and rec.get('returncode') not in (0, None)
-            report['mutants'][name] = dict(killed=killed, record=rec)
-            state = 'killed' if killed else 'BUILD FAILED' if rec.get('build') else 'SURVIVED'
-            print(f'mutant {name}: {state}' + (f' ({rec["output"].splitlines()[-1]})' if killed else ''))
-            ok &= killed
+    ok = True
+    for mode, high in [('low', False), ('high', True)]:
+        prod = build_and_run('production-' + mode, source, args.compiler, high)
+        report['production-' + mode] = prod
+        print(mode, prod.get('output') or prod.get('log'))
+        ok &= prod.get('build') == 0 and prod.get('returncode') == 0
+        if args.mutants:
+            report['mutants-' + mode] = {}
+            for name, before, after in MUTANTS:
+                assert source.count(before) == 1, name
+                mutated = source.replace(before, after)
+                if name == 'no-writer-lock':
+                    mutated = mutated.replace('    spu_alias_record_unlock();', '    if (0) spu_alias_record_unlock();')
+                rec = build_and_run('mutant-' + mode + '-' + name, mutated, args.compiler, high)
+                killed = rec.get('build') == 0 and rec.get('returncode') not in (0, None)
+                report['mutants-' + mode][name] = dict(killed=killed, record=rec)
+                state = 'killed' if killed else 'BUILD FAILED' if rec.get('build') else 'SURVIVED'
+                print(f'mutant {mode} {name}: {state}' + (f' ({rec["output"].splitlines()[-1]})' if killed else ''))
+                ok &= killed
     (OUT / 'result.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     print('PASS' if ok else 'FAIL')
     return 0 if ok else 1

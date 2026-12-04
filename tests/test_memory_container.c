@@ -60,6 +60,11 @@ int main(void)
     uint32_t cid=reset();
     CHECK(allocate(0x600000,cid,SYS_MEMORY_PAGE_SIZE_1M,0x1004)==CELL_OK);
     uint32_t first=output(0x1004);
+#if defined(PS3_USER_ARENA_HIGH) && PS3_USER_ARENA_HIGH
+    CHECK(first==0x40000000u);
+#else
+    CHECK(first==0x10000000u);
+#endif
     CHECK(g_sys_mem_allocs[0].size==0x600000 && g_sys_mem_allocs[0].container_id==(int32_t)cid);
     CHECK(g_sys_mem_containers[cid-1].used_size==0x600000);
     ppu_context cpu={0};cpu.gpr[3]=0x100000;cpu.gpr[4]=SYS_MEMORY_PAGE_SIZE_1M;cpu.gpr[5]=0x1008;
@@ -87,19 +92,46 @@ int main(void)
     CHECK(allocate(0x100000,SYS_MEMORY_CONTAINER_MAX+1,0,0x1004)==RC(CELL_ESRCH));
     CHECK(allocate(0x100000,2,0,0x1004)==RC(CELL_ESRCH));
 
-    cid=reset();s_total_allocated=SYS_MEM_USER_TOTAL-0x100000;
+    cid=reset();g_sys_mem_containers[cid-1].used_size=0x700000;
     unchanged_error(cid,0x200000,0,0x1004,RC(CELL_ENOMEM));
     cid=reset();for(int i=0;i<SYS_MEMORY_ALLOC_MAX;i++)g_sys_mem_allocs[i].active=1;
     unchanged_error(cid,0x100000,0,0x1004,RC(CELL_ENOMEM));
-    cid=reset();g_sys_mem_bump_ptr=SYS_MEM_ALLOC_END;
+    cid=reset();
+    g_sys_mem_allocs[0].active=1;
+    g_sys_mem_allocs[0].addr=SYS_MEM_ALLOC_BASE;
+    g_sys_mem_allocs[0].size=SYS_MEM_ALLOC_END-SYS_MEM_ALLOC_BASE;
     unchanged_error(cid,0x100000,0,0x1004,RC(CELL_ENOMEM));
     cid=reset();conflict_start=SYS_MEM_ALLOC_BASE;conflict_end=SYS_MEM_ALLOC_BASE+0x100000;
+#if defined(PS3_USER_ARENA_HIGH) && PS3_USER_ARENA_HIGH
     CHECK(allocate(0x100000,cid,0,0x1004)==CELL_OK && output(0x1004)==conflict_end);
+#else
+    CHECK(allocate(0x100000,cid,0,0x1004)==CELL_OK && output(0x1004)==0x10000000u);
+#endif
+
+    cid=reset();
+    cpu=(ppu_context){0};cpu.gpr[3]=0x100000;cpu.gpr[6]=0x1008;
+    CHECK(sys_mmapper_allocate_address(&cpu)==CELL_OK);
+    uint32_t mapped=output(0x1008);
+    CHECK(allocate(0x100000,cid,0,0x1004)==CELL_OK);
+    uint32_t user=output(0x1004);
+    CHECK(user+0x100000<=mapped || mapped+0x100000<=user);
+
+    cid=reset();
+    CHECK(allocate(0x100000,cid,0,0x1004)==CELL_OK);user=output(0x1004);
+    cpu=(ppu_context){0};cpu.gpr[3]=0x100000;cpu.gpr[6]=0x1008;
+    CHECK(sys_mmapper_allocate_address(&cpu)==CELL_OK);mapped=output(0x1008);
+    CHECK(user+0x100000<=mapped || mapped+0x100000<=user);
+
+    cid=reset();
+    cpu=(ppu_context){0};cpu.gpr[3]=0x1008;cpu.gpr[4]=0x100000;
+    CHECK(sys_mmapper_allocate_memory(&cpu)==CELL_OK);mapped=output(0x1008);
+    CHECK(allocate(0x100000,cid,0,0x1004)==CELL_OK);user=output(0x1004);
+    CHECK(user+0x100000<=mapped || mapped+0x100000<=user);
 
     cid=reset();uint8_t* saved=vm_base;vm_base=NULL;
-    CHECK(allocate(0x100000,cid,0,0x1004)==RC(CELL_EFAULT));
+    CHECK(allocate(0x100000,cid,0,0x1004)==RC(CELL_ENOMEM));
     vm_base=saved;
-    CHECK(g_sys_mem_bump_ptr==0 && s_total_allocated==0 && g_sys_mem_containers[cid-1].used_size==0);
+    CHECK(g_sys_mem_bump_ptr==0 && s_total_allocated==0x800000 && g_sys_mem_containers[cid-1].used_size==0);
     CHECK(!g_sys_mem_allocs[0].active);
 #ifdef _WIN32
     CHECK(VirtualFree(vm_base,0,MEM_RELEASE));

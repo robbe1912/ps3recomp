@@ -47,7 +47,8 @@ static void scene_timeline_metadata(u32 op)
     FILE* f = fopen(path, "wb");
     if (!f) scene_timeline_fail("metadata open failed");
     fprintf(f, "op=%u fp=%08X exp32=%d vs=%d vertices=%u clear=%d\n",
-        op, dr->fp_addr, dr->fp_exp32, dr->vs_idx, dr->vertex_count, dr->is_clear);
+        op, dr->fp_addr, (dr->fp_ctrl & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS) != 0,
+        dr->vs_idx, dr->vertex_count, dr->is_clear);
     fprintf(f, "surface_format=%08X target=%08X mrt=%08X/%08X/%08X viewport=%u,%u,%u,%u cb_slot=%u\n",
         dr->rt_fmt, dr->rt_off, dr->rt_mrt[0], dr->rt_mrt[1], dr->rt_mrt[2],
         dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, dr->cb_slot);

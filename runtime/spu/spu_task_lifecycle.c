@@ -46,6 +46,11 @@ uint8_t* spu_task_running_locked(uint32_t ea)
     taskset_state* s = state(ea, 1); return s ? s->running : NULL;
 }
 static uint8_t mask(uint32_t id) { return (uint8_t)(0x80u >> (id & 7)); }
+static void write_byte(uint32_t ea, uint8_t* h, uint32_t offset, uint8_t value)
+{
+    PS3_WW_CHECK(ea + offset, value, 1);
+    h[offset] = value;
+}
 static int acquire(uint32_t ea, uint8_t* h, uint32_t id, int fresh, spu_task_owner* o)
 {
     if (!h || !o || id >= 128 || !ea) return 0;
@@ -75,9 +80,12 @@ int spu_task_start_locked(const spu_task_owner* o, uint8_t* h)
     taskset_state* s = state(o->taskset_ea, 0); uint32_t id = o->taskid;
     if (s->started[id]) return 0;
     s->started[id] = 1; uint8_t m = mask(id);
-    vm_write8(o->taskset_ea + id/8, h[id/8] | m);
-    vm_write8(o->taskset_ea + 0x10 + id/8, h[0x10 + id/8] & (uint8_t)~m);
-    vm_write8(o->taskset_ea + 0x20 + id/8, h[0x20 + id/8] & (uint8_t)~m);
+    spu_lockline_lock();
+    write_byte(o->taskset_ea, h, id/8, h[id/8] | m);
+    write_byte(o->taskset_ea, h, 0x10 + id/8, h[0x10 + id/8] & (uint8_t)~m);
+    write_byte(o->taskset_ea, h, 0x20 + id/8, h[0x20 + id/8] & (uint8_t)~m);
+    spu_coh_notify_write(o->taskset_ea);
+    spu_lockline_unlock();
     return 1;
 }
 int spu_task_finish_locked(const spu_task_owner* o, uint8_t* h, int explicit_exit)
@@ -87,12 +95,15 @@ int spu_task_finish_locked(const spu_task_owner* o, uint8_t* h, int explicit_exi
     if (!s->started[id]) return 0;
     uint8_t m = mask(id);
     s->running[id/8] &= (uint8_t)~m; s->started[id] = 0;
-    vm_write8(o->taskset_ea + id/8, h[id/8] & (uint8_t)~m);
+    spu_lockline_lock();
+    write_byte(o->taskset_ea, h, id/8, h[id/8] & (uint8_t)~m);
     if (explicit_exit) {
         for (unsigned offset = 0x10; offset <= 0x50; offset += 0x10)
-            vm_write8(o->taskset_ea + offset + id/8, h[offset + id/8] & (uint8_t)~m);
+            write_byte(o->taskset_ea, h, offset + id/8, h[offset + id/8] & (uint8_t)~m);
         s->active[id] = 0;
     }
+    spu_coh_notify_write(o->taskset_ea);
+    spu_lockline_unlock();
     return 1;
 }
 int spu_task_cancel_locked(const spu_task_owner* o, uint8_t* h)
@@ -100,8 +111,11 @@ int spu_task_cancel_locked(const spu_task_owner* o, uint8_t* h)
     if (!h || !spu_task_current_locked(o)) return 0;
     taskset_state* s = state(o->taskset_ea, 0); uint32_t id = o->taskid;
     s->running[id/8] &= (uint8_t)~mask(id); s->started[id] = 0;
-    vm_write8(o->taskset_ea + id/8, h[id/8] & (uint8_t)~mask(id));
-    vm_write8(o->taskset_ea + 0x10 + id/8, h[0x10 + id/8] | mask(id));
+    spu_lockline_lock();
+    write_byte(o->taskset_ea, h, id/8, h[id/8] & (uint8_t)~mask(id));
+    write_byte(o->taskset_ea, h, 0x10 + id/8, h[0x10 + id/8] | mask(id));
+    spu_coh_notify_write(o->taskset_ea);
+    spu_lockline_unlock();
     return 1;
 }
 int spu_task_reset_ls(uint64_t* stored, uint64_t generation, uint8_t* ls, size_t size, int* loaded)

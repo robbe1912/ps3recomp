@@ -94,5 +94,33 @@ int main(void) {
     return bool(failures)
 
 
+def check_live_clock():
+    if os.name == 'nt':
+        return
+    root = Path(__file__).resolve().parents[1]
+    sources = [
+        'runtime/spu/tests/test_spu_decrementer.c',
+        'runtime/spu/spu_drain.c', 'runtime/spu/spu_lockstep.c',
+        'runtime/spu/spu_coherency.c', 'runtime/spu/spu_workload.c',
+        'runtime/spu/spu_task_lifecycle.c', 'runtime/spu/spu_float_simd.c',
+        'runtime/memory/guest_read_sync.c',
+        'runtime/spu/spurs_policy.c', 'runtime/spu/spurs_job.c',
+        'runtime/spu/spu_tsp_weak.c', 'runtime/spu/spu_vm_pagemap.c',
+        'runtime/spu/spurs_policy_blob_weak.c', 'runtime/spu/spu_interp.c',
+        'runtime/platform/win32_compat.c',
+    ]
+    with tempfile.TemporaryDirectory(prefix='spu-decrementer-') as tmp:
+        binary = Path(tmp) / 'test'
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-w',
+                        '-I', str(root / 'include'), '-I', str(root / 'runtime/spu'),
+                        '-I', str(root / 'runtime/platform'),
+                        *[str(root / source) for source in sources],
+                        '-o', str(binary), '-lpthread', '-lm'], check=True)
+        subprocess.run([str(binary)], check=True, timeout=60)
+
+
 if __name__ == '__main__':
-    raise SystemExit(main())
+    result = main()
+    if not result:
+        check_live_clock()
+    raise SystemExit(result)

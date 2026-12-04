@@ -21,7 +21,9 @@ extern "C" {
 
 #define CELL_PAD_MAX_PORT_NUM       7
 #define CELL_PAD_MAX_CODES          64
-#define CELL_MAX_PADS               CELL_PAD_MAX_PORT_NUM
+/* The pad table has 127 entries (libio, RPCS3 pad_types.h); only the first
+ * CELL_PAD_MAX_PORT_NUM are reported in CellPadInfo arrays. */
+#define CELL_MAX_PADS               127
 
 /* Button bitmask constants (digital buttons, in button[2] low word) */
 #define CELL_PAD_CTRL_SELECT        (1 << 0)
@@ -187,6 +189,8 @@ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info);
 s32 cellPadSetPortSetting(u32 port_no, u32 port_setting);
 s32 cellPadInfoPressMode(u32 port_no);
 s32 cellPadSetPressMode(u32 port_no, u32 mode);
+s32 cellPadInfoSensorMode(u32 port_no);
+s32 cellPadSetSensorMode(u32 port_no, u32 mode);
 
 /* NID: 0x578E3C98 */
 s32 cellPadGetCapabilityInfo(u32 port_no, CellPadCapabilityInfo* info);

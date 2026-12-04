@@ -15,13 +15,13 @@ typedef struct rsx_texture_source_view {
 } rsx_texture_source_view;
 
 static int rsx_texture_source_view_init(uint32_t w, uint32_t h,
-        uint32_t format, int cube, uint32_t mips, uint64_t available,
+        uint32_t format, int cube, uint32_t mips, uint32_t pitch, uint64_t available,
         rsx_texture_source_view* out)
 {
     if (!out || !w || !h || w > 4096 || h > 4096 || mips > 32 ||
             (cube != 0 && cube != 1)) return 0;
     rsx_tex_layout layout;
-    rsx_texture_layout(format, w, h, &layout);
+    rsx_texture_layout_pitched(format, w, h, pitch, &layout);
     uint64_t face = layout.face_bytes, stride = face;
     if (!face) return 0;
     if (cube) {

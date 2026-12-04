@@ -14,12 +14,15 @@
 
 #include "../../runtime/memory/vm.h"   /* vm_commit */
 #include "cellAudio.h"
+#include "audio_pace.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read64, vm_write32 */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <math.h>
+#include "ps3emu/log_first.h"
+#include "ps3emu/thread_name.h"
 
 /* Event-queue push/lookup (runtime/syscalls/sys_event.c). Forward-declared
  * rather than including sys_event.h to avoid pulling PPU context/syscall
@@ -99,6 +102,7 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   #include <pthread.h>
   #include <unistd.h>
   #include <time.h>
+  #include <errno.h>   /* EINTR from clock_nanosleep */
   typedef pthread_t thread_t;
   typedef pthread_mutex_t mutex_t;
   #define mutex_init(m)    pthread_mutex_init(m, NULL)
@@ -144,6 +148,9 @@ static u64            s_audio_start_us = 0;
 
 /* Mixing thread */
 static unsigned long long g_audio_dropped;   /* frames the device had no room for */
+#ifdef _WIN32
+static unsigned g_audio_holes[CELL_AUDIO_PORT_MAX];   /* AUDIO_RATE: empty blocks right after a block with sound */
+#endif
 static volatile int  s_mix_thread_running = 0;
 static thread_t      s_mix_thread;
 #ifndef _WIN32
@@ -279,14 +286,30 @@ static int audio_backend_init(void)
     wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
     wfx.cbSize          = 0;
 
-    /* Request event-driven mode with a ~20ms buffer */
-    REFERENCE_TIME buf_duration = 200000; /* 20ms in 100ns units */
+    /* Event-driven, 60 ms by default (PS3_AUDIO_BUF_MS). The old 20 ms ran
+     * dry whenever the mixing thread lost the CPU for a moment -- with every
+     * core busy running SPU/PPU code that was often, and each time is an
+     * audible stutter (Bink cutscenes most of all). */
+    REFERENCE_TIME buf_duration = 600000; /* 60 ms in 100 ns units */
+    { const char* e = getenv("PS3_AUDIO_BUF_MS"); const int ms = e ? atoi(e) : 0;
+      if (ms >= 10 && ms <= 500) buf_duration = (REFERENCE_TIME)ms * 10000; }
     s_wasapi_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
+    /* Shared mode only takes the device's own mix format unless the stream
+     * asks the audio engine to convert: on a device not running 48 kHz stereo
+     * float (a 44.1 kHz or 5.1 output) Initialize failed with
+     * AUDCLNT_E_UNSUPPORTED_FORMAT and every title ran silent. */
+#ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+#define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM      0x80000000
+#endif
+#ifndef AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+#define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
+#endif
+    const DWORD convert = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     hr = s_wasapi_client->lpVtbl->Initialize(
         s_wasapi_client,
         AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK | convert,
         buf_duration, 0, &wfx, NULL);
 
     if (FAILED(hr)) {
@@ -294,7 +317,7 @@ static int audio_backend_init(void)
         hr = s_wasapi_client->lpVtbl->Initialize(
             s_wasapi_client,
             AUDCLNT_SHAREMODE_SHARED,
-            0, buf_duration, 0, &wfx, NULL);
+            convert, buf_duration, 0, &wfx, NULL);
         if (FAILED(hr)) {
             printf("[cellAudio] WASAPI Initialize failed: 0x%08lX\n", hr);
             s_wasapi_client->lpVtbl->Release(s_wasapi_client);
@@ -380,8 +403,15 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
     BYTE* buf = NULL;
     HRESULT hr = s_wasapi_render->lpVtbl->GetBuffer(s_wasapi_render, num_samples, &buf);
     if (SUCCEEDED(hr) && buf) {
+        /* PS3_MUTE=1: silence at the device, nothing else changes -- the
+         * title still gets a working cellAudio and the device still paces
+         * it, unlike PS3_NO_AUDIO, which sends the title down its no-audio
+         * path. For unattended runs. */
+        static int mute = -1;
+        if (mute < 0) mute = getenv("PS3_MUTE") ? 1 : 0;
         memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
-        s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, 0);
+        s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples,
+                                               mute ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
     }
 }
 
@@ -394,7 +424,7 @@ static int audio_backend_room(void)
     if (FAILED(hr)) {
         /* Device gone (AUDCLNT_E_DEVICE_INVALIDATED on a default-device
          * change, sleep, ...): pace on the clock rather than spin. */
-        static int _n = 0; if (_n++ < 4)
+        static int _n = 0; if (PS3_LOG_FIRST(_n, 4))
             fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
         return -1;
     }
@@ -488,6 +518,17 @@ static void audio_mix_one_block(void)
                         p, (unsigned long long)port->read_index, block_idx, map);
             } } }
 
+#ifdef _WIN32   /* reported by the Windows mix thread's AUDIO_RATE */
+        /* AUDIO_RATE: a block with nothing in it right after one with sound is a hole, the guest's audio engine late
+         * with it (what the mix then plays is a click or a gap, whatever the device does). */
+        { static int hole_on = -1; static u32 prev_nz[CELL_AUDIO_PORT_MAX];
+          if (hole_on < 0) hole_on = getenv("AUDIO_RATE") ? 1 : 0;
+          if (hole_on) { int nz = 0;
+            for (u32 s2 = 0; s2 < CELL_AUDIO_BLOCK_SAMPLES * nch; s2 += 2) if (src[s2] != 0.0f) { nz = 1; break; }
+            if (!nz && prev_nz[p]) g_audio_holes[p]++;
+            prev_nz[p] = nz; } }
+#endif
+
         for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
             float left, right;
             if (nch >= 2) {
@@ -555,11 +596,45 @@ static void audio_notify_event_queues(void)
     }
 }
 
+/* The loudest sample of the block just mixed (AUDIO_PEAK). */
+static float audio_mix_peak(void)
+{
+    float pk = 0.0f;
+    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
+        const float a = s_mix_buffer[i] < 0 ? -s_mix_buffer[i] : s_mix_buffer[i];
+        if (a > pk) pk = a;
+    }
+    return pk;
+}
+
+/* AUDIO_WAV=<file>: append the final mix as raw f32le stereo 48 kHz
+ * (ffmpeg -f f32le -ar 48000 -ac 2 -i <file>). */
+static void audio_dump_mix(void)
+{
+    static FILE* wf = (FILE*)-1;
+    if (wf == (FILE*)-1) { const char* e = getenv("AUDIO_WAV"); wf = e ? fopen(e, "wb") : NULL; }
+    if (wf) fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, wf);
+}
+
 #ifdef _WIN32
+static unsigned long long g_audio_underruns;
 static unsigned __stdcall audio_mix_thread_func(void* arg)
 {
     (void)arg;
+    ps3_thread_name("audio mix");
     printf("[cellAudio] Mixing thread started\n");
+
+    /* The device deadline is every few ms and the guest threads keep every
+     * core busy: run this one ahead of them (MMCSS "Pro Audio" when the
+     * service is there, the highest normal priority anyway). avrt.dll is
+     * loaded by hand so the runtime does not need avrt.lib to link. */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    { HMODULE avrt = LoadLibraryW(L"avrt.dll");
+      typedef HANDLE (WINAPI *set_mm_fn)(LPCWSTR, LPDWORD);
+      set_mm_fn set_mm = avrt ? (set_mm_fn)(void*)GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW") : NULL;
+      DWORD task = 0;
+      if (set_mm && !set_mm(L"Pro Audio", &task))
+          fprintf(stderr, "[cellAudio] MMCSS Pro Audio unavailable (%lu)%c", (unsigned long)GetLastError(), 10); }
 
     /* Pace to the device clock. The PS3 consumes one block every 5.33 ms;
      * the old Sleep(2)/Sleep(5) loop keyed on a queue depth the 1056-frame
@@ -572,6 +647,12 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
     while (s_mix_thread_running) {
         const int room = audio_backend_room();
         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
+#if AUDIO_BACKEND_WASAPI
+        /* Device queue under half a block: it is about to play silence (an
+         * audible click/stutter). AUDIO_RATE reports how often. */
+        if (room >= 0 && blocks > 64 &&
+            (UINT32)room + CELL_AUDIO_BLOCK_SAMPLES / 2 >= s_wasapi_buf_frames) g_audio_underruns++;
+#endif
         if (room < 0) {
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             const long long due = q0.QuadPart +
@@ -589,32 +670,28 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         /* AUDIO_PEAK=1: report the mixed block's peak amplitude periodically so
          * "is any port producing sound" is answerable (LBP Bink movie audio). */
         { static int _ap = -1; if (_ap < 0) _ap = getenv("AUDIO_PEAK") ? 1 : 0;
-          if (_ap) { static unsigned _n = 0; float pk = 0.0f;
-            for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
-                float a = s_mix_buffer[i]; if (a < 0) a = -a; if (a > pk) pk = a; }
+          if (_ap) { static unsigned _n = 0; const float pk = audio_mix_peak();
             if ((++_n % 200) == 0 || (pk > 0.001f && _n < 40))
                 fprintf(stderr, "[audio-peak] block#%u peak=%.4f\n", _n, pk); } }
-        /* AUDIO_WAV=<file>: append the final mix as raw f32le stereo 48 kHz
-         * (ffmpeg -f f32le -ar 48000 -ac 2 -i <file>). */
-        { static FILE* _wf = (FILE*)-1;
-          if (_wf == (FILE*)-1) { const char* e = getenv("AUDIO_WAV"); _wf = e ? fopen(e, "wb") : NULL; }
-          if (_wf) fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, _wf); }
+        audio_dump_mix();
         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
         /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
         { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
-          if (on) { static ULONGLONG t0; static unsigned n, z; static unsigned long long d0;
+          if (on) { static ULONGLONG t0; static unsigned n, z; static unsigned long long d0, u0;
             ULONGLONG now = GetTickCount64(); if (!t0) t0 = now; n++;
             { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
               if (!nz) z++; }
             if (now - t0 >= 5000) {
-                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, device buf %u%c",
+                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, underruns %llu, device buf %u, holes %u+%u%c",
                         n * 1000.0 / (now - t0), n ? 100.0 * z / n : 0.0, (g_audio_dropped - d0) * 1000.0 / (now - t0),
+                        g_audio_underruns - u0,
                 #if AUDIO_BACKEND_WASAPI
-                        (unsigned)s_wasapi_buf_frames, 10);
+                        (unsigned)s_wasapi_buf_frames, g_audio_holes[0], g_audio_holes[1], 10);
 #else
-                        0u, 10);
+                        0u, g_audio_holes[0], g_audio_holes[1], 10);
 #endif
-                n = z = 0; d0 = g_audio_dropped; t0 = now; } } }
+                g_audio_holes[0] = g_audio_holes[1] = 0;
+                n = z = 0; d0 = g_audio_dropped; u0 = g_audio_underruns; t0 = now; } } }
 
         /* Notify event queues */
         audio_notify_event_queues();
@@ -629,17 +706,60 @@ static void* audio_mix_thread_func(void* arg)
     (void)arg;
     printf("[cellAudio] Mixing thread started\n");
 
+    /* One block per guest audio period on the monotonic clock, the device's
+     * queue only guarding against the drift between its clock and ours
+     * (audio_pace.h). A fixed sleep after each block left the rate to the
+     * sleep's overshoot (197 blocks/s on Linux against the PS3's 187.5);
+     * pacing on the queue alone turned the guest's events into pairs on a
+     * device that pulls two blocks at once. */
+    const uint64_t ns_per_second = 1000000000ull;
+    struct timespec clock;
+    clock_gettime(CLOCK_MONOTONIC, &clock);
+    uint64_t now_ns = (uint64_t)clock.tv_sec * ns_per_second + (uint64_t)clock.tv_nsec;
+
+    audio_pace_state pacer;
+    audio_pace_init(&pacer, now_ns);
+
+    unsigned long blocks = 0; float peak = 0.0f;
     while (s_mix_thread_running) {
+        clock_gettime(CLOCK_MONOTONIC, &clock);
+        now_ns = (uint64_t)clock.tv_sec * ns_per_second + (uint64_t)clock.tv_nsec;
+
+        /* room() answers -1 while no device is open; the queue only guards the
+         * drift of a device that is. */
+        const int has_device = audio_backend_room() >= 0;
+        const u32 queued_blocks = has_device
+            ? audio_backend_queued_samples() / CELL_AUDIO_BLOCK_SAMPLES : 0;
+
+        const audio_pace_decision dec = audio_pace_decide(&pacer, now_ns, queued_blocks, has_device != 0);
+
+        if (dec.action == AUDIO_PACE_ACTION_SLEEP) {
+#if defined(__linux__)
+            const struct timespec deadline = { (time_t)(dec.deadline_ns / ns_per_second),
+                                               (long)(dec.deadline_ns % ns_per_second) };
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL) == EINTR) {}
+#else
+            /* macOS has no clock_nanosleep and coalesces its timers, so this
+             * sleeps the remaining time; the cadence is held by the deadline
+             * arithmetic, not by the sleep's precision. */
+            const struct timespec remain = { (time_t)(dec.sleep_ns / ns_per_second),
+                                             (long)(dec.sleep_ns % ns_per_second) };
+            nanosleep(&remain, NULL);
+#endif
+            continue;
+        }
+        if (dec.action == AUDIO_PACE_ACTION_SKIP) continue;   /* the queue is at HI */
+
         audio_mix_one_block();
+        audio_dump_mix();
         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
         audio_notify_event_queues();
-
-        u32 queued = audio_backend_queued_samples();
-        if (queued > CELL_AUDIO_BLOCK_SAMPLES * 4) {
-            usleep(5000);
-        } else {
-            usleep(2000);
-        }
+        /* AUDIO_PEAK=1: the loudest sample of every second of mixed output (187.5 blocks of 256). */
+        { static int pk_on = -1; if (pk_on < 0) pk_on = getenv("AUDIO_PEAK") ? 1 : 0;
+          if (pk_on) {
+              const float pk = audio_mix_peak(); if (pk > peak) peak = pk;
+              if (++blocks % 188 == 0) { fprintf(stderr, "[audio-peak] %lu s: peak %.4f\n", blocks / 188, peak); peak = 0.0f; }
+          } }
     }
 
     printf("[cellAudio] Mixing thread stopped\n");
@@ -816,12 +936,12 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
     u32 buf_samples = (u32)(nblk * CELL_AUDIO_BLOCK_SAMPLES * nch);
     port->buf_size = buf_samples * (u32)sizeof(float);
 
-    /* Keep audio outside sys_memory (0x40000000..0x50000000), the HLE heap
-     * (0x50000000..0x58000000), and sys_vm (0x60000000..0x70000000).
-     * Reserve two 1-MB pages per port so reopening reuses its own storage. */
-    u32 guest_buf = 0x58000000u + (u32)found * 0x200000u;
+    /* Each port reuses its own two pages in the runtime-owned audio window. */
+    _Static_assert(CELL_AUDIO_PORT_MAX * VM_AUDIO_PORT_SIZE <= VM_AUDIO_SIZE,
+                   "Audio port storage exceeds its reserved VM window");
+    u32 guest_buf = VM_AUDIO_BASE + (u32)found * VM_AUDIO_PORT_SIZE;
     u32 guest_ridx = guest_buf + 0x100000u;
-    if (vm_commit(guest_buf, 0x200000u) != CELL_OK) {
+    if (vm_commit(guest_buf, VM_AUDIO_PORT_SIZE) != CELL_OK) {
         port->in_use = 0;
         mutex_unlock(&s_audio_mutex);
         return CELL_AUDIO_ERROR_AUDIOSYSTEM;
@@ -1095,7 +1215,7 @@ s32 cellAudioGetPortConfig(u32 portNum, CellAudioPortConfig* config)
     vm_write32(cfg + 24, port->buf_size);                                   /* portSize */
     vm_write32(cfg + 28, (u32)port->port_addr);                             /* portAddr */
 
-    { static int _n = 0; if (_n++ < 24)
+    { static int _n = 0; if (PS3_LOG_FIRST(_n, 24))
         fprintf(stderr, "[cellAudio] GetPortConfig(port=%u) status=%s bufEA=0x%08X ridxEA=0x%08X\n",
                 portNum, port->running ? "RUN" : "READY",
                 (u32)port->port_addr, (u32)port->read_idx_addr); }

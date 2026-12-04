@@ -36,17 +36,19 @@ static int decode(rsx_state *state, u32 method, u32 data) { @DECODE@ return 1; }
 @KEY@
 typedef struct {
     u64 bias_key;
-    u32 vs_idx, vs_hash, gen, blend, nrt, rtfmt, exp32, ucode_hash, cmask, cull, cube_mask;
-    u64 alias_key;
+    u32 vs_idx, vs_hash, gen, blend, nrt, rtfmt, ctrl, ucode_hash, cmask, cull, cube_mask;
+    u32 unnorm_mask, unnorm_dim[16][3];
+    u64 alias_key, zs;
 } Entry;
 static struct {
     Entry vp_fp[1];
     u32 vp_gen;
 } s_d3d;
 static int matches(u64 bias_key) {
-    int i = 0, vs_idx = 0, nrt = 0, exp32 = 0;
-    u32 vs_hash = 0, blend = 0, rtfmt = 0, uhash = 0, cmask = 0, cull = 0, cube_mask = 0;
-    u64 alias_key = 0;
+    int i = 0, vs_idx = 0, nrt = 0;
+    u32 vs_hash = 0, blend = 0, rtfmt = 0, ctrl = 0, uhash = 0, cmask = 0, cull = 0, cube_mask = 0;
+    u32 unnorm_mask = 0, unnorm_dim[16][3] = {{0}};
+    u64 alias_key = 0, zs = 0;
     return @MATCH@;
 }
 static u32 bits(float v) {

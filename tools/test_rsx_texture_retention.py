@@ -20,13 +20,13 @@ def fixture(source):
 #include <string.h>
 #include "rsx_texture_profile.h"
 typedef uint32_t u32; typedef uint64_t u64; typedef uint8_t u8;
-typedef struct {void*res;u32 off,key,w,h,fmt,mips;u64 csum;int cube,used;u64 last_use;} VPTexSlot;
-static struct {VPTexSlot vp_tex[3];unsigned vp_tex_capacity;u64 vp_tex_use_serial;} s_d3d;
+typedef struct {void*res;u32 off,key,w,h,fmt,mips,pitch,last_frame;u64 csum;int cube,used;u64 last_use;} VPTexSlot;
+static struct {VPTexSlot vp_tex[3];unsigned vp_tex_capacity;u32 frame_count;u64 vp_tex_use_serial;} s_d3d;
 static u8 bytes[1024],*vm_base=bytes;
 #define TEX_CSUM(base,size) ((u32)*(base))
 """+helper+r"""
 static int pick(u32 key_off,int cube,u32 mips) {
-    u32 w=8,h=8,fmt=0x85,bpp=4,blkrow=0,blkrows=0;int dxt=0;
+    u32 w=8,h=8,fmt=0x85,bpp=4,blkrow=0,blkrows=0,pitch_arg=0;int dxt=0;
     rsx_texture_profile_call*profile=NULL;
 """+source[a:b]+r"""
     return slot>=0?slot:freeslot;
@@ -93,7 +93,7 @@ def main():
       'first-unused':source.replace('if (retention) freeslot = empty >= 0 ? empty : oldest;','/* historical first-unused selection */'),
       'pinned-eviction':source.replace('if (retention && !c->used)', 'if (retention)'),
       'no-hit-recency':source.replace('if (retention) c->last_use = serial;', ''),
-      'cube-stride-ignored':source.replace(' && (!retention || c->mips == mips)', ''),
+      'cube-stride-ignored':source.replace(' && c->mips == mips', ''),
     }
     for name,text in mutants.items():
         assert text!=source;mutant=build(text,name)

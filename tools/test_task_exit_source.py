@@ -9,10 +9,10 @@ import re
 import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
-def extract(source):
+def extract(source, name='spu_taskset_task_exited'):
     masked = re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
                     lambda m: ' '*len(m.group()), source, flags=re.S)
-    start = re.search(r'^static void spu_taskset_task_exited\s*\(', masked, re.M).start()
+    start = re.search(r'^(?:static )?(?:void|int) '+re.escape(name)+r'\s*\([^;{]*\)\s*\{', masked, re.M).start()
     brace = masked.index('{', start); depth = 1; end = brace+1
     while depth:
         depth += (masked[end] == '{') - (masked[end] == '}'); end += 1
@@ -26,7 +26,14 @@ def main():
     args = ap.parse_args(); repo = args.source.resolve()
     path = 'runtime/spu/spu_workload.c'
     raw = subprocess.run(['git','-C',str(repo),'show',args.baseline+':./'+path],capture_output=True,check=True).stdout if args.baseline else (repo/path).read_bytes()
-    body = extract(raw.decode('utf8'))
+    source = raw.decode('utf8')
+    body = extract(source)
+    if 'spu_taskset_start_pending(taskset_ea)' in body:
+        helpers = 'static uint32_t s_ts2[16]; static int s_n_ts2;\n#define SPU_ROUND_MAX 64\nstatic volatile uint64_t s_round[SPU_ROUND_MAX];\n'
+        helpers += '\n'.join(extract(source, name) for name in
+                            ['spu_taskset_is_v2', 'spu_taskset2_set_exit',
+                             'spu_taskset_round_drop', 'spu_taskset_start_pending'])
+        body = helpers + '\n' + body
     out = ROOT/'temp/checks'/datetime.datetime.now(datetime.timezone.utc).strftime('task-exit-%Y%m%dT%H%M%S.%fZ'); out.mkdir(parents=True)
     fixture = ROOT/'tests/test_task_exit_source.c'
     (out/'fixture.c').write_text(fixture.read_text(encoding='utf8').replace('/* ACTUAL_COMPLETION */',body),encoding='utf8')

@@ -5,6 +5,7 @@
  * return empty data, and RNG uses host OS entropy.
  */
 
+#include "../../runtime/memory/vm_watch_hooks.h"
 #include "cellSsl.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 -- out-params are guest EAs */
 #include "../../runtime/memory/vm_watch_hooks.h"

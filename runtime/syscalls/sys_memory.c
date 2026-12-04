@@ -3,8 +3,10 @@
  */
 
 #include "sys_memory.h"
+#include "user_arena.h"
 #include <stdio.h>
 #include <string.h>
+#include "../../include/ps3emu/log_first.h"   /* relative: tools/test_*memory*.py compile this file alone */
 
 /* ---------------------------------------------------------------------------
  * Globals
@@ -19,17 +21,28 @@ uint32_t g_sys_mem_bump_ptr = 0;
 
 /* Total user memory size (default 213 MB, after kernel reservation) */
 #define SYS_MEM_USER_TOTAL  (213 * 1024 * 1024)
+#define SYS_MEMORY_CONTAINER_DEFAULT 0xFFFFFFFFu   /* SYS_MEMORY_CONTAINER_ID_INVALID: the default container */
 
-/* Guest window handed out by sys_memory_allocate / sys_mmapper.
- * 0x40000000+ matches where the real lv2 places these allocations (verified
- * against an RPCS3 boot log of Yakuza: Dead Souls); the window is outside
- * the pre-committed main region, so pages are committed on demand. */
-#define SYS_MEM_ALLOC_BASE  0x40000000u
-/* Alias collision gaps consume virtual addresses, not user memory. Keep
- * sufficient VA space for the advertised physical pool and its alias gaps. */
-#define SYS_MEM_ALLOC_END   0x60000000u
+/* The default user and mapper domains are separate. Fork ports can select
+ * the high user arena and protect its arithmetic SPU aliases. */
+#define SYS_MEM_ALLOC_BASE  PS3_USER_ARENA_BASE
+#define SYS_MEM_ALLOC_END   PS3_USER_ARENA_END
+#define SYS_MAPPER_BASE     0x40000000u
+#define SYS_MAPPER_END      0xC0000000u
+static uint32_t s_mapper_bump_ptr = SYS_MAPPER_BASE;
+typedef struct mapper_reservation {
+    uint32_t start, end, next;
+} mapper_reservation;
+static mapper_reservation s_mapper_reservations[SYS_MEMORY_ALLOC_MAX];
+
 
 static uint32_t s_total_allocated = 0;
+static uint64_t (*s_image_query)(uint64_t addr, uint64_t end);
+
+void sys_memory_set_image_query(uint64_t (*query)(uint64_t addr, uint64_t end))
+{
+    s_image_query = query;
+}
 
 /* Guest threads are real host threads; serialize the bump allocator. */
 #ifdef _WIN32
@@ -60,77 +73,99 @@ static void write_be32(uint32_t addr, uint32_t val)
  * r4 = flags (page size)
  * r5 = pointer to receive allocated address (u32*)
  * -----------------------------------------------------------------------*/
-/* Both allocation syscalls share the same VA and physical-memory accounting. */
-static int64_t memory_allocate(uint32_t size, uint32_t flags,
-                               uint32_t addr_out, uint32_t container_id)
+/* Find an aligned gap among live user allocations. Freed blocks are reusable.
+ * The small runtime-injected window is reserved even when a port relocates it
+ * into this domain, and loaded ELF data/BSS remain owned by the image.
+ * Use 64-bit arithmetic for every exclusive range end. */
+static uint32_t user_address(uint32_t size, uint32_t alignment)
 {
-    uint32_t alignment = (flags & SYS_MEMORY_PAGE_SIZE_1M) ? 0x100000 : 0x10000;
-    size = VM_ALIGN_UP(size, alignment);
-    if (!size) return (int64_t)(int32_t)CELL_EINVAL;
+    uint64_t candidate = SYS_MEM_ALLOC_BASE;
+    for (;;) {
+        candidate = (candidate + alignment - 1u) & ~(uint64_t)(alignment - 1u);
+        if (candidate + size > SYS_MEM_ALLOC_END) return 0;
+        uint64_t next = s_image_query ? s_image_query(candidate, candidate + size) : candidate;
+        uint64_t injected = VM_HLE_INJECT_BASE;
+        if (candidate < injected + VM_HLE_INJECT_SIZE && injected < candidate + size &&
+            injected + VM_HLE_INJECT_SIZE > next)
+            next = injected + VM_HLE_INJECT_SIZE;
+        if (candidate < (uint64_t)VM_PPU_TLS_BASE + VM_PPU_TLS_SIZE &&
+            VM_PPU_TLS_BASE < candidate + size && (uint64_t)VM_PPU_TLS_BASE + VM_PPU_TLS_SIZE > next)
+            next = (uint64_t)VM_PPU_TLS_BASE + VM_PPU_TLS_SIZE;
+        for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; ++i) {
+            const sys_mem_alloc_info* a = &g_sys_mem_allocs[i];
+            uint64_t end = (uint64_t)a->addr + a->size;
+            if (a->active && candidate < end && a->addr < candidate + size && end > next)
+                next = end;
+        }
+        for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; ++i) {
+            const mapper_reservation* r = &s_mapper_reservations[i];
+            if (r->start && candidate < r->end && r->start < candidate + size && r->end > next)
+                next = r->end;
+        }
+#if defined(PS3_USER_ARENA_HIGH) && PS3_USER_ARENA_HIGH
+        extern int sysmem_alias_va_conflicts(uint32_t, uint32_t);
+        if (next == candidate && sysmem_alias_va_conflicts((uint32_t)candidate, size))
+            next = candidate + alignment;
+#endif
+        if (next == candidate) return (uint32_t)candidate;
+        candidate = next;
+    }
+}
 
+/* sys_memory_allocate and sys_memory_allocate_from_container share this. cid 0
+ * is the process's main pool. A container's memory already came out of that
+ * pool when it was created, so its allocations are charged to the container
+ * alone (its used_size), checked against its total. */
+static int64_t memory_allocate(uint64_t requested, uint32_t flags, uint32_t cid, uint32_t addr_out)
+{
+    uint32_t alignment = (flags & SYS_MEMORY_PAGE_SIZE_1M) ? 0x100000u : 0x10000u;
+    uint64_t rounded = (requested + alignment - 1u) & ~(uint64_t)(alignment - 1u);
+    if (!requested || requested > UINT32_MAX || !rounded || rounded > UINT32_MAX)
+        return (int64_t)(int32_t)CELL_EINVAL;
+    uint32_t size = (uint32_t)rounded;
     bump_lock();
-    sys_mem_container_info* container = NULL;
-    if (container_id) {
-        if (container_id > SYS_MEMORY_CONTAINER_MAX ||
-            !g_sys_mem_containers[container_id - 1].active) {
-            bump_unlock();
-            return (int64_t)(int32_t)CELL_ESRCH;
-        }
-        container = &g_sys_mem_containers[container_id - 1];
-        if (container->used_size > container->total_size ||
-            size > container->total_size - container->used_size) {
-            bump_unlock();
-            return (int64_t)(int32_t)CELL_ENOMEM;
-        }
-    }
-    if (s_total_allocated > SYS_MEM_USER_TOTAL ||
-        size > SYS_MEM_USER_TOTAL - s_total_allocated) {
-        bump_unlock();
-        return (int64_t)(int32_t)CELL_ENOMEM;
-    }
-
-    uint32_t address = VM_ALIGN_UP(g_sys_mem_bump_ptr ? g_sys_mem_bump_ptr : SYS_MEM_ALLOC_BASE, alignment);
-    extern int sysmem_alias_va_conflicts(uint32_t, uint32_t);
-    while (address <= SYS_MEM_ALLOC_END - size &&
-           sysmem_alias_va_conflicts(address, size)) address += alignment;
-    if (address > SYS_MEM_ALLOC_END - size) {
-        bump_unlock();
-        return (int64_t)(int32_t)CELL_ENOMEM;
+    sys_mem_container_info* ct = cid ? &g_sys_mem_containers[cid - 1] : NULL;
+    if (ct ? size > ct->total_size - ct->used_size
+           : size > SYS_MEM_USER_TOTAL - s_total_allocated) {
+        bump_unlock(); return (int64_t)(int32_t)CELL_ENOMEM;
     }
     int slot = -1;
-    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++)
+    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; ++i)
         if (!g_sys_mem_allocs[i].active) { slot = i; break; }
-    if (slot < 0) {
-        bump_unlock();
-        return (int64_t)(int32_t)CELL_ENOMEM;
-    }
-    int32_t rc = vm_commit(address, size);
-    if (rc != CELL_OK) {
-        bump_unlock();
-        return (int64_t)rc;
+    uint32_t addr = slot < 0 ? 0 : user_address(size, alignment);
+    if (!addr || vm_commit(addr, size) != CELL_OK) {
+        bump_unlock(); return (int64_t)(int32_t)CELL_ENOMEM;
     }
     extern void sysmem_alias_record(uint32_t, uint32_t);
-    sysmem_alias_record(address, size);
-    sys_mem_alloc_info* allocation = &g_sys_mem_allocs[slot];
-    allocation->addr = address;
-    allocation->size = size;
-    allocation->container_id = (int32_t)container_id;
-    allocation->page_size = alignment;
-    allocation->active = 1;
-    s_total_allocated += size;
-    if (container) container->used_size += size;
-    g_sys_mem_bump_ptr = address + size;
-    if (addr_out) write_be32(addr_out, address);
+    sysmem_alias_record(addr, size);
+    memset(vm_to_host(addr), 0, size);
+    sys_mem_alloc_info* a = &g_sys_mem_allocs[slot];
+    a->active = 1; a->addr = addr; a->size = size;
+    a->container_id = (int32_t)cid; a->page_size = alignment;
+    if (ct) ct->used_size += size;
+    else    s_total_allocated += size;
+    if (addr + size > g_sys_mem_bump_ptr) g_sys_mem_bump_ptr = addr + size;
     bump_unlock();
-    fprintf(stderr, "[sys_memory] allocate -> 0x%08X\n", address);
+    fprintf(stderr, "[sys_memory] allocate(size=0x%X, flags=0x%X, cid=%u) -> 0x%08X\n", size, flags, cid, addr);
+    if (addr_out) write_be32(addr_out, addr);
     return CELL_OK;
 }
 
 int64_t sys_memory_allocate(ppu_context* ctx)
 {
-    return memory_allocate(LV2_ARG_U32(ctx, 0), LV2_ARG_U32(ctx, 1),
-                           LV2_ARG_PTR(ctx, 2), 0);
+    return memory_allocate(LV2_ARG_U64(ctx, 0), LV2_ARG_U32(ctx, 1), 0, LV2_ARG_PTR(ctx, 2));
 }
+
+/* ---------------------------------------------------------------------------
+ * sys_memory_allocate_from_container (syscall 350)
+ *
+ * r3 = size, r4 = container id, r5 = flags, r6 = pointer to receive the address
+ *
+ * Was unregistered. MLB The Show 16 builds its animation and movie buffer pools
+ * ("SharedMemContAnim", "SharedMemContMovie") in containers carved from the
+ * default one; with no allocation the pool stayed empty and loading a match
+ * called a method on a NULL buffer.
+ * -----------------------------------------------------------------------*/
 
 /* LV2 350: size, container ID, page flags, output pointer (r3..r6). */
 int64_t sys_memory_allocate_from_container(ppu_context* ctx)
@@ -145,10 +180,12 @@ int64_t sys_memory_allocate_from_container(ppu_context* ctx)
     if (!alignment) return (int64_t)(int32_t)CELL_EINVAL;
     if (size % alignment) return (int64_t)(int32_t)CELL_EALIGN;
     if (size > UINT32_MAX) return (int64_t)(int32_t)CELL_ENOMEM;
-    if (!cid) return (int64_t)(int32_t)CELL_ESRCH;
+    if (!cid || (cid != SYS_MEMORY_CONTAINER_DEFAULT &&
+        (cid > SYS_MEMORY_CONTAINER_MAX || !g_sys_mem_containers[cid - 1].active)))
+        return (int64_t)(int32_t)CELL_ESRCH;
     if (!output) return (int64_t)(int32_t)CELL_EFAULT;
-    return memory_allocate((uint32_t)size, flags ? (uint32_t)flags : SYS_MEMORY_PAGE_SIZE_1M,
-                           output, cid);
+    return memory_allocate(size, flags ? (uint32_t)flags : SYS_MEMORY_PAGE_SIZE_1M,
+                           cid == SYS_MEMORY_CONTAINER_DEFAULT ? 0 : cid, output);
 }
 
 /* ---------------------------------------------------------------------------
@@ -159,17 +196,18 @@ int64_t sys_memory_allocate_from_container(ppu_context* ctx)
 int64_t sys_memory_free(ppu_context* ctx)
 {
     uint32_t addr = LV2_ARG_U32(ctx, 0);
-
     bump_lock();
     for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
-        sys_mem_alloc_info* allocation = &g_sys_mem_allocs[i];
-        if (allocation->active && allocation->addr == addr) {
-            s_total_allocated -= allocation->size;
-            if (allocation->container_id > 0 && allocation->container_id <= SYS_MEMORY_CONTAINER_MAX)
-                g_sys_mem_containers[allocation->container_id - 1].used_size -= allocation->size;
-            allocation->active = 0;
-            bump_unlock();
-            return CELL_OK;
+        if (g_sys_mem_allocs[i].active && g_sys_mem_allocs[i].addr == addr) {
+            /* The container is still active: one with live allocations
+             * cannot be destroyed. */
+            const int32_t cid = g_sys_mem_allocs[i].container_id;
+            if (cid > 0 && cid <= SYS_MEMORY_CONTAINER_MAX)
+                g_sys_mem_containers[cid - 1].used_size -= g_sys_mem_allocs[i].size;
+            else
+                s_total_allocated -= g_sys_mem_allocs[i].size;
+            g_sys_mem_allocs[i].active = 0;
+            bump_unlock(); return CELL_OK;
         }
     }
     bump_unlock();
@@ -244,23 +282,34 @@ int64_t sys_memory_get_page_attribute(ppu_context* ctx)
  *
  * r3 = pointer to receive container ID (u32*)
  * r4 = size
+ *
+ * The container's memory is taken out of the default pool here, as LV2 does:
+ * what the title reads back as the default pool's free size drops by it, and
+ * the pool answers ENOMEM when it does not have that much left.
  * -----------------------------------------------------------------------*/
 int64_t sys_memory_container_create(ppu_context* ctx)
 {
     uint32_t id_out_addr = LV2_ARG_PTR(ctx, 0);
     uint32_t size        = LV2_ARG_U32(ctx, 1);
 
+    bump_lock();
     int slot = -1;
     for (int i = 0; i < SYS_MEMORY_CONTAINER_MAX; i++) {
         if (!g_sys_mem_containers[i].active) { slot = i; break; }
     }
-    if (slot < 0)
-        return (int64_t)(int32_t)CELL_EAGAIN;
+    if (slot < 0) {
+        bump_unlock(); return (int64_t)(int32_t)CELL_EAGAIN;
+    }
+    if (size > SYS_MEM_USER_TOTAL - s_total_allocated) {
+        bump_unlock(); return (int64_t)(int32_t)CELL_ENOMEM;
+    }
 
     sys_mem_container_info* c = &g_sys_mem_containers[slot];
     c->active     = 1;
     c->total_size = size;
     c->used_size  = 0;
+    s_total_allocated += size;
+    bump_unlock();
 
     uint32_t container_id = (uint32_t)(slot + 1);
     if (id_out_addr != 0) {
@@ -274,6 +323,10 @@ int64_t sys_memory_container_create(ppu_context* ctx)
  * sys_memory_container_destroy
  *
  * r3 = container_id
+ *
+ * EBUSY while anything is still allocated in it, as on LV2: the slot would be
+ * reused, and freeing that allocation later would charge the new container.
+ * Otherwise its memory goes back to the default pool.
  * -----------------------------------------------------------------------*/
 int64_t sys_memory_container_destroy(ppu_context* ctx)
 {
@@ -282,17 +335,17 @@ int64_t sys_memory_container_destroy(ppu_context* ctx)
     if (container_id == 0 || container_id > SYS_MEMORY_CONTAINER_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    sys_mem_container_info* c = &g_sys_mem_containers[container_id - 1];
     bump_lock();
+    sys_mem_container_info* c = &g_sys_mem_containers[container_id - 1];
     if (!c->active) {
-        bump_unlock();
-        return (int64_t)(int32_t)CELL_ESRCH;
+        bump_unlock(); return (int64_t)(int32_t)CELL_ESRCH;
     }
     if (c->used_size) {
-        bump_unlock();
-        return (int64_t)(int32_t)CELL_EBUSY;
+        bump_unlock(); return (int64_t)(int32_t)CELL_EBUSY;
     }
+
     c->active = 0;
+    s_total_allocated -= c->total_size;
     bump_unlock();
     return CELL_OK;
 }
@@ -300,14 +353,30 @@ int64_t sys_memory_container_destroy(ppu_context* ctx)
 /* ---------------------------------------------------------------------------
  * sys_memory_container_get_size
  *
- * r3 = container_id
- * r4 = pointer to output struct: { u32 total, u32 used }
+ * r3 = pointer to output struct: sys_memory_info_t { u32 total, u32 available }
+ * r4 = container_id; SYS_MEMORY_CONTAINER_ID_INVALID (0xFFFFFFFF) means the
+ *      process's default container, i.e. the title's own user memory.
+ *
+ * The argument order and the second field were both wrong: the game passes the
+ * struct first, and the second word is what is still free, not what is used. A
+ * title carving a container out of the default one ("get the size, destroy,
+ * recreate smaller, create mine") got ESRCH, then a container id of 0.
  * -----------------------------------------------------------------------*/
 int64_t sys_memory_container_get_size(ppu_context* ctx)
 {
-    uint32_t container_id = LV2_ARG_U32(ctx, 0);
-    uint32_t out_addr     = LV2_ARG_PTR(ctx, 1);
+    uint32_t out_addr     = LV2_ARG_PTR(ctx, 0);
+    uint32_t container_id = LV2_ARG_U32(ctx, 1);
 
+    if (container_id == SYS_MEMORY_CONTAINER_DEFAULT) {
+        if (out_addr != 0) {
+            bump_lock();
+            const uint32_t avail = SYS_MEM_USER_TOTAL - s_total_allocated;
+            bump_unlock();
+            write_be32(out_addr + 0, SYS_MEM_USER_TOTAL);
+            write_be32(out_addr + 4, avail);
+        }
+        return CELL_OK;
+    }
     if (container_id == 0 || container_id > SYS_MEMORY_CONTAINER_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
 
@@ -317,7 +386,7 @@ int64_t sys_memory_container_get_size(ppu_context* ctx)
 
     if (out_addr != 0) {
         write_be32(out_addr + 0, c->total_size);
-        write_be32(out_addr + 4, c->used_size);
+        write_be32(out_addr + 4, c->total_size - c->used_size);
     }
 
     return CELL_OK;
@@ -331,41 +400,99 @@ int64_t sys_memory_container_get_size(ppu_context* ctx)
  * r5 = alignment
  * r6 = pointer to receive address (u32*)
  * -----------------------------------------------------------------------*/
+/* Mapper reservation and legacy direct mapping share their own cursor.
+ * Called with the allocator lock held. */
+static uint32_t mapper_address(uint64_t requested, uint64_t alignment, int reserve_only)
+{
+    if (!requested || requested > UINT32_MAX || !alignment ||
+        alignment > UINT32_MAX || (alignment & (alignment - 1u))) return 0;
+    int slot = -1;
+    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; ++i)
+        if (!s_mapper_reservations[i].start) { slot = i; break; }
+    if (slot < 0) return 0;
+    uint64_t addr = ((uint64_t)s_mapper_bump_ptr + alignment - 1u) & ~(alignment - 1u);
+    uint64_t size = (requested + alignment - 1u) & ~(alignment - 1u);
+    /* A reservation owns its entire aligned span. Recheck after every skip:
+     * an alignment adjustment can move it into another runtime-owned window. */
+    const uint64_t reserved[][2] = {
+        { VM_HLE_HEAP_BASE, (uint64_t)VM_HLE_HEAP_BASE + VM_HLE_HEAP_SIZE },
+        { VM_AUDIO_BASE, (uint64_t)VM_AUDIO_BASE + VM_AUDIO_SIZE },
+        { VM_SYS_VM_BASE, (uint64_t)VM_SYS_VM_BASE + VM_SYS_VM_SIZE },
+        { VM_HLE_INJECT_BASE, (uint64_t)VM_HLE_INJECT_BASE + VM_HLE_INJECT_SIZE }
+    };
+    for (;;) {
+        uint64_t next = s_image_query ? s_image_query(addr, addr + size) : addr;
+        for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); ++i)
+            if (addr < reserved[i][1] && reserved[i][0] < addr + size &&
+                reserved[i][1] > next) next = reserved[i][1];
+        for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; ++i) {
+            const sys_mem_alloc_info* a = &g_sys_mem_allocs[i];
+            const uint64_t end = (uint64_t)a->addr + a->size;
+            if (a->active && addr < end && a->addr < addr + size && end > next)
+                next = end;
+        }
+        extern int sysmem_alias_va_conflicts(uint32_t, uint32_t);
+        if (next == addr && size <= UINT32_MAX && addr + size <= SYS_MAPPER_END &&
+            sysmem_alias_va_conflicts((uint32_t)addr, (uint32_t)size))
+            next = addr + alignment;
+        if (next == addr) break;
+        addr = (next + alignment - 1u) & ~(alignment - 1u);
+    }
+    if (!size || addr + size > SYS_MAPPER_END || vm_commit((uint32_t)addr, (uint32_t)size) != CELL_OK)
+        return 0;
+    s_mapper_bump_ptr = (uint32_t)(addr + size);
+    mapper_reservation* reservation = &s_mapper_reservations[slot];
+    reservation->start = (uint32_t)addr;
+    reservation->end = s_mapper_bump_ptr;
+    reservation->next = reserve_only ? (uint32_t)addr : s_mapper_bump_ptr;
+    extern void sysmem_alias_record(uint32_t, uint32_t);
+    sysmem_alias_record((uint32_t)addr, (uint32_t)size);
+    return (uint32_t)addr;
+}
+
 int64_t sys_mmapper_allocate_address(ppu_context* ctx)
 {
-    uint32_t size      = LV2_ARG_U32(ctx, 0);
-    /* uint32_t flags  = LV2_ARG_U32(ctx, 1); */
-    uint32_t alignment = LV2_ARG_U32(ctx, 2);
-    uint32_t addr_out  = LV2_ARG_PTR(ctx, 3);
-
-    if (alignment == 0) alignment = 0x10000;
-    size = VM_ALIGN_UP(size, alignment);
-
+    uint64_t size = LV2_ARG_U64(ctx, 0);
+    uint64_t alignment = LV2_ARG_U64(ctx, 2);
+    uint32_t out = LV2_ARG_PTR(ctx, 3);
+    if (!alignment) alignment = 0x10000u;
+    if (alignment > UINT32_MAX || (alignment & (alignment - 1u)) || !size || size > UINT32_MAX)
+        return (int64_t)(int32_t)CELL_EINVAL;
     bump_lock();
-
-    if (g_sys_mem_bump_ptr == 0)
-        g_sys_mem_bump_ptr = SYS_MEM_ALLOC_BASE;
-
-    g_sys_mem_bump_ptr = VM_ALIGN_UP(g_sys_mem_bump_ptr, alignment);
-
-    if (g_sys_mem_bump_ptr + size > SYS_MEM_ALLOC_END) {
-        bump_unlock();
-        return (int64_t)(int32_t)CELL_ENOMEM;
-    }
-
-    uint32_t alloc_addr = g_sys_mem_bump_ptr;
-    g_sys_mem_bump_ptr += size;
-
+    uint32_t addr = mapper_address(size, alignment, 1);
     bump_unlock();
-
-    /* Commit the reserved region */
-    vm_commit(alloc_addr, size);
-
-    if (addr_out != 0) {
-        write_be32(addr_out, alloc_addr);
-    }
-
+    if (!addr) return (int64_t)(int32_t)CELL_ENOMEM;
+    if (out) write_be32(out, addr);
     return CELL_OK;
+}
+
+/* Claim a mapped block inside the caller's existing reservation. The loader's
+ * search-and-map bridge and the allocator share this ownership bookkeeping,
+ * so an unsuccessful request leaves all reservation cursors unchanged. */
+int64_t sys_mmapper_search_map_address(uint32_t start, uint32_t size, uint32_t* out)
+{
+    if (!out || !size) return (int64_t)(int32_t)CELL_EINVAL;
+    bump_lock();
+    mapper_reservation* found = NULL;
+    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; ++i) {
+        mapper_reservation* r = &s_mapper_reservations[i];
+        if (r->start && ((!start && !found) || (start >= r->start && start < r->end))) {
+            found = r; if (start) break;
+        }
+    }
+    if (!found) {
+        bump_unlock(); return (int64_t)(int32_t)CELL_EINVAL;
+    }
+    uint64_t addr = found->next;
+    if (start > addr) addr = start;
+    addr = (addr + 0xFFFFFu) & ~0xFFFFFull;
+    uint64_t end = (addr + size + 0xFFFFFu) & ~0xFFFFFull;
+    if (end > found->end || vm_commit((uint32_t)addr, size) != CELL_OK) {
+        bump_unlock(); return (int64_t)(int32_t)CELL_ENOMEM;
+    }
+    found->next = (uint32_t)end;
+    *out = (uint32_t)addr;
+    bump_unlock(); return CELL_OK;
 }
 
 /* ---------------------------------------------------------------------------
@@ -447,26 +574,15 @@ int64_t sys_mmapper_allocate_memory(ppu_context* ctx)
     if (size == 0)
         return (int64_t)(int32_t)CELL_EINVAL;
 
-    size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
-
     bump_lock();
-    if (g_sys_mem_bump_ptr == 0)
-        g_sys_mem_bump_ptr = SYS_MEM_ALLOC_BASE;
-    g_sys_mem_bump_ptr = VM_ALIGN_UP(g_sys_mem_bump_ptr, VM_PAGE_SIZE);
-    if (g_sys_mem_bump_ptr + size > SYS_MEM_ALLOC_END) {
-        bump_unlock();
-        return (int64_t)(int32_t)CELL_ENOMEM;
-    }
-    uint32_t addr = g_sys_mem_bump_ptr;
-    g_sys_mem_bump_ptr += size;
+    uint32_t addr = mapper_address(size, VM_PAGE_SIZE, 0);
     bump_unlock();
-
-    vm_commit(addr, size);
+    if (!addr) return (int64_t)(int32_t)CELL_ENOMEM;
 
     if (addr_out != 0)
         write_be32(addr_out, addr);
 
-    { static int n = 0; if (n++ < 4)
+    { static int n = 0; if (PS3_LOG_FIRST(n, 4))
         fprintf(stderr, "[sys_memory] mmapper_allocate_memory size=0x%X -> 0x%08X\n",
                 size, addr); }
 
@@ -522,11 +638,15 @@ int64_t sys_mmapper_map_shared_memory(ppu_context* ctx)
  * -----------------------------------------------------------------------*/
 void sys_memory_init(lv2_syscall_table* tbl)
 {
+    bump_lock();
     memset(g_sys_mem_allocs,     0, sizeof(g_sys_mem_allocs));
     memset(g_sys_mem_containers, 0, sizeof(g_sys_mem_containers));
     memset(g_sys_mmapper_shared, 0, sizeof(g_sys_mmapper_shared));
     g_sys_mem_bump_ptr = 0;
     s_total_allocated  = 0;
+    s_mapper_bump_ptr = SYS_MAPPER_BASE;
+    memset(s_mapper_reservations, 0, sizeof(s_mapper_reservations));
+    bump_unlock();
 
     lv2_syscall_register(tbl, SYS_MEMORY_ALLOCATE,             sys_memory_allocate);
     lv2_syscall_register(tbl, SYS_MEMORY_ALLOCATE_FROM_CONTAINER, sys_memory_allocate_from_container);

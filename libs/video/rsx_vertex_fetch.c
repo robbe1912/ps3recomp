@@ -2,6 +2,7 @@
  * ps3recomp - RSX guest vertex fetch (see rsx_vertex_fetch.h)
  */
 #include "rsx_vertex_fetch.h"
+#include "rsx_vertex_formats.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -127,8 +128,9 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
     const rsx_vertex_attrib* a = &st->vertex_attribs[idx];
     if (!a->enabled || a->stride == 0 || !vm_base) return;
 
-    /* Vertex frequency divisor (instancing). freq 0/1 = per-vertex. For
-     * freq > 1 the element index is either vertex/freq (DIVIDE: per-instance
+    /* Vertex frequency divisor (instancing). An ordinary array
+     * (rsx_vertex_freq_plain: freq 0, or 1 with DIVIDE) is per-vertex.
+     * Otherwise the element index is either vertex/freq (DIVIDE: per-instance
      * data advances once per freq verts) or vertex%freq (MODULO: a mesh
      * repeats every freq verts). NV4097_SET_FREQUENCY_DIVIDER_OPERATION's
      * per-attribute bit selects MODULO. DeferredShading's cube rings need
@@ -137,8 +139,9 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
      * instanced cubes drew with garbage transforms (only the baseplate,
      * which isn't instanced, survived). */
     u32 ei = vi;
-    if (a->frequency > 1) {
-        if (!vertex_nofreq())                   /* VP_NOFREQ: instancing kill-switch */
+    if (!rsx_vertex_freq_plain(a->frequency,
+                               (st->frequency_divider_op >> idx) & 1u)) {
+        if (!vertex_nofreq())
             ei = (st->frequency_divider_op & (1u << idx))
                      ? (vi % a->frequency)      /* MODULO: repeat mesh */
                      : (vi / a->frequency);     /* DIVIDE: per-instance */
@@ -179,21 +182,22 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
         for (u32 k = 0; k < n; k++)
             out[k] = (float)(s16)((p[k*2] << 8) | p[k*2+1]);
         break;
-    case 6: { /* CMP: one BE word containing signed 11/11/10-bit XYZ. */
-        u32 w = ((u32)p[0] << 24) | ((u32)p[1] << 16) |
-                ((u32)p[2] << 8) | (u32)p[3];
-        s32 x = (s32)(w & 0x7FFu);
-        s32 y = (s32)((w >> 11) & 0x7FFu);
-        s32 z = (s32)((w >> 22) & 0x3FFu);
-        if (x & 0x400) x -= 0x800;
-        if (y & 0x400) y -= 0x800;
-        if (z & 0x200) z -= 0x400;
-        out[0] = (float)x / 1023.0f;
-        out[1] = (float)y / 1023.0f;
-        out[2] = (float)z / 511.0f;
-        out[3] = 1.0f;
+    case 6: /* CMP: one big-endian word, x and y signed 11 bits, z signed 10,
+             * normalized. It fell to the float default, so a mesh with
+             * compressed normals was lit from garbage. Same decode as
+             * rsx_vertex_compact.c and rsx_live_draw.c. */
+        {
+            const u32 w = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+            s32 x = (s32)(w & 0x7FF);          if (x & 0x400) x -= 0x800;
+            s32 y = (s32)((w >> 11) & 0x7FF); if (y & 0x400) y -= 0x800;
+            s32 z = (s32)((w >> 22) & 0x3FF); if (z & 0x200) z -= 0x400;
+            out[0] = (float)x / 1023.0f;
+            out[1] = (float)y / 1023.0f;
+            out[2] = (float)z / 511.0f;
+            out[3] = 1.0f;
+            n = 4;
+        }
         break;
-    }
     case 7: /* UB256: u8 unnormalized */
         for (u32 k = 0; k < n; k++) out[k] = (float)p[k];
         break;
@@ -206,4 +210,14 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
         for (u32 k = 0; k < n; k++) out[k] = rsx_rd_bef(p + k * 4);
         break;
     }
+
+    /* When an attribute array is enabled with fewer than 4 components,
+     * missing components expand according to standard graphics hardware rules:
+     * missing y,z = 0.0, missing w = 1.0. A game may clear the constant
+     * register vertex_data4f to all zeros; leaving w=0 on a 3-component position
+     * array drops translation in the vertex shader and produces clip-space w=0,
+     * which causes the hardware clipper to discard every vertex. */
+    if (n < 4) out[3] = 1.0f;
+    if (n < 3) out[2] = 0.0f;
+    if (n < 2) out[1] = 0.0f;
 }

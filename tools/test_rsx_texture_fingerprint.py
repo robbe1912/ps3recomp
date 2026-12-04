@@ -19,14 +19,14 @@ int main(void){
     CHECK(XXH3_64bits("",0)==UINT64_C(0x2d06800538d394c2));
     for(unsigned i=0;i<sizeof bytes;i++)bytes[i]=(unsigned char)((i*17+(i>>5)*83)%251);
     rsx_texture_source_view v;
-    CHECK(rsx_texture_source_view_init(128,128,0xa5,0,1,sizeof bytes,&v));
+    CHECK(rsx_texture_source_view_init(128,128,0xa5,0,1,0,sizeof bytes,&v));
     CHECK(v.face_bytes==65536&&v.hashed_bytes==65536&&v.span_bytes==65536);
     uint64_t h=rsx_texture_source_fingerprint(bytes,&v);u32 old=tex_csum(bytes,65536);
     bytes[7]^=128;CHECK(tex_csum(bytes,65536)==old); /* actual old production misses this byte */
     CHECK(rsx_texture_source_fingerprint(bytes,&v)!=h);bytes[7]^=128;
     for(unsigned i=0;i<65536;i+=97){bytes[i]^=1;CHECK(rsx_texture_source_fingerprint(bytes,&v)!=h);bytes[i]^=1;}
     bytes[65535]^=1;CHECK(rsx_texture_source_fingerprint(bytes,&v)!=h);bytes[65535]^=1;
-    CHECK(rsx_texture_source_view_init(32,16,0xa5,1,3,sizeof bytes,&v));
+    CHECK(rsx_texture_source_view_init(32,16,0xa5,1,3,0,sizeof bytes,&v));
     CHECK(v.face_bytes==2048&&v.face_stride==2688&&v.span_bytes==15488&&v.hashed_bytes==12288);
     for(unsigned f=0;f<6;f++)memcpy(packed+f*2048,bytes+f*2688,2048);
     h=rsx_texture_source_fingerprint(bytes,&v);CHECK(h==XXH3_64bits(packed,sizeof packed));
@@ -34,19 +34,22 @@ int main(void){
         unsigned at=f*2688+i;bytes[at]^=64;CHECK(rsx_texture_source_fingerprint(bytes,&v)!=h);bytes[at]^=64;
     }
     bytes[2048]^=32;CHECK(rsx_texture_source_fingerprint(bytes,&v)==h);bytes[2048]^=32;
-    CHECK(!rsx_texture_source_view_init(32,16,0xa5,1,3,15487,&v));
-    CHECK(rsx_texture_source_view_init(16,16,0xa8,1,2,sizeof bytes,&v));
+    CHECK(!rsx_texture_source_view_init(32,16,0xa5,1,3,0,15487,&v));
+    CHECK(rsx_texture_source_view_init(16,16,0xa8,1,2,0,sizeof bytes,&v));
     CHECK(v.face_bytes==256&&v.face_stride==384&&v.span_bytes==2176); /* BC3: 16-byte blocks */
-    CHECK(rsx_texture_source_view_init(5,7,0xa6,0,1,sizeof bytes,&v));CHECK(v.face_bytes==32); /* BC1 */
-    CHECK(rsx_texture_source_view_init(5,7,0xa8,0,1,sizeof bytes,&v));CHECK(v.face_bytes==64); /* BC3 */
-    CHECK(rsx_texture_source_view_init(16,16,0xa4,0,1,sizeof bytes,&v));CHECK(v.face_bytes==512); /* packed 16-bit SOURCE */
-    CHECK(rsx_texture_source_view_init(32,16,0x85,0,1,sizeof bytes,&v));CHECK(v.face_bytes==2048); /* swizzled footprint */
-    CHECK(rsx_texture_source_view_init(16,16,0xa5,1,0,sizeof bytes,&v));CHECK(v.face_stride==1024);
-    CHECK(!rsx_texture_source_view_init(0,16,0xa5,0,1,sizeof bytes,&v));
-    CHECK(!rsx_texture_source_view_init(4097,16,0xa5,0,1,sizeof bytes,&v));
-    CHECK(!rsx_texture_source_view_init(16,16,0xa5,2,1,sizeof bytes,&v));
-    CHECK(!rsx_texture_source_view_init(16,16,0xa5,1,33,sizeof bytes,&v));
-    CHECK(!rsx_texture_source_view_init(4096,4096,0xa5,1,32,1024,&v));
+    CHECK(rsx_texture_source_view_init(5,7,0xa6,0,1,0,sizeof bytes,&v));CHECK(v.face_bytes==32); /* BC1 */
+    CHECK(rsx_texture_source_view_init(5,7,0xa8,0,1,0,sizeof bytes,&v));CHECK(v.face_bytes==64); /* BC3 */
+    CHECK(rsx_texture_source_view_init(16,16,0xa4,0,1,0,sizeof bytes,&v));CHECK(v.face_bytes==512); /* Packed source. */
+    CHECK(rsx_texture_source_view_init(32,16,0x85,0,1,0,sizeof bytes,&v));CHECK(v.face_bytes==2048);
+    CHECK(rsx_texture_source_view_init(16,16,0xa5,1,0,0,sizeof bytes,&v));CHECK(v.face_stride==1024);
+    CHECK(!rsx_texture_source_view_init(0,16,0xa5,0,1,0,sizeof bytes,&v));
+    CHECK(!rsx_texture_source_view_init(4097,16,0xa5,0,1,0,sizeof bytes,&v));
+    CHECK(!rsx_texture_source_view_init(16,16,0xa5,2,1,0,sizeof bytes,&v));
+    CHECK(!rsx_texture_source_view_init(16,16,0xa5,1,33,0,sizeof bytes,&v));
+    CHECK(!rsx_texture_source_view_init(4096,4096,0xa5,1,32,0,1024,&v));
+    CHECK(rsx_texture_source_view_init(4,4,0xa5,0,1,64,sizeof bytes,&v));
+    h=rsx_texture_source_fingerprint(bytes,&v);
+    bytes[200]^=1;CHECK(rsx_texture_source_fingerprint(bytes,&v)!=h);bytes[200]^=1;
     puts("PASS full 2D/six-face content, mip gaps/stride, BC1/BC3/packed/swizzled spans and actual sparse-path RED");return 0;
 }
 """

@@ -142,6 +142,20 @@ def read_symbols(buf, shs, load_bias=0):
     return funcs
 
 
+def text_image(buf, phs):
+    """(bytes, vaddr) spanning EVERY executable PT_LOAD segment, gaps zeroed.
+    Some task ELFs carry a second PF_X segment (TM level-load task: 0x34B00,
+    called from the main text); lifting only the first left it as stubs."""
+    xs = [ph for ph in phs if ph["type"] == 1 and (ph["flags"] & 1)]
+    if not xs:
+        raise SystemExit("No executable PT_LOAD segment found")
+    lo = min(ph["vaddr"] for ph in xs)
+    img = bytearray(max(ph["vaddr"] + ph["filesz"] for ph in xs) - lo)
+    for ph in xs:
+        img[ph["vaddr"] - lo:ph["vaddr"] - lo + ph["filesz"]] = buf[ph["off"]:ph["off"] + ph["filesz"]]
+    return bytes(img), lo
+
+
 def pick_text(phs):
     """Return (file_off, vaddr, size) of the executable PT_LOAD segment."""
     for ph in phs:
@@ -622,15 +636,16 @@ def detect_functions(buf, base_override=None, verbose=True, raw=False, *, load_b
         text_off, text_va, text_size = 0, base, len(buf)
     else:
         elf = parse_elf(buf)
-        text_off, text_va, text_size = pick_text(elf["phs"])
         if load_bias:
-            text_va += load_bias
-            if text_va < 0 or text_va + text_size > 0x40000:
-                raise ValueError("Biased executable segment lies outside SPU local store")
             elf["entry"] += load_bias
             for ph in elf["phs"]:
                 ph["vaddr"] += load_bias
-    code = buf[text_off:text_off + text_size]
+        text_off, text_va, _ = pick_text(elf["phs"])
+        code, text_va = text_image(buf, elf["phs"])
+        if load_bias and (text_va < 0 or text_va + len(code) > 0x40000):
+            raise ValueError("Biased executable segments lie outside SPU local store")
+    if raw:
+        code = buf[text_off:text_off + text_size]
     base = base_override if base_override is not None else text_va
     insns = disassemble_spu(code, base_addr=base)
     insns_by_addr = {ins.addr: ins for ins in insns}
@@ -754,8 +769,9 @@ def main():
         print(json.dumps(out_obj, indent=2))
 
     if args.code_out:
+        code = memoryview(buf)[text_off:text_off + size] if args.raw else text_image(buf, parse_elf(buf)["phs"])[0]
         with open(args.code_out, "wb") as f:
-            f.write(buf[text_off:text_off + size])
+            f.write(code)
         print(f"Wrote {args.code_out} ({size} bytes, base 0x{base:X})")
 
 

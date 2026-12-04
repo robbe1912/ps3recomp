@@ -37,6 +37,7 @@ static void address_record(D3D12DrawRecord* dr)
         dr->tex[u].address = st->textures[u].address;
         dr->tex[u].border = st->textures[u].border_color;
         dr->tex[u].filter = st->textures[u].filter;
+        dr->tex[u].ctrl0 = st->textures[u].control0;
     }
 }
 static int address_record_matches(const D3D12DrawRecord* dr)
@@ -46,7 +47,8 @@ static int address_record_matches(const D3D12DrawRecord* dr)
     for (unsigned u = 0; u < sizeof(dr->tex) / sizeof(dr->tex[0]); ++u)
         if (dr->tex[u].address != st->textures[u].address ||
             dr->tex[u].border != st->textures[u].border_color ||
-            dr->tex[u].filter != st->textures[u].filter) return 0;
+            dr->tex[u].filter != st->textures[u].filter ||
+            dr->tex[u].ctrl0 != st->textures[u].control0) return 0;
     return 1;
 }
 /* Returns true when changing heaps invalidated the caller's cached SRV table. */
@@ -64,13 +66,13 @@ static int address_bind(const D3D12DrawRecord* dr, ID3D12PipelineState* pso)
     if (!found) address_fail("active PSO sampler identity is absent");
     D3D12_SAMPLER_DESC desc[16];
     for (unsigned u = 0; u < 16; ++u) {
-        unsigned address = u == 0 ? 0x30303u : 0x10101u, border = 0;
-        if ((mask & (1u << u)) && u < sizeof(dr->tex) / sizeof(dr->tex[0]) && dr->tex[u].set) {
-            address = dr->tex[u].address; border = dr->tex[u].border;
-        }
-        if (!rsx_address_sampler(u, address, border, &desc[u])) {
-            fprintf(stderr, "[RSXADDRESS] unsupported address u%u value=%08X fp=%08X\n",
-                    u, address, dr->fp_addr); abort();
+        if ((mask & (1u << u)) && dr->tex[u].set) {
+            const unsigned key[4] = { dr->tex[u].address, dr->tex[u].filter,
+                                       dr->tex[u].ctrl0, dr->tex[u].border };
+            rsx_sampler_desc(key, &desc[u]);
+        } else {
+            const unsigned address = u == 0 ? 0x30303u : 0x10101u;
+            rsx_address_sampler(u, address, 0, &desc[u]);
         }
     }
     RsxAddressHeap* h = s_address_heaps;

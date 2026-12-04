@@ -11,7 +11,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 VIDEO = ROOT / "libs/video"
 OUT = ROOT / "build/fp-facing-tests"
-CASE = '    case 0xE: return "(input.rsx_front ? float4(1,1,1,1) : float4(-1,-1,-1,-1))";\n'
+CASE = '    case 0xE: return "(input._rsx_front ? float4(1,1,1,1) : float4(-1,-1,-1,-1))";\n'
 
 
 def main():
