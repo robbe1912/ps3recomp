@@ -33,7 +33,7 @@ def expand(source):
     )
     vc_impl = extract_between(
         source,
-        "enum { VC_N = 1u << 18",
+        "enum { VC_ENTRY_COUNT = 1u << 18",
         "#else /* !_WIN32 */",
     )
     template = (ROOT / "tests/rsx_vertex_cache_fixture.c.in").read_text(encoding="utf-8")

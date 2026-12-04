@@ -670,7 +670,7 @@ static void rdoc_frame_begin(u32 draws)
 {
     static int mind = -1;
     if (mind < 0) { const char* e = getenv("CELLMARK_DUMP_MINDRAWS"); mind = e ? atoi(e) : 0; }
-    if (!s_rdoc || !s_rdoc_pending || draws < (u32)mind) return;
+    if (!s_rdoc || !s_rdoc_pending || s_rdoc_owned_active || draws < (u32)mind) return;
     ((void (__cdecl*)(void*, void*))s_rdoc[RDOC_START_FRAME])(NULL, NULL);
     s_rdoc_pending = 0;
     s_rdoc_active = 1;
@@ -6479,7 +6479,7 @@ skip_dump_consider: ;
             fprintf(stderr, "[D3D12] Present failed: 0x%08X\n", (unsigned)present_hr);
             abort();
         }
-        rdoc_present(s_d3d.device,s_d3d.hwnd);
+        rdoc_present(s_d3d.device,s_d3d.hwnd,s_rdoc_active);
         rsx_record_batch_presented(&s_record_batch);
         vc_frame();
     }
@@ -8781,7 +8781,7 @@ void rsx_d3d12_backend_present(void)
  * Needs PS3RECOMP_VM_WRITE_WATCH=1. RSX_VC_CACHE_MB: arena size (default 256).
  * RSX_VC_CACHE_VERIFY=1: every 512th hit is also converted into scratch memory
  * and compared. RSX_VC_CACHE_STATS=1: a [VCACHE] line every 600 presents. */
-enum { VC_N = 1u << 18, VC_PROBE = 16, VC_SWITCH_GAP = 120, VC_VERIFY_EVERY = 512 };
+enum { VC_ENTRY_COUNT = 1u << 18, VC_PROBE = 16, VC_SWITCH_GAP = 120, VC_VERIFY_EVERY = 512 };
 typedef struct {
     u64 key, ep_idx, ep[8];
     u32 idx_ea, idx_len, ea[8], len[8];
@@ -8790,7 +8790,7 @@ typedef struct {
     u8 used, arena, nspan, valid;
 } vc_ent;
 typedef struct { ID3D12Resource* res; u8* mem; D3D12_GPU_VIRTUAL_ADDRESS gpu; u32 top, gen; } vc_arena;
-static vc_ent* s_vc;
+static vc_ent* s_vc_entries;
 static vc_arena s_vca[2];
 static u32 s_vca_bytes, s_vca_active, s_vc_frame = 1, s_vc_last_switch;
 static int s_vc_on = -1, s_vc_verify, s_vc_stats;
@@ -8830,8 +8830,8 @@ static void vc_shutdown(void)
         }
         memset(&s_vca[i], 0, sizeof s_vca[i]);
     }
-    free(s_vc);
-    s_vc = NULL;
+    free(s_vc_entries);
+    s_vc_entries = NULL;
     s_vca_bytes = 0;
     s_vca_active = 0;
     s_vc_on = -1;
@@ -8848,8 +8848,8 @@ static int vc_enabled(void)
     if (mb < 16) mb = 16;
     if (mb > 1024) mb = 1024;
     s_vca_bytes = mb << 20;
-    s_vc = (vc_ent*)calloc(VC_N, sizeof *s_vc);
-    if (!s_vc) return 0;
+    s_vc_entries = (vc_ent*)calloc(VC_ENTRY_COUNT, sizeof *s_vc_entries);
+    if (!s_vc_entries) return 0;
     for (int i = 0; i < 2; i++) {
         rsx_upload_buffer b = {0};
         if (!vp_upload_allocate(NULL, s_vca_bytes, &b)) {
@@ -8865,7 +8865,7 @@ static int vc_enabled(void)
     }
     e = getenv("RSX_VC_CACHE_VERIFY"); s_vc_verify = e && e[0] == '1';
     e = getenv("RSX_VC_CACHE_STATS"); s_vc_stats = e && e[0] == '1';
-    fprintf(stderr, "[VCACHE] on: 2 x %u MiB arenas, %u entries%s\n", mb, (unsigned)VC_N, s_vc_verify ? ", verify" : "");
+    fprintf(stderr, "[VCACHE] on: 2 x %u MiB arenas, %u entries%s\n", mb, (unsigned)VC_ENTRY_COUNT, s_vc_verify ? ", verify" : "");
     s_vc_on = 1;
     return 1;
 }
@@ -8942,7 +8942,7 @@ static u32 vc_upload(const rsx_state* state, u32 first, u32 count, int kind, int
     u64 key = XXH3_64bits(&st, sizeof st); if (!key) key = 1;
     vc_ent* e = NULL; vc_ent* victim = NULL;
     for (u32 n = 0; n < VC_PROBE; n++) {
-        vc_ent* c = &s_vc[((u32)key + n) & (VC_N - 1)];
+        vc_ent* c = &s_vc_entries[((u32)key + n) & (VC_ENTRY_COUNT - 1)];
         if (c->used && c->key == key) { e = c; break; }
         if (!c->used) { if (!victim || victim->used) victim = c; }
         else if (!victim || (victim->used && c->last_frame < victim->last_frame)) victim = c;
