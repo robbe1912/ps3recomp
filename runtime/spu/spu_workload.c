@@ -1035,7 +1035,7 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
  * each task because the next task uses the same stack. */
 static void spu_async_pool_run(void* p)
 {
-    static __declspec(thread) int t_guarantee;
+    static SPU_THREAD_LOCAL int t_guarantee;
     if (!t_guarantee) { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); t_guarantee = 1; }
     spu_async_run((spu_async_job*)p);
     { ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
