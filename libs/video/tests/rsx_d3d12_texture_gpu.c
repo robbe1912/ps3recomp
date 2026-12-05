@@ -53,8 +53,13 @@ static void pixels(int r,int g,int b){
  D3D12_RANGE wr={0,0};rb->lpVtbl->Unmap(rb,0,&wr);
 }
 static int upload(unsigned id){return vp_upload_tex_slot_impl(0x1000+id*0x10000,128,128,0xa5,0,1,0,NULL);}
+/* The full case pins two textures across a blocked queue. Check them here,
+ * while the retiring thread is still blocked, then open the gate. */
+static ID3D12Resource*held_a,*held_b;
 static DWORD WINAPI release_gate(void* value){
- Sleep(500);ID3D12Fence*gate=value;return FAILED(gate->lpVtbl->Signal(gate,1))?1:0;
+ ID3D12Fence*gate=value;Sleep(500);
+ if(held_a)REQUIRE(s_d3d.vp_tex[0].res==held_a&&s_d3d.vp_tex[1].res==held_b&&s_d3d.vp_tex[0].used&&s_d3d.vp_tex[1].used);
+ return FAILED(gate->lpVtbl->Signal(gate,1))?1:0;
 }
 
 /* Execute real 2D/cube SRVs through the production descriptor writer. */
@@ -150,7 +155,7 @@ int main(int argc,char**argv){
  s_d3d.vp_tex_capacity=10;s_d3d.vp_tex=calloc(10,sizeof(VPTexSlot));REQUIRE(s_d3d.vp_tex);
  vm_base=calloc(1,2*1024*1024);REQUIRE(vm_base);
  /* Twenty 128x128 slots hold 1.25 MiB. The shared upload ring leaves each slot
- * its 64 KiB default texture only. */
+  * its 64 KiB default texture only. */
  for(unsigned id=0;id<20;id++)for(unsigned j=0;j<128*128;j++){
   uint8_t*v=vm_base+0x1000+id*0x10000+j*4;v[0]=255;v[1]=id%3==0?255:0;v[2]=id%3==1?255:0;v[3]=id%3==2?255:0;
  }
@@ -199,8 +204,13 @@ int main(int argc,char**argv){
  capture(c);
  HR(s_d3d.device->lpVtbl->CreateFence(s_d3d.device,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,(void**)&gate));
  HR(s_d3d.cmd_queue->lpVtbl->Wait(s_d3d.cmd_queue,gate,1));submit();
- REQUIRE(!gpu_pso_retire());REQUIRE(s_d3d.vp_tex[a].res==ra&&s_d3d.vp_tex[b].res==rbefore&&s_d3d.vp_tex[a].used&&s_d3d.vp_tex[b].used);
- HR(gate->lpVtbl->Signal(gate,1));REQUIRE(gpu_pso_retire());pixels(0,0,255);
+ /* The queue is blocked until the gate opens. The retire waits for the real
+  * fence and returns only after the gate thread has checked the pins. */
+ held_a=ra;held_b=rbefore;HANDLE pins=CreateThread(NULL,0,release_gate,gate,0,NULL);REQUIRE(pins);
+ REQUIRE(gpu_pso_retire());
+ REQUIRE(WaitForSingleObject(pins,2000)==WAIT_OBJECT_0);DWORD pin_code=1;REQUIRE(GetExitCodeThread(pins,&pin_code));CloseHandle(pins);REQUIRE(pin_code==0);
+ REQUIRE(s_d3d.vp_tex[a].res==ra&&s_d3d.vp_tex[b].res==rbefore&&s_d3d.vp_tex[a].used&&s_d3d.vp_tex[b].used);
+ pixels(0,0,255);
  address_retire();texture_retention_begin_batch();REQUIRE(s_d3d.vp_tex_bytes<=texture_retention_budget());REQUIRE(s_d3d.vp_tex_evictions>0);
  for(unsigned i=0;i<s_d3d.vp_tex_capacity;i++)texture_slot_release(&s_d3d.vp_tex[i]);REQUIRE(!s_d3d.vp_tex_bytes);
  }
