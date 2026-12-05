@@ -21,7 +21,7 @@ static u64 texture_retention_budget(void)
 }
 static u64 texture_pinned_bytes(void)
 {
-    u64 total = s_d3d.tex_ring_bytes;
+    u64 total = 0;
     for (unsigned i = 0; i < s_d3d.vp_tex_capacity; ++i)
         if (s_d3d.vp_tex[i].used) total += s_d3d.vp_tex[i].allocation_bytes;
     return total;

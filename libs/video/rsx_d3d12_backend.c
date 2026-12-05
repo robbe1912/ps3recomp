@@ -411,7 +411,6 @@ typedef struct {
     ID3D12Resource*       tex_ring;             /* texture upload ring, FRAME_COUNT parts */
     u8*                   tex_ring_ptr;         /* persistently mapped           */
     u64                   tex_ring_used[FRAME_COUNT];
-    u64                   tex_ring_bytes;
     VPVSEntry             vp_vs[VP_VS_CACHE];   /* per-draw decompiled VS cache  */
     int                   vp_vs_n;
     VPFPEntry*            vp_fp;   /* guest-FP PSO cache            */
@@ -3375,12 +3374,6 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube,
                 &IID_ID3D12Resource, (void**)&s_d3d.tex_ring))) {
             if (SUCCEEDED(s_d3d.tex_ring->lpVtbl->Map(s_d3d.tex_ring, 0, &nr0, &rp)) && rp)
                 s_d3d.tex_ring_ptr = (u8*)rp;
-            if (s_d3d.tex_ring_ptr) {
-                D3D12_RESOURCE_ALLOCATION_INFO info;
-                s_d3d.device->lpVtbl->GetResourceAllocationInfo(s_d3d.device, &info, 0, 1, &bd);
-                s_d3d.tex_ring_bytes = info.SizeInBytes;
-                s_d3d.vp_tex_bytes += info.SizeInBytes;
-            }
             else { s_d3d.tex_ring->lpVtbl->Release(s_d3d.tex_ring); s_d3d.tex_ring = NULL; }
         }
     }
