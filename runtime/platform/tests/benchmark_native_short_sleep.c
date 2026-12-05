@@ -3,12 +3,13 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include "ps3emu/error_codes.h"
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"FAIL %s error=%lu\n",#x,GetLastError());exit(7);}}while(0)
 #include "../native_short_sleep.c"
 static LARGE_INTEGER s_qpc_freq;
 static unsigned requested_us;
 static void ensure_qpc_init(void){}
-static void actual_wait(uint64_t usec){ /* ACTUAL_WINDOWS_BRANCH */ }
+static int64_t actual_wait(uint64_t usec){ /* ACTUAL_WINDOWS_BRANCH */ return CELL_OK; }
 static uint64_t thread_cpu(void){FILETIME a,b,k,u;CHECK(GetThreadTimes(GetCurrentThread(),&a,&b,&k,&u));ULARGE_INTEGER x,y;x.LowPart=k.dwLowDateTime;x.HighPart=k.dwHighDateTime;y.LowPart=u.dwLowDateTime;y.HighPart=u.dwHighDateTime;return x.QuadPart+y.QuadPart;}
 static uint64_t now(void){LARGE_INTEGER q;CHECK(QueryPerformanceCounter(&q));return q.QuadPart;}
 static int order(const void*a,const void*b){uint64_t x=*(const uint64_t*)a,y=*(const uint64_t*)b;return(x>y)-(x<y);}

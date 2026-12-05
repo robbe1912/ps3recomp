@@ -10,6 +10,7 @@
 #define WAIT_FAILED 0xffffffffu
 #define SYNCHRONIZE 0x100000u
 #define TIMER_MODIFY_STATE 2
+#define TIMER_ALL_ACCESS 0x1f0003u
 #define FLS_OUT_OF_INDEXES 0xffffffffu
 typedef void VOID; typedef void* PVOID; typedef void* HANDLE;
 typedef uint32_t DWORD; typedef int BOOL; typedef int64_t LONGLONG;

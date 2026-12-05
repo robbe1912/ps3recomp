@@ -6,6 +6,7 @@
 #include <fenv.h>
 #include <assert.h>
 #include <limits.h>
+#include "ps3emu/error_codes.h"
 #if defined(_M_X64) || defined(_M_IX86) || defined(__SSE__)
 #include <xmmintrin.h>
 #endif
@@ -37,7 +38,7 @@ static BOOL SwitchToThread(void){switches++;clock_ticks+=500;return 1;}
 static HANDLE CreateWaitableTimerW(void* a,BOOL b,void* c){(void)a;(void)b;(void)c;abort();}
 static BOOL SetWaitableTimer(HANDLE h,LARGE_INTEGER* d,int p,void* f,void* a,BOOL r){(void)h;(void)d;(void)p;(void)f;(void)a;(void)r;abort();}
 static void Sleep(DWORD x){(void)x;abort();}
-static void actual_caller(uint64_t usec){ /* ACTUAL_WINDOWS_BRANCH */ }
+static int64_t actual_caller(uint64_t usec){ /* ACTUAL_WINDOWS_BRANCH */ return CELL_OK; }
 int main(int argc,char**argv){assert(argc==2);mode=atoi(argv[1]);
 #ifdef _MSC_VER
  _set_error_mode(_OUT_TO_STDERR);_CrtSetReportMode(_CRT_ASSERT,_CRTDBG_MODE_FILE);_CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);_set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
