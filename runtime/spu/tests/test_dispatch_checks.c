@@ -20,6 +20,15 @@ static int unsetenv(const char* key) { return _putenv_s(key, ""); }
 void spu_restart_dispatch(spu_context* ctx) { (void)ctx; abort(); }
 spu_drain_fn spu_lookup(uint32_t addr, int image_id)
 { (void)addr; (void)image_id; abort(); }
+/* Stand-ins for the merged drain (spu_lockstep.c, spu_context.h, spu_channels.c). One
+   stack reset entry is registered, so the drain asks the fixture's spu_check_stack_reset.
+   The fixture has no lifted code. The jump helper only changes the Windows jmp_buf frame,
+   so it does nothing here. */
+volatile int g_yz_lockstep_on = -1;
+unsigned g_spu_stack_reset_count = 1;
+spu_drain_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+{ (void)ctx; (void)lsa; return 0; }
+void spu_jmp_no_unwind(void* env) { (void)env; }
 static jmp_buf stop;
 static unsigned stack_switches;
 static void switches_stack(spu_context* ctx) { (void)ctx; }
@@ -34,8 +43,9 @@ static int invoke(spu_context* ctx,int fast,void* fn)
 {
     int result=setjmp(stop);
     if(!result) {
-        if(fast)spu_task_launch_check(ctx,fn);
-        else spu_task_launch_slow(ctx,fn);
+        /* One public checkpoint: s_fast_dispatch selects the release or the complete path. */
+        s_fast_dispatch=fast;
+        spu_task_launch_check(ctx,fn);
     }
     return result;
 }
