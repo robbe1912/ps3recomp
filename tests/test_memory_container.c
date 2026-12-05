@@ -12,6 +12,9 @@ static uint32_t conflict_start, conflict_end;
 int sysmem_alias_va_conflicts(uint32_t address, uint32_t size)
 { return address < conflict_end && conflict_start < address + size; }
 void sysmem_alias_record(uint32_t address, uint32_t size) { (void)address; (void)size; }
+/* The production sysmem_alias_reset is in runtime/syscalls/spu_ea_alias.c. This fixture
+   models the alias table with the two conflict bounds, so the reset clears them. */
+void sysmem_alias_reset(void) { conflict_start=conflict_end=0; }
 uint32_t sysmem_spu_alias_fixup(uint32_t address) { return address; }
 /* Authored helper of this fixture. The production lv2_syscall_unimplemented is defined in
    runtime/syscalls/lv2_register.c. The unit test does not link that file: its static handler

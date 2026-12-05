@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 ROOT=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__)
@@ -85,6 +86,8 @@ def run(name,enabled,ppu_source=ppu_body,spu_source=spu_body,api=header):
         r=execute(command,directory,'compile-'+str(i));assert r.returncode==0,r.stdout+r.stderr
     exe=directory/('fixture.exe' if os.name=='nt' else 'fixture')
     command=[a.compiler,*map(str,objects)]
+    # The PPU unit carries C++ cleanups. The C driver of macOS does not add the C++ runtime.
+    command+=['-lc++'] if sys.platform=='darwin' else []
     command+=['/nologo','/Fe'+str(exe)] if msvc else ['-o',str(exe)]
     r=execute(command,directory,'link');assert r.returncode==0,r.stdout+r.stderr
     return execute([str(exe)],directory,'run')
