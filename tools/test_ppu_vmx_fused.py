@@ -256,10 +256,10 @@ int main() {
     assert mismatches == 0, f"Actual emitted VMX FMA differs in {mismatches} lanes"
     mutants = {
         "unfused": [
-            ("fmaf(x, z, y)", "(x * z + y)"),
-            ("fmaf(x, z, -y)", "(x * z - y)"),
+            ("vmx_fmaf(x, z, y)", "(x * z + y)"),
+            ("vmx_fmaf(x, z, -y)", "(x * z - y)"),
         ],
-        "wrong-addend": [("fmaf(x, z, y)", "fmaf(x, y, z)")],
+        "wrong-addend": [("vmx_fmaf(x, z, y)", "vmx_fmaf(x, y, z)")],
         "missing-nj": [("#define VMX_NJ  0x00010000u", "#define VMX_NJ  0x00000000u")],
     }
     report["rejected_mutants"] = []
