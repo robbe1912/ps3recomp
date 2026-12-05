@@ -84,7 +84,7 @@ void rsx_fetch_vertex_prepared(const rsx_vertex_fetch_batch* batch, u32 vi,
             continue;
         }
         u32 ei = vi;
-        if (s->frequency > 1 && !batch->nofreq)
+        if (!rsx_vertex_freq_plain(s->frequency, s->modulo) && !batch->nofreq)
             ei = s->modulo ? (vi % s->frequency) : (vi / s->frequency);
         const u8* p = vm_base + cellGcmResolveLocated(s->location, s->offset + ei * s->stride);
         u32 n = s->n;
@@ -106,20 +106,21 @@ void rsx_fetch_vertex_prepared(const rsx_vertex_fetch_batch* batch, u32 vi,
             if (y & 0x400) y -= 0x800;
             if (z & 0x200) z -= 0x400;
             o[0] = (float)x / 1023.0f; o[1] = (float)y / 1023.0f; o[2] = (float)z / 511.0f; o[3] = 1.0f;
+            n = 4;
             break;
         }
         default: /* 7: UB256 */ for (u32 k = 0; k < n; k++) o[k] = (float)p[k]; break;
         }
+        if (n < 4) o[3] = 1.0f;
+        if (n < 3) o[2] = 0.0f;
+        if (n < 2) o[1] = 0.0f;
     }
 }
 
 void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
 {
-    /* A disabled attribute array feeds the CONSTANT vertex attribute register
-     * (NV4097_SET_VERTEX_DATA4F_M), not zero -- same rule as glColor4f with
-     * the colour array off. Defaulting these to black multiplied Rubber
-     * Ducky's duck texture away in the fragment program. Components the array
-     * does not supply (size < 4) keep the register's value too. */
+    /* Disabled arrays supply the constant register. Enabled arrays expand
+     * missing components to zero, except W, which expands to one. */
     out[0] = st->vertex_data4f[idx][0];
     out[1] = st->vertex_data4f[idx][1];
     out[2] = st->vertex_data4f[idx][2];
