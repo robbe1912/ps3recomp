@@ -655,8 +655,9 @@ int main(void)
         put_word(prog + 8, T_TEMP | REG(0) | SWZ_IDENT | (3u << 19));
         put_word(prog + 12, 0);
         rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
+        /* The sign-bit negate comes from fork commit bab553d8; upstream expects -x here. A later upstream pull request must carry the fix and its evidence. */
         check("prec_mod_abs_clamp_negate", hlsl,
-              "-(clamp(abs((r[0]).xyzw), -1.0, 1.0))");
+              "asfloat(asuint(clamp(abs((r[0]).xyzw), -1.0, 1.0)) ^ 0x80000000u)");
     }
 
     /* Soft-particle fade through the whole decompile: a synthetic, hand-encoded
@@ -688,10 +689,11 @@ int main(void)
         put_word(prog + 76, 0);
         int n = rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
         check_true("soft_particle_count", n == 4);
+        /* The sign-bit negate comes from fork commit bab553d8; upstream expects -x here. A later upstream pull request must carry the fix and its evidence. */
         check("soft_particle_body", hlsl,
               "    { float4 _v = (float4)(rsx_tex[0].Sample(rsx_samp[0], ((input.tc0).xyzw).xy)); r[1].xyzw = _v.xyzw; }\n"
               "    { float4 _v = (float4)(rsx_tex[1].Sample(rsx_samp[1], ((input.tc1).xyzw).xy)); r[5].xyzw = _v.xyzw; }\n"
-              "    { float4 _v = (float4)(((r[5]).xyzw) + (-((float4(0.25,0.25,0.25,0.25)).xyzw))); r[5].xyzw = _v.xyzw; }\n"
+              "    { float4 _v = (float4)(((r[5]).xyzw) + (asfloat(asuint((float4(0.25,0.25,0.25,0.25)).xyzw) ^ 0x80000000u))); r[5].xyzw = _v.xyzw; }\n"
               "    { float4 _v = (float4)(((r[1]).xyzw) * (clamp(abs((r[5]).xyzw), -1.0, 1.0))); r[0].xyzw = _v.xyzw; }\n");
         check("soft_particle_export", hlsl, "    float4 _o = r[0];\n");
 
