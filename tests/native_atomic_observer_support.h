@@ -26,6 +26,8 @@ void spu_lockguard_check(spu_context*,uint32_t,const uint8_t*,uint32_t,const cha
 int mfc_ea_range_committed(uint32_t,uint32_t);
 void yz_lockstep_tick(spu_context*);
 void spu_coh_reserve(spu_context*,uint32_t);
+int spu_coh_reserve_fast(spu_context*,uint32_t);
+void spu_coh_live_end(spu_context*);
 int issue219_atomic(spu_context*,uint32_t);
 int ppu_stwcx32(uint64_t,uint32_t,uint32_t);
 int ppu_stdcx64(uint64_t,uint64_t,uint64_t);

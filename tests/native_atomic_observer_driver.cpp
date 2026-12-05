@@ -28,6 +28,8 @@ void spu_lockguard_check(spu_context*,uint32_t,const uint8_t*,uint32_t,const cha
 int mfc_ea_range_committed(uint32_t ea,uint32_t n){return ea<=4096&&n<=4096-ea;}
 void yz_lockstep_tick(spu_context*){}
 void spu_coh_reserve(spu_context*,uint32_t){assert(fixture_lock_held);}
+int spu_coh_reserve_fast(spu_context*,uint32_t){return 0;}   /* No listed holder: take the lock path. */
+void spu_coh_live_end(spu_context*){}
 static uint64_t now(void*){
     assert(!fixture_lock_held); /* Clock and delivery must both be outside locks. */
     assert(!issue219_ppu_lock_held());
