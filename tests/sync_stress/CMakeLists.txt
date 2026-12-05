@@ -135,10 +135,12 @@ add_test(NAME sync_semantics COMMAND test_sync_semantics)
 set_tests_properties(sync_semantics PROPERTIES LABELS "runtime;sync" TIMEOUT 60)
 
 # cellSyncMutex*: CELL_SYNC_ERROR_ALIGN for a mutex that is not 4-byte aligned.
-# Links libs/sync/cellSync.c alone; the SPU lock-line hooks are stubbed.
+# Links libs/sync/cellSync.c and the guest read sync that its memory headers reach.
+# The SPU lock-line hooks are stubbed.
 add_executable(test_cellsync_mutex
     test_cellsync_mutex.c
-    "${PS3RECOMP_TREE_ROOT}/libs/sync/cellSync.c")
+    "${PS3RECOMP_TREE_ROOT}/libs/sync/cellSync.c"
+    "${PS3RECOMP_TREE_ROOT}/runtime/memory/guest_read_sync.c")
 target_include_directories(test_cellsync_mutex PRIVATE
     "${PS3RECOMP_TREE_ROOT}" "${PS3RECOMP_TREE_ROOT}/include"
     "${PS3RECOMP_TREE_ROOT}/libs/sync")

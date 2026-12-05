@@ -13,7 +13,8 @@ add_test(NAME adec_media_gen COMMAND "${CMAKE_COMMAND}"
 set_tests_properties(adec_media_gen PROPERTIES FIXTURES_SETUP adec_media)
 
 # Without FFmpeg: silence of the real AC3 frame size.
-add_executable(test_adec_stub test_adec_ac3.c)
+add_executable(test_adec_stub test_adec_ac3.c
+    "${PROJECT_SOURCE_DIR}/runtime/memory/guest_read_sync.c")
 target_include_directories(test_adec_stub PRIVATE "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(test_adec_stub PRIVATE ${VDEC_TEST_LIBS})
 add_test(NAME adec_ac3_stub COMMAND test_adec_stub stub
