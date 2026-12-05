@@ -75,6 +75,8 @@ def compile_run(out, compiler, expected):
 struct ppu_context { uint64_t gpr[32], lr; };
 static unsigned char memory[4096];
 static void (*g_trampoline_fn)(void*);
+/* This fixture supplies unmapped memory operations. */
+#define PPU_MM_SNAP
 #define DRAIN_TRAMPOLINE(ctx) do { while(g_trampoline_fn) { auto f=g_trampoline_fn; g_trampoline_fn=nullptr; f(ctx); } } while(0)
 static void vm_write64(uint64_t a,uint64_t v) { if(a+8>sizeof(memory)) abort(); for(int i=0;i<8;i++) memory[a+i]=(uint8_t)(v>>(56-8*i)); }
 static uint64_t vm_read64(uint64_t a) { if(a+8>sizeof(memory)) abort(); uint64_t v=0;for(int i=0;i<8;i++) v=(v<<8)|memory[a+i];return v; }
