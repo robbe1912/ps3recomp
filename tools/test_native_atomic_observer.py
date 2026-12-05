@@ -38,7 +38,9 @@ def install(text,kind):
     return text.split('/* PS3_ATOMIC_OBSERVER_'+kind+'_BEGIN */',1)[1].split(
         '/* PS3_ATOMIC_OBSERVER_'+kind+'_END */',1)[0]
 
-ppu_body=install(ppu,'PPU')+'\n'+function(ppu,'extern "C" int ppu_stwcx32(')+'\n'+function(ppu,'extern "C" int ppu_stdcx64(')
+ppu_body=(function(ppu,'struct PpuResvOpenRelease')+';\n'+install(ppu,'PPU')+'\n'
+          +function(ppu,'extern "C" int ppu_stwcx32(')+'\n'
+          +function(ppu,'extern "C" int ppu_stdcx64('))
 spu_body=install(spu,'SPU')+'\n'+function(spu,'static int spu_mfc_atomic(')
 
 def execute(command,directory,label):

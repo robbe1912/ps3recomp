@@ -16,6 +16,8 @@ static void resv_unlock(volatile LONG*){assert(fixture_resv_held);fixture_resv_h
 static int spu_coh_is_reserved(uint32_t){return fixture_coherent;}
 static void ppu_resv_break(uint64_t){fixture_break_count++;fixture_ppu.reserve_addr=~0u;}
 static void ppu_ww_note_atomic(uint32_t,uint32_t,int,void*){abort();}
+static int g_resv_open_active;
+static void ppu_resv_open_done(ppu_context*) { abort(); }
 extern "C" void issue219_ppu_setup(uint32_t reserve,int off,int coherent){
     g_active_ctx=&fixture_ppu;
     fixture_ppu.reserve_addr=reserve;fixture_ppu.lr=0x1234;
