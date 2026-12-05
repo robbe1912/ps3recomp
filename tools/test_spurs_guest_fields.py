@@ -36,6 +36,25 @@ def extract_apis(source):
     prefix = source[:source.index('/* ---------------------------------------------------------------------------')]
     return prefix + '\n' + source[type_begin:type_end] + '\n' + globals_ + '\n' + '\n'.join(bodies)
 
+def taskset_exit(repo, out):
+    # cellSpursCreateTask reports a Taskset2 exit. Carry the real registry and
+    # exit path. The fixture creates a v1 taskset, so the registry stays empty.
+    source = (repo/'runtime/spu/spu_workload.c').read_text()
+    masked = re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+                    lambda m: ' ' * len(m.group()), source, flags=re.S)
+    match = re.search(r'^void spu_taskset2_set_exit\([^;{}]*\)\s*\n\{', masked, flags=re.M)
+    if not match:
+        raise ValueError('Missing Taskset2 exit definition')
+    brace = masked.index('{', match.start())
+    depth, end = 1, brace + 1
+    while depth:
+        depth += (masked[end] == '{') - (masked[end] == '}')
+        end += 1
+    begin = source.index('static uint32_t s_ts2[16];')
+    path = out/'taskset_exit.c'
+    path.write_text('#include <stdint.h>\n#include <string.h>\n' + source[begin:end] + '\n')
+    return path
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -55,6 +74,8 @@ def main():
     inputs = [fixture, api, repo/'libs/spurs/spurs_taskset.c']
     if b'spu_task_publish_locked' in source_bytes:
         inputs.append(repo/'runtime/spu/spu_task_lifecycle.c')
+    if b'spu_taskset2_set_exit' in source_bytes:
+        inputs.append(taskset_exit(repo, out))
     env = build_environment()
     includes = [repo/'include', repo/'libs/spurs', repo/'runtime/spu']
     signature = re.search(r'int spu_workload_dispatch_async\([^;]+;',
