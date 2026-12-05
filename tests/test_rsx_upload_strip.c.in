@@ -24,6 +24,11 @@ static void vp_upload_reserve(u64 vertices)
 }
 static void read_vp_vertex(const rsx_state* state, u32 index, VPSlot* out)
 { (void)state; memset(out, 0, 16 * sizeof(*out)); out[0].v[0] = (float)index; out[0].v[3] = 1; }
+/* The production function opens the vertex cache for the draw and reads through it.
+ * This fixture has no cache, so both steps are authored. */
+static void vc_begin_draw(void) {}
+static void read_vp_vertex_cached(const rsx_state* state, u32 index, VPSlot* out)
+{ read_vp_vertex(state, index, out); }
 @UPLOAD_STRIP_FUNCTION@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 int main(void)
