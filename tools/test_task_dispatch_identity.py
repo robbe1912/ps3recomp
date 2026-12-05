@@ -15,9 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def function(source, name):
     masked = re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
                     lambda m: ' ' * len(m.group()), source, flags=re.S)
-    begin = re.search(r'^int ' + name + r'\s*\(', masked, re.M)
+    begin = re.search(r'^(?:static )?(?:int|uint64_t|void) ' + name + r'\s*\([^;{}]*\)\s*\{', masked, re.M)
     if not begin:
-        raise ValueError('Missing dispatcher: ' + name)
+        raise ValueError('Missing function: ' + name)
     brace = masked.index('{', begin.start())
     depth, end = 1, brace + 1
     while depth:
@@ -49,6 +49,11 @@ def main():
     fixture = args.fixture.read_text()
     if (repo/'runtime/platform/thread_name.h').exists():
         fixture = '#include "thread_name.h"\n' + fixture
+    fixture = '#include "ps3emu/ps3_env_once.h"\n' + fixture
+    helpers = '\n'.join(function(source, name) for name in (
+        'spu_workload_content_hash', 'spu_workload_fingerprint_cached',
+        'spu_workload_report_miss'))
+    bodies = helpers + '\n' + bodies
     compiled = fixture.replace('/* ACTUAL_JOB_TYPE */', job_type).replace('/* ACTUAL_DISPATCH_APIS */', bodies)
     out = ROOT/'temp/checks'/datetime.datetime.now(datetime.timezone.utc).strftime('task-identity-%Y%m%dT%H%M%S.%fZ')
     out.mkdir(parents=True)
@@ -63,7 +68,7 @@ def main():
         definitions.append('TASK_POOL_API')
     if 'task_arg' in async_body.split('{', 1)[0]:
         definitions.append('ASYNC_HAS_ARGUMENT')
-    includes = [repo/'runtime/spu', repo/'runtime/platform', repo/'tests']
+    includes = [repo/'include', repo/'runtime/spu', repo/'runtime/platform', repo/'tests']
     if os.name == 'nt':
         exe = out/'fixture.exe'
         compiler = os.environ.get('MV_CLANG') or shutil.which('clang-cl')
