@@ -18,7 +18,9 @@ with tempfile.TemporaryDirectory(prefix='gcm-nop-runs-') as tmp:
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
                     '-ffunction-sections', '-fdata-sections',
                     '-I' + str(root / 'include'), '-I' + str(root / 'libs/video'),
-                    str(root / 'libs/video/tests/test_gcm_nop_runs.c'), *linker,
+                    str(root / 'libs/video/tests/test_gcm_nop_runs.c'),
+                    # cellGcmSys.c reaches the fork-only guest read helpers.
+                    str(root / 'runtime/memory/guest_read_sync.c'), *linker,
                     '-o', str(binary)], check=True)
     result = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True)
     print(result.stdout.strip())

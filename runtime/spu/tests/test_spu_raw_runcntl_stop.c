@@ -74,6 +74,12 @@ static void proxy_load(uint32_t n, int p)
 
 static int started(uint32_t n) { return (int)__atomic_load_n(&s_spu[n].started, __ATOMIC_ACQUIRE); }
 
+/* The guest write watch is not on the path of this fixture. Authored stubs, as in
+ * test_spu_channel_semantics.c; spu_task_lifecycle.c reaches them through the
+ * store macros of the runtime headers. */
+void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
+uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi = 0;
+
 int main(void)
 {
     void* p = mmap(NULL, 0x100010000ull, PROT_READ | PROT_WRITE,

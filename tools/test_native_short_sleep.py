@@ -37,7 +37,8 @@ def build(source,name,real=False):
  out=p/(name+('.exe' if win else ''));f=p/(name+'.c');f.write_text(source)
  inc=[base,ROOT/'include']+([] if real else [cpu])
  if win:cmd=[cc,'/nologo','/TC','/std:c17','/O2','/MDd','/UNDEBUG','/clang:-ffp-contract=off','/clang:-fno-strict-aliasing',*[f'/I{x}' for x in inc],str(f),f'/Fe{out}',f'/Fo{p/(name+".obj")}']
- else:cmd=[cc,'-std=c17','-O2','-UNDEBUG','-ffp-contract=off','-fno-strict-aliasing',*[f'-I{x}' for x in inc],str(f),'-lm','-o',out]
+ # The extracted Windows branch declares its timer __declspec(thread). The CPU fixture has one thread and needs no storage class.
+ else:cmd=[cc,'-std=c17','-O2','-UNDEBUG','-ffp-contract=off','-fno-strict-aliasing','-D__declspec(x)=',*[f'-I{x}' for x in inc],str(f),'-lm','-o',out]
  run(cmd);return out
 def cpu_source(body,caller=branch):return fixture.read_text().replace('#include "../native_short_sleep.c"',body).replace('/* ACTUAL_WINDOWS_BRANCH */',caller)
 def fresh(value):

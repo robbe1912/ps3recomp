@@ -28,11 +28,14 @@ def main():
         (tmp / 'ppu_recomp.h').write_text(stub_header())
         binary = tmp / 'test'
         flags = ['-Wl,-dead_strip'] if sys.platform == 'darwin' else ['-Wl,--gc-sections', '-pthread', '-ldl']
+        # ppu_loader.cpp reaches the fork-only guest read helpers (C linkage).
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-c', '-I' + str(ROOT / 'include'),
+                        str(ROOT / 'runtime/memory/guest_read_sync.c'), '-o', str(tmp / 'guest_read_sync.o')], check=True)
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-w',
                         '-ffunction-sections', '-fdata-sections',
                         '-I' + str(tmp), '-I' + str(ROOT / 'include'), '-I' + str(ROOT / 'runtime/platform'),
                         str(ROOT / 'runtime/ppu/ppu_loader.cpp'),
-                        str(ROOT / 'runtime/ppu/tests/test_ppu_guest_call_stack.cpp'),
+                        str(ROOT / 'runtime/ppu/tests/test_ppu_guest_call_stack.cpp'), str(tmp / 'guest_read_sync.o'),
                         *flags, '-o', str(binary)], check=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith(('PPU_', 'PS3_', 'PS3RECOMP_', 'SPU_'))}
         r = subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=60)

@@ -32,14 +32,14 @@ static DWORD WINAPI waiter(LPVOID p)
     (void)p;
     AcquireSRWLockExclusive(&si->lock);
     waiting = 1;
-    while (!__atomic_load_n(&si->kick, __ATOMIC_ACQUIRE))
+    while (!__atomic_load_n(&si->request_kick, __ATOMIC_ACQUIRE))
         SleepConditionVariableSRW(&si->wake, &si->lock, INFINITE, 0);
     woken = 1;
     ReleaseSRWLockExclusive(&si->lock);
     return 0;
 }
 
-static int take_kick(void) { return __atomic_exchange_n(&si->kick, 0, __ATOMIC_ACQ_REL); }
+static int take_kick(void) { return __atomic_exchange_n(&si->request_kick, 0, __ATOMIC_ACQ_REL); }
 
 int main(void)
 {

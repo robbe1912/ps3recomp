@@ -18,7 +18,9 @@ def main():
         out = work / 'fixture'
         sources = [ROOT / 'tests/test_native_osk_headless.c', ROOT / 'libs/misc/cellOskDialog.c',
                    ROOT / 'libs/misc/osk_native.c', ROOT / 'libs/misc/osk_headless.c',
-                   ROOT / 'libs/system/cellSysutil.c']
+                   ROOT / 'libs/system/cellSysutil.c',
+                   # osk_native.c reads guest memory through the fork-only guest read helpers.
+                   ROOT / 'runtime/memory/guest_read_sync.c']
         subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
                         '-ffunction-sections', '-fdata-sections', '-DPS3RECOMP_NATIVE_OSK_HEADLESS=1',
                         '-I' + str(ROOT / 'include'), *map(str, sources), '-o', str(out),

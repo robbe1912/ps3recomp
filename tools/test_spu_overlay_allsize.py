@@ -14,7 +14,7 @@ parser.add_argument('--output-dir',type=pathlib.Path)
 parser.add_argument('--source',type=pathlib.Path)
 parser.add_argument('--mutants',action='store_true')
 args=parser.parse_args()
-units=['spu_drain','spu_lockstep','spu_coherency','spu_workload','spurs_policy','spurs_job','spu_tsp_weak','spu_vm_pagemap','spurs_policy_blob_weak','spu_interp']
+units=['spu_drain','spu_lockstep','spu_coherency','spu_workload','spurs_policy','spurs_job','spu_tsp_weak','spu_vm_pagemap','spurs_policy_blob_weak','spu_float_simd','spu_task_lifecycle','spu_interp']
 env={k:v for k,v in os.environ.items() if not k.startswith(('SPU_','SPURS_','YDKJ_','LBP_','GH3_'))}
 source=(args.source or SPU/'spu_channels.c').read_text()
 def instrument(text):
@@ -42,7 +42,7 @@ def run(work):
         exe=where/'fixture'
         cmd=[os.environ.get('CC','cc'),'-std=gnu17','-O2','-UNDEBUG']
         if sanitize:cmd+=['-fsanitize=undefined','-fno-sanitize-recover=all']
-        cmd+=['-I'+str(where),'-I'+str(work),'-I'+str(ROOT/'include'),'-I'+str(SPU),'-I'+str(ROOT/'runtime/platform'),str(SPU/'tests/test_spu_overlay_allsize.c'),*[str(SPU/(u+'.c')) for u in units],str(ROOT/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(exe)]
+        cmd+=['-I'+str(where),'-I'+str(work),'-I'+str(ROOT/'include'),'-I'+str(SPU),'-I'+str(ROOT/'runtime/platform'),str(SPU/'tests/test_spu_overlay_allsize.c'),*[str(SPU/(u+'.c')) for u in units], str(SPU.parent/'memory/guest_read_sync.c'),str(ROOT/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(exe)]
         (where/'build-argv.json').write_text(json.dumps(cmd,indent=2)+'\n')
         build=subprocess.run(cmd,capture_output=True,text=True,timeout=60)
         (where/'build.stdout').write_text(build.stdout);(where/'build.stderr').write_text(build.stderr)

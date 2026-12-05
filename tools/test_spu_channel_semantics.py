@@ -20,7 +20,10 @@ sources = ['runtime/spu/tests/test_spu_channel_semantics.c',
            'runtime/spu/spurs_policy.c', 'runtime/spu/spurs_job.c',
            'runtime/spu/spu_tsp_weak.c', 'runtime/spu/spu_vm_pagemap.c',
            'runtime/spu/spurs_policy_blob_weak.c', 'runtime/spu/spu_interp.c',
-           'runtime/platform/win32_compat.c']
+           'runtime/platform/win32_compat.c',
+           # Fork-only helpers that spu_drain.c and spu_workload.c reach.
+           'runtime/memory/guest_read_sync.c', 'runtime/spu/spu_float_simd.c',
+           'runtime/spu/spu_task_lifecycle.c']
 env = {k: v for k, v in os.environ.items()
        if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
 with tempfile.TemporaryDirectory(prefix='spu-channel-semantics-') as tmp:

@@ -15,5 +15,8 @@ with tempfile.TemporaryDirectory(prefix='spu-workload-masked-') as tmp:
                     '-I' + str(root / 'include'), '-I' + str(root / 'runtime'),
                     '-I' + str(root / 'runtime/spu'),
                     str(root / 'runtime/spu/tests/test_spu_workload_masked.c'),
+                    # the fixture's spu_workload.c reaches the fork-only task lifecycle and guest read helpers.
+                    str(root / 'runtime/spu/spu_task_lifecycle.c'),
+                    str(root / 'runtime/memory/guest_read_sync.c'),
                     '-pthread', '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=30, cwd=tmp)

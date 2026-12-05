@@ -29,7 +29,8 @@ with tempfile.TemporaryDirectory(prefix="spu-sdcrz-") as tmp:
                     "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=10, env=env, cwd=tmp)
     subprocess.run([str(binary), "repeat-ownership"], check=True, timeout=10,
-                   env={**env, "SPU_DMA_REPEAT_LIMIT": "4"}, cwd=tmp)
+                   # The merged limiter also gates the halt on SPU_DMA_REPEAT_SECS; zero keeps this case on the count.
+                   env={**env, "SPU_DMA_REPEAT_LIMIT": "4", "SPU_DMA_REPEAT_SECS": "0"}, cwd=tmp)
     subprocess.run([str(binary), "ipm-sdcrz"], check=True, timeout=10,
                    env={**env, "SPU_INPLACE_MERGE": "1",
                         "SPU_INPLACE_MERGE_IMAGES": "211"}, cwd=tmp)

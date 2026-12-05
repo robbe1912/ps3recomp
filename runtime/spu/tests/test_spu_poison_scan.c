@@ -11,6 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../spu_dma.h"
+#include "../spu_inplace_merge_runtime.inc"   /* Real in-place merge readers; opt-in, off here */
+static spu_ipm_state fixture_ipm;   /* No MFC registry in this fixture */
+spu_ipm_state* spu_ipm_for(spu_context* ctx) { (void)ctx; return &fixture_ipm; }
 
 uint8_t* vm_base;
 uint8_t g_vm_page_bitmap[65536 / 8];

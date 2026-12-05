@@ -20,6 +20,10 @@ int spu_workload_dispatch_task(const uint8_t* p, uint32_t n, uint32_t a,
     const uint32_t* arg, uint32_t ea, uint32_t id) { (void)p; (void)n; (void)a; (void)arg; (void)ea; (void)id; abort(); }
 int spu_workload_dispatch_owned(const uint8_t* p, uint32_t n, uint32_t a,
     const uint32_t* arg, const spu_task_owner* o) { (void)p; (void)n; (void)a; (void)arg; (void)o; abort(); }
+/* The merged cleanup path keeps the LS access diagnostics of spu_context.h. No watch is armed here. */
+int g_spu_ls_watch_n;
+void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc, uint32_t lr)
+    { (void)lsa; (void)is_write; (void)p; (void)pc; (void)lr; abort(); }
 /* ACTUAL_COMPLETION */
 static void complete(const spu_task_owner* o, int exited)
 {

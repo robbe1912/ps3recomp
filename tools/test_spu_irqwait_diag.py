@@ -12,7 +12,7 @@ root = Path(__file__).resolve().parents[1]
 spu = root / 'runtime/spu'
 sources = ['spu_channels.c', 'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c', 'spu_workload.c',
            'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
-           'spurs_policy_blob_weak.c', 'spu_interp.c']
+           'spurs_policy_blob_weak.c', 'spu_float_simd.c','spu_task_lifecycle.c','spu_interp.c']
 env = {k: v for k, v in os.environ.items()
        if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
 with tempfile.TemporaryDirectory(prefix='spu-irqwait-diag-') as tmp:
@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='spu-irqwait-diag-') as tmp:
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
                     '-I' + str(root / 'include'), '-I' + str(spu), '-I' + str(root / 'runtime/platform'),
                     str(spu / 'tests/test_spu_irqwait_diag.c'),
-                    *[str(spu / name) for name in sources],
+                    *[str(spu / name) for name in sources], str(spu.parent / 'memory/guest_read_sync.c'),
                     str(root / 'runtime/platform/win32_compat.c'), '-pthread', '-lm',
                     '-o', str(binary)], check=True)
     subprocess.run([str(binary), 'off'], check=True, timeout=60, cwd=tmp, env=env)

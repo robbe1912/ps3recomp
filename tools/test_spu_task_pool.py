@@ -24,7 +24,7 @@ def audit(text):
     start = text.index('static void spu_async_pool_run(void* p)')
     end = text.index('#else', start)
     windows = text[start:end]
-    assert 'static __declspec(thread) int t_guarantee;' in windows
+    assert 'static SPU_THREAD_LOCAL int t_guarantee;' in windows
     assert 'SetThreadStackGuarantee(&g); t_guarantee = 1;' in windows
     assert windows.index('spu_async_run((spu_async_job*)p);') < windows.index('spu_coh_forget_range((uintptr_t)lo, (uintptr_t)hi);')
     assert 'spu_mfc_forget_range((uintptr_t)lo, (uintptr_t)hi);' in windows

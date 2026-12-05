@@ -21,7 +21,7 @@ source=r'''
 static uint8_t memory[0x30000];
 uint8_t* vm_base=memory;
 uint32_t ppu_vm_size=sizeof(memory), ppu_hle_inject_base=0;
-int vm_inline_ok=1;
+int vm_inline_ok=1, vm_inline_st_ok=1;
 uint8_t vm_read8(uint64_t a) { (void)a; return 0; }
 uint16_t vm_read16(uint64_t a) { (void)a; return 0; }
 uint32_t vm_read32(uint64_t a) { (void)a; return 0; }

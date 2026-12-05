@@ -237,14 +237,14 @@ int main(void)
             f"const unsigned {n}_len = {len(raw)};\n" for n, raw in (("mod_a", A), ("mod_b", B))))
         sources = ["spu_channels.c", "spu_drain.c", "spu_lockstep.c", "spu_coherency.c",
                    "spu_workload.c", "spurs_policy.c", "spurs_job.c", "spu_tsp_weak.c",
-                   "spu_vm_pagemap.c", "spurs_policy_blob_weak.c", "spu_interp.c"]
+                   "spu_vm_pagemap.c", "spurs_policy_blob_weak.c", "spu_float_simd.c", "spu_task_lifecycle.c", "spu_interp.c"]
         lifted = [str(tmp / "out" / m["name"] / "spu_recomp.c") for m in manifest]
         binary = tmp / "residency"
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu17", "-O1", "-UNDEBUG", "-w",
                         "-I" + str(ROOT / "include"), "-I" + str(spu),
                         "-I" + str(ROOT / "runtime/platform"),
                         str(driver), str(data), str(tmp / "out/jobmods_register.c"), *lifted,
-                        *[str(spu / s) for s in sources],
+                        *[str(spu / s) for s in sources], str(spu.parent / 'memory/guest_read_sync.c'),
                         str(ROOT / "runtime/platform/win32_compat.c"), "-pthread", "-lm",
                         "-o", str(binary)], check=True)
         r = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10, cwd=tmp,

@@ -44,12 +44,15 @@ def main():
         (tmp / 'lifted.cpp').write_text(source)
         binary = tmp / 'test'
         flags = ['-Wl,-dead_strip'] if sys.platform == 'darwin' else ['-Wl,--gc-sections', '-ldl']
+        # ppu_loader.cpp reaches the fork-only guest read helpers (C linkage).
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O2', '-c', '-I' + str(ROOT / 'include'),
+                        str(ROOT / 'runtime/memory/guest_read_sync.c'), '-o', str(tmp / 'guest_read_sync.o')], check=True)
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-w', '-UNDEBUG',
                         '-ffunction-sections', '-fdata-sections',
                         '-I' + str(tmp), '-I' + str(ROOT / 'include'), '-I' + str(ROOT / 'runtime/ppu'),
                         '-I' + str(ROOT / 'runtime/platform'),
                         str(ROOT / 'runtime/ppu/ppu_loader.cpp'), str(tmp / 'lifted.cpp'),
-                        str(ROOT / 'runtime/ppu/tests/test_ppu_resv_open_count.cpp'),
+                        str(ROOT / 'runtime/ppu/tests/test_ppu_resv_open_count.cpp'), str(tmp / 'guest_read_sync.o'),
                         '-pthread', *flags, '-o', str(binary)], check=True)
         rounds = os.environ.get('PPU_RESV_OPEN_COUNT_ROUNDS', '200000')
         base = {k: v for k, v in os.environ.items() if not k.startswith(('PPU_', 'PS3_', 'PS3RECOMP_', 'SPU_'))}

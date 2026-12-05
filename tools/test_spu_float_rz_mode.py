@@ -12,14 +12,14 @@ root = Path(__file__).resolve().parents[1]
 spu = root / 'runtime/spu'
 sources = ['spu_channels.c', 'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c',
            'spu_workload.c', 'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c',
-           'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c']
+           'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_float_simd.c', 'spu_task_lifecycle.c', 'spu_interp.c']
 with tempfile.TemporaryDirectory(prefix='spu-float-rz-mode-') as tmp:
     binary = Path(tmp) / 'test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
                     '-I'+str(root/'include'), '-I'+str(spu),
                     '-I'+str(root/'runtime/platform'),
                     str(spu/'tests/test_spu_float_rz_mode.c'),
-                    *[str(spu / name) for name in sources],
+                    *[str(spu / name) for name in sources], str(spu.parent / 'memory/guest_read_sync.c'),
                     str(root/'runtime/platform/win32_compat.c'), '-pthread', '-lm',
                     '-o', str(binary)], check=True)
     for rz in ('0', '1'):

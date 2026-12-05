@@ -14,7 +14,7 @@ root = Path(__file__).resolve().parents[1]
 spu = root / "runtime/spu"
 common = ["spu_drain.c", "spu_lockstep.c", "spu_coherency.c", "spu_workload.c",
           "spurs_policy.c", "spurs_job.c", "spu_tsp_weak.c", "spu_vm_pagemap.c",
-          "spurs_policy_blob_weak.c", "spu_interp.c"]
+          "spurs_policy_blob_weak.c", "spu_float_simd.c","spu_task_lifecycle.c","spu_interp.c"]
 env = {k: v for k, v in os.environ.items()
        if not k.startswith(("SPU_", "SPURS_", "YDKJ_", "LBP_", "GH3_"))}
 
@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix="spu-dma-repeat-") as tmp:
                     "-I" + str(root / "include"), "-I" + str(spu),
                     "-I" + str(root / "runtime/platform"),
                     str(spu / "tests/test_spu_dma_repeat.c"),
-                    *[str(spu / name) for name in common],
+                    *[str(spu / name) for name in common], str(spu.parent / 'memory/guest_read_sync.c'),
                     str(root / "runtime/platform/win32_compat.c"), "-lm",
                     "-o", str(binary)], check=True)
 

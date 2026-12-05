@@ -20,6 +20,8 @@ with tempfile.TemporaryDirectory(prefix='gcm-spu-put-kick-') as tmp:
                     '-I' + str(root / 'include'), '-I' + str(root / 'libs/video'),
                     '-I' + str(root / 'runtime/platform'),
                     str(root / 'libs/video/tests/test_gcm_spu_put_kick.c'),
+                    # cellGcmSys.c reaches the fork-only guest read helpers.
+                    str(root / 'runtime/memory/guest_read_sync.c'),
                     str(root / 'runtime/platform/win32_compat.c'), *linker, '-pthread',
                     '-o', str(binary)], check=True)
     result = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True)

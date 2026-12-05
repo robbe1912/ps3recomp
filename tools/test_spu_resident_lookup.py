@@ -88,8 +88,13 @@ int main(void){
     # writer of the resident code slots ends each change with a bump. This
     # fixture writes the slots directly, so it bumps the same way.
     header = (source.parent/'spu_context.h').read_text()
-    fixture = fixture.replace('@CHANGED@', 'static void changed(spu_context*c){c->dcache_residency++;}\n'
-                              if 'dcache_residency' in header else 'static void changed(spu_context*c){(void)c;}\n')
+    if 'static void spu_dcache_residency_changed(spu_context* ctx)' in registry:
+        # The registry carries the production writer; call it instead of a copy.
+        bump = 'static void changed(spu_context*c){spu_dcache_residency_changed(c);}\n'
+    else:
+        bump = ('static void changed(spu_context*c){c->dcache_residency++;}\n'
+                if 'dcache_residency' in header else 'static void changed(spu_context*c){(void)c;}\n')
+    fixture = fixture.replace('@CHANGED@', bump)
     # Curated runtimes may additionally carry the relocation used by their
     # indirect dispatcher. Test that ABI too when it is actually present.
     if 'uint32_t rel;' in header:

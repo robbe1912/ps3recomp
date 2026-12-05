@@ -24,6 +24,8 @@ with tempfile.TemporaryDirectory(prefix='spurs-jobchain-') as tmp:
                     '-I' + str(root / 'runtime/platform'),
                     str(root / 'tests/test_spurs_jobchain_resume.c'),
                     *[str(root / 'runtime/spu' / f'{u}.c') for u in units],
+                    # cellSpurs.c and the fixture read guest memory through the fork-only guest read helpers.
+                    str(root / 'runtime/memory/guest_read_sync.c'),
                     str(root / 'runtime/platform/win32_compat.c'), '-pthread', '-lm', '-o', str(out)],
                    check=True)
     result = subprocess.run([str(out)], timeout=60, capture_output=True, text=True)

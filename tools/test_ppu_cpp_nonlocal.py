@@ -31,6 +31,9 @@ def source(enabled, alias=False, foreign=False):
                   body_lines=b, fallthrough_to=0) for a, b in bodies.items()}
     code = [lifter.HEADER_PREAMBLE,
             'extern "C" { PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*) = nullptr; }',
+            # The lifted entry snapshot reads these globals. No guest access runs here.
+            'extern "C" { uint8_t* vm_base = nullptr; uint32_t ppu_vm_size = 0, ppu_hle_inject_base = 0;',
+            '               int vm_inline_ok = 0, vm_inline_st_ok = 0; }',
             'static unsigned level, limit, wrong, resumed; static uint64_t saved_sp, saved_pc;',
             'static ppu_context other;', lifter.SOURCE_PREAMBLE.replace('#include "ppu_recomp.h"', '')]
     code.extend(f'void func_{a:08X}(ppu_context*);' for a in functions)

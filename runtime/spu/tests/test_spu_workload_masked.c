@@ -17,7 +17,9 @@
 /* The rest of spu_workload.c (dispatch, SPURS jobs, the policy-module runner)
  * is outside this fixture. */
 uint8_t* vm_base;
-uint32_t g_barrier_sync_watch;
+/* spu_task_lifecycle.c reports watched writes here; no watch is armed in this fixture. */
+uint32_t g_ww_lo, g_ww_hi, g_barrier_sync_watch;
+void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
 void (*g_spu_out_mbox_hook)(uint32_t, uint32_t, int, uint32_t);
 uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskid, g_ydkj_real_taskset_ea;
 unsigned long long ps3_ms_now(void) { return 0; }

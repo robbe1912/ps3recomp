@@ -109,9 +109,14 @@ with tempfile.TemporaryDirectory(prefix='spurs-taskattr-desc-') as name:
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', *common, '-c',
                     str(ROOT / 'libs/spurs/cellSpurs.c'), '-o', str(obj)],
                    check=True)
+    # cellSpurs.c reaches the fork-only guest read helpers (C linkage).
+    guest_read = tmp / 'guest_read_sync.o'
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', *common, '-c',
+                    str(ROOT / 'runtime/memory/guest_read_sync.c'), '-o', str(guest_read)],
+                   check=True)
     linker = (['-Wl,-dead_strip'] if platform.system() == 'Darwin'
               else ['-Wl,--gc-sections'])
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', *common,
-                    str(fixture), str(obj), *linker, '-pthread', '-lm',
+                    str(fixture), str(obj), str(guest_read), *linker, '-pthread', '-lm',
                     '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=10, cwd=tmp)
