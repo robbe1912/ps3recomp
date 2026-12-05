@@ -2,6 +2,7 @@
  * runtime/spu/tests/test_spu_numeric_semantics.c -lm -o /tmp/spu-numeric && /tmp/spu-numeric
  * Covers SPU operations used by Yakuza's geometry and audio programs. */
 #include "spu_helpers.h"
+#include "../../../tests/spu_ls_watch_fixture.h"
 #include <math.h>
 #include <stdio.h>
 static int passed, failed;

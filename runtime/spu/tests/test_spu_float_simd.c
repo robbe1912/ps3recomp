@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <setjmp.h>
 #include "spu_helpers.h"
+#include "../../../tests/spu_ls_watch_fixture.h"
 static unsigned failures,checks;
 static void check(int ok,const char *name) {
     ++checks;if(!ok){++failures;fprintf(stderr,"FAIL %s\n",name);}

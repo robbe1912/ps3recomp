@@ -561,15 +561,16 @@ if(PS3RECOMP_BUILD_TESTS)
     if(NOT WIN32)
         # The vector single-precision ops against the exact per-lane references.
         add_executable(test_spu_float_exact
-            runtime/spu/tests/test_spu_float_exact.c)
+            runtime/spu/tests/test_spu_float_exact.c runtime/spu/spu_float_simd.c)
         target_include_directories(test_spu_float_exact PRIVATE include runtime/spu)
         target_compile_options(test_spu_float_exact PRIVATE -UNDEBUG)
         target_link_libraries(test_spu_float_exact PRIVATE m)
         add_test(NAME spu_float_exact COMMAND test_spu_float_exact)
         set_tests_properties(spu_float_exact PROPERTIES TIMEOUT 300)
         # The vector forms against the scalar per-lane forms, directly.
+        # spu_helpers.h reaches the float SIMD scope of the merged runtime.
         add_executable(test_spu_float_vector_scalar
-            runtime/spu/tests/test_spu_float_vector_scalar.c)
+            runtime/spu/tests/test_spu_float_vector_scalar.c runtime/spu/spu_float_simd.c)
         target_include_directories(test_spu_float_vector_scalar PRIVATE include runtime/spu)
         target_compile_options(test_spu_float_vector_scalar PRIVATE -UNDEBUG)
         target_link_libraries(test_spu_float_vector_scalar PRIVATE m)
@@ -585,7 +586,7 @@ if(PS3RECOMP_BUILD_TESTS)
         # The interpreter's op/immediate decode at the opcode-width and
         # immediate-form boundaries, against ISA-layout encodings.
         add_executable(test_spu_decode
-            runtime/spu/tests/test_spu_decode.c)
+            runtime/spu/tests/test_spu_decode.c runtime/spu/spu_float_simd.c)
         target_include_directories(test_spu_decode PRIVATE include runtime/spu)
         target_compile_options(test_spu_decode PRIVATE -UNDEBUG)
         target_link_libraries(test_spu_decode PRIVATE m)
@@ -595,7 +596,7 @@ if(PS3RECOMP_BUILD_TESTS)
         # Numeric edge cases of the conversion, double-extension and estimate
         # helpers (cflts/cfltu, fesd/frds, fi/frest).
         add_executable(test_spu_numeric_semantics
-            runtime/spu/tests/test_spu_numeric_semantics.c)
+            runtime/spu/tests/test_spu_numeric_semantics.c runtime/spu/spu_float_simd.c)
         target_include_directories(test_spu_numeric_semantics PRIVATE include runtime/spu)
         target_compile_options(test_spu_numeric_semantics PRIVATE -UNDEBUG)
         target_link_libraries(test_spu_numeric_semantics PRIVATE m)

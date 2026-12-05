@@ -1,6 +1,7 @@
 /* Authored value oracle: every selector in every destination byte, then mixed
  * random selectors. No guest programs or captured instruction data. */
 #include "spu_helpers.h"
+#include "../../../tests/spu_ls_watch_fixture.h"
 #include <stdio.h>
 #include <time.h>
 

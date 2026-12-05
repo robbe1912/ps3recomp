@@ -19,6 +19,16 @@ void spu_spurs_taskset_syscall(spu_context* c) { (void)c; abort(); }
 void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) {
     (void)l; (void)w; (void)p; (void)pc; (void)lr; abort();
 }
+/* Fork readers of spu_interp.c that live in spu_channels.c (production). The
+ * decode checks execute nothing. */
+void (*spu_take_interrupt(spu_context* ctx, void (*next)(spu_context*)))(spu_context*) {
+    (void)ctx; (void)next; abort();
+}
+int g_spu_pm_svc_on;
+int spu_pm_svc_can_run(const spu_context* c, uint32_t pc) { (void)c; (void)pc; return 0; }
+int spu_native_owned_enabled(void) { return 0; }
+int spu_native_owned_observed(void) { return 0; }
+int spu_native_owned_image(void) { return 0; }
 
 /* ISA layouts, bit 0 = LSB. */
 static uint32_t rrr(uint32_t op4, uint32_t rt, uint32_t rb, uint32_t ra, uint32_t rc) {
