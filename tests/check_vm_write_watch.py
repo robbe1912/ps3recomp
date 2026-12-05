@@ -52,8 +52,9 @@ def main() -> int:
     env['PS3RECOMP_VM_PRESERVE_POOL_MB'] = '1'
     results = []
 
-    def run(label: str, command: list[str], override: dict[str, str] | None = None) -> None:
-        process = subprocess.run(command, cwd=out, env={**env, **(override or {})},
+    def run(label: str, command: list[str], override: dict[str, str | None] | None = None) -> None:
+        case_env = {k: v for k, v in {**env, **(override or {})}.items() if v is not None}
+        process = subprocess.run(command, cwd=out, env=case_env,
                                  capture_output=True, text=True, timeout=8)
         results.append(dict(case=label, command=command, returncode=process.returncode,
                             stdout=process.stdout, stderr=process.stderr))
@@ -108,7 +109,8 @@ return 0;
     off_exe = compile_case('hooks_off', off, watch=False)
     run('optional hooks without watch linkage', [str(off_exe)])
     core = compile_case('watch_core', ROOT / 'tests/test_vm_write_watch.c')
-    run('disabled watch', [str(core), 'off'], {'PS3RECOMP_VM_WRITE_WATCH': '0'})
+    # The upstream off mode requires the option to be unset, not set to 0.
+    run('disabled watch', [str(core), 'off'], {'PS3RECOMP_VM_WRITE_WATCH': None})
     run('write, kernel and protection boundaries', [str(core)])
     if os.name == 'nt':
         template = (ROOT / 'tests/vm_write_watch_consumers.c.in').read_text(encoding='utf-8')
