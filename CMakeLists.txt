@@ -1359,9 +1359,11 @@ if(PS3RECOMP_BUILD_TESTS OR BUILD_TESTING)
     add_executable(test_cpu_surface_hle tests/test_cpu_surface_hle.c runtime/memory/guest_read_sync.c)
     target_include_directories(test_cpu_surface_hle PRIVATE include libs/video runtime/ppu)
     add_test(NAME cpu_surface_hle COMMAND test_cpu_surface_hle)
-    add_test(NAME vm_write_watch COMMAND "${Python3_EXECUTABLE}"
+    # Fork check of the real write-watch and its production consumers.
+    # The upstream core test owns the name vm_write_watch.
+    add_test(NAME vm_write_watch_consumers COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_vm_write_watch.py")
-    set_tests_properties(vm_write_watch PROPERTIES TIMEOUT 30)
+    set_tests_properties(vm_write_watch_consumers PROPERTIES TIMEOUT 30)
 endif()
 
 add_executable(test_rsx_capture_schedule tests/rsx_capture_schedule.c)
