@@ -58,7 +58,7 @@ endif()
             enabled=bool(re.search(r'^PS3RECOMP_HAS_MSSE41:(?:INTERNAL|BOOL)=(?:1|ON|TRUE)$',cache,re.M))
             commands=json.loads((build/'compile_commands.json').read_text())
             consumers=[row for row in commands if Path(row['file']).parent==out]
-            assert len(consumers)==2
+            assert len(consumers)==2,(str(out),len(consumers),sorted(row['file'] for row in commands),a.cc,a.cxx,a.cmake)
             for row in consumers:
                 # Build only the real generated object rules. The semantic
                 # fixture is header-only and needs no SDK duplicate archive.
