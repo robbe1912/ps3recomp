@@ -665,20 +665,31 @@ static inline uint32_t spu__sf_from_d(double d, int boundary_check) {
     if (boundary_check && !(u & 0x1FFFFFFFull)) return 0;  /* possibly rounded onto the boundary */
     return (uint32_t)(u >> 32 & 0x80000000u) | ((uint32_t)(e + 127) << 23) | (uint32_t)((u >> 29) & 0x7FFFFFu);
 }
+/* The single w as a double, exactly; 0.0 unless w is an ordinary single. Integer only, so a
+ * compiler may evaluate it ahead of the checks of the fast paths: it never reads MXCSR. The
+ * floating point expressions of the fast paths then only see ordinary doubles or +0, whatever
+ * lanes a compiler hands them (clang runs them on every lane at -O2, when it turns a four-lane
+ * fix-up loop into vectors), and never set MXCSR.DE, .IE, .OE or .UE in the host environment. */
+static inline double spu__sf_d(uint32_t w) {
+    if (!spu__sf_plain(w)) return 0.0;
+    const uint64_t u = ((uint64_t)(w >> 31) << 63) | ((uint64_t)(((w >> 23) & 0xFFu) + 896u) << 52)
+                     | ((uint64_t)(w & 0x7FFFFFu) << 29);   /* double bias 1023 = single bias 127 + 896 */
+    double d; memcpy(&d, &u, 8); return d;
+}
 static inline uint32_t spu__fa_fast(uint32_t x, uint32_t y) {
     if (!spu__sf_plain(x) || !spu__sf_plain(y)) return 0;
     const int d = (int)((x >> 23) & 0xFFu) - (int)((y >> 23) & 0xFFu);
     if (d > 29 || d < -29) return 0;
-    return spu__sf_from_d((double)spu__sf_f(x) + (double)spu__sf_f(y), 0);
+    return spu__sf_from_d(spu__sf_d(x) + spu__sf_d(y), 0);
 }
 static inline uint32_t spu__fm_fast(uint32_t x, uint32_t y) {
     if (!spu__sf_plain(x) || !spu__sf_plain(y)) return 0;
-    return spu__sf_from_d((double)spu__sf_f(x) * (double)spu__sf_f(y), 0);
+    return spu__sf_from_d(spu__sf_d(x) * spu__sf_d(y), 0);
 }
 static inline uint32_t spu__fma_fast(uint32_t x, uint32_t y, uint32_t z, uint32_t negp, uint32_t negc) {
     if (!spu__sf_plain(x) || !spu__sf_plain(y) || !spu__sf_plain(z)) return 0;
-    const double p = (double)spu__sf_f(x ^ negp) * (double)spu__sf_f(y);      /* exact */
-    return spu__sf_from_d(fma(1.0, p, (double)spu__sf_f(z ^ negc)), 1);
+    const double p = spu__sf_d(x ^ negp) * spu__sf_d(y);      /* exact */
+    return spu__sf_from_d(fma(1.0, p, spu__sf_d(z ^ negc)), 1);
 }
 static inline uint32_t spu__fa_any(uint32_t x, uint32_t y) { const uint32_t f = spu__fa_fast(x, y); return f ? f : spu__fa_lane(x, y); }
 static inline uint32_t spu__fm_any(uint32_t x, uint32_t y) { const uint32_t f = spu__fm_fast(x, y); return f ? f : spu__fm_lane(x, y); }
@@ -944,10 +955,20 @@ SPU__NV_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return SPU__NV_FMA(a, b, 
 /* The NEON fast path above, on x86 with AVX2: the four lanes widened to one f64x4 (exact),
  * the operation, the 29 low significand bits cleared, narrowed (exact). Same lane rules: an
  * ordinary single or a true +-0 takes the vector result, a zero result loses its sign, fa/fs
- * also needs the exponents within 29 of each other, and fma keeps a lane only if TwoSum says
- * the add did not round onto a 24-bit boundary. Every other lane is redone one by one. The
- * product of two 24-bit significands is exact in double, so a compiler contracting a multiply
- * and an add into an FMA cannot change any rounding here. */
+ * also needs the exponents within 29 of each other, and fma keeps a lane only if its sum did not
+ * both round and land on a 24-bit boundary. Every other lane is redone one by one.
+ * The product of two 24-bit significands is exact in double, so a compiler contracting a multiply
+ * and an add into an FMA cannot change any rounding here.
+ *
+ * The path gives the same bits under each of the four host rounding modes. A rounding step can
+ * move the truncated single only onto a 24-bit boundary, so only a sum on a boundary needs the
+ * exact add error. The redo path gets it with Fast2Sum, the larger term first, which is exact
+ * in every rounding mode. The unordered TwoSum is not: with the host rounding down or up it
+ * reports no error for a sum that rounded onto a boundary.
+ * The path never writes MXCSR: it leaves the host rounding mode as it is and never clears a
+ * flag. It can set MXCSR status flags: a lane that is not an ordinary single or +-0, or whose
+ * result is outside the single range, sets flags with its conversions, and an inexact double
+ * operation sets .PE. A run with arbitrary words saw all six status flags. */
 #include <immintrin.h>
 #define SPU__X8_INLINE static inline __attribute__((always_inline))
 #define SPU__X8_SLOW   static __attribute__((noinline, cold, unused))
@@ -963,22 +984,18 @@ SPU__X8_INLINE __m256d spu__x8_wide(__m128i x) { return _mm256_cvtps_pd(_mm_cast
 SPU__X8_INLINE __m128i spu__x8_narrow(__m256i m) {
     return _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(m, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6)));
 }
-/* d truncated to singles. *ok: lanes whose result is a normal single or an exact zero and, when
- * err is given, did not both round and land on a 24-bit boundary. *zm: the zero lanes. */
-SPU__X8_INLINE __m128i spu__x8_trunc0(__m256d d, __m128i* ok, __m128i* zm, const __m256d* err) {
+/* d truncated to singles. *ok: lanes whose result is a normal single or an exact zero. *zm: the
+ * zero lanes. *bnd, when given: the lanes whose value sits on a 24-bit boundary. */
+SPU__X8_INLINE __m128i spu__x8_trunc0(__m256d d, __m128i* ok, __m128i* zm, __m128i* bnd) {
     const __m256i u = _mm256_castpd_si256(d);
     const __m256i az = _mm256_cmpeq_epi64(_mm256_slli_epi64(u, 1), _mm256_setzero_si256());
     const __m256i e = _mm256_sub_epi64(_mm256_and_si256(_mm256_srli_epi64(u, 52), _mm256_set1_epi64x(0x7FF)),
                                        _mm256_set1_epi64x(1023));
-    __m256i good = _mm256_andnot_si256(_mm256_or_si256(_mm256_cmpgt_epi64(_mm256_set1_epi64x(-126), e),
-                                                       _mm256_cmpgt_epi64(e, _mm256_set1_epi64x(127))),
-                                       _mm256_set1_epi64x(-1));
-    if (err) {
-        const __m256i low = _mm256_and_si256(u, _mm256_set1_epi64x(0x1FFFFFFF));
-        const __m256i bnd = _mm256_cmpeq_epi64(low, _mm256_setzero_si256());
-        const __m256i rnd = _mm256_castpd_si256(_mm256_cmp_pd(*err, _mm256_setzero_pd(), _CMP_NEQ_UQ));
-        good = _mm256_andnot_si256(_mm256_and_si256(bnd, rnd), good);
-    }
+    const __m256i good = _mm256_andnot_si256(_mm256_or_si256(_mm256_cmpgt_epi64(_mm256_set1_epi64x(-126), e),
+                                                             _mm256_cmpgt_epi64(e, _mm256_set1_epi64x(127))),
+                                              _mm256_set1_epi64x(-1));
+    if (bnd) *bnd = spu__x8_narrow(_mm256_cmpeq_epi64(_mm256_and_si256(u, _mm256_set1_epi64x(0x1FFFFFFF)),
+                                                      _mm256_setzero_si256()));
     *ok = spu__x8_narrow(_mm256_or_si256(good, az));
     *zm = spu__x8_narrow(az);
     const __m256d t = _mm256_castsi256_pd(_mm256_and_si256(u, _mm256_set1_epi64x(~0x1FFFFFFFll)));
@@ -997,8 +1014,19 @@ SPU__X8_SLOW u128 spu__x8_fm_fix(u128 r, __m128i ok, u128 a, u128 b) {
     for (int i = 0; i < 4; i++) if (!(m >> i & 1)) r._u32[i] = spu__fm_any(a._u32[i], b._u32[i]);
     return r;
 }
+/* The fast path kept a lane when its sum is not on a 24-bit boundary. A lane on a boundary is
+ * kept only when the add was exact. */
 SPU__X8_SLOW u128 spu__x8_fma_fix(u128 r, __m128i ok, u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
-    const int m = _mm_movemask_ps(_mm_castsi128_ps(ok));
+    const __m256d p = _mm256_mul_pd(spu__x8_wide(_mm_xor_si128(spu__x8_ld(a), _mm_set1_epi32((int)negp))),
+                                    spu__x8_wide(spu__x8_ld(b)));
+    const __m256d zz = spu__x8_wide(_mm_xor_si128(spu__x8_ld(c), _mm_set1_epi32((int)negc)));
+    const __m256d mag = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
+    const __m256d pbig = _mm256_cmp_pd(_mm256_and_pd(p, mag), _mm256_and_pd(zz, mag), _CMP_GE_OQ);   /* |p| >= |zz| */
+    const __m256d big = _mm256_blendv_pd(zz, p, pbig), small = _mm256_blendv_pd(p, zz, pbig);
+    const __m256d sum = _mm256_add_pd(big, small);
+    const __m256d err = _mm256_sub_pd(small, _mm256_sub_pd(sum, big));                             /* exact */
+    const __m256i rnd = _mm256_castpd_si256(_mm256_cmp_pd(err, _mm256_setzero_pd(), _CMP_NEQ_UQ));
+    const int m = _mm_movemask_ps(_mm_castsi128_ps(_mm_andnot_si128(spu__x8_narrow(rnd), ok)));
     for (int i = 0; i < 4; i++) if (!(m >> i & 1)) r._u32[i] = spu__fma_any(a._u32[i], b._u32[i], c._u32[i], negp, negc);
     return r;
 }
@@ -1022,28 +1050,29 @@ SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
     ok = _mm_and_si128(ok, _mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)));
     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fm_fix(spu__x8_st(r), ok, a, b);
 }
-/* (+-a*b) + (+-c): the product is exact in double; TwoSum gives the add's exact rounding error. */
+/* (+-a*b) + (+-c): the product is exact in double. Only a sum on a 24-bit boundary needs the
+ * exact add error, so the fast path does not compute it; the redo path does. */
 SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
     const __m128i x = _mm_xor_si128(spu__x8_ld(a), _mm_set1_epi32((int)negp)), y = spu__x8_ld(b);
     const __m128i z = _mm_xor_si128(spu__x8_ld(c), _mm_set1_epi32((int)negc));
     const __m256d p = _mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), zz = spu__x8_wide(z);
-    const __m256d sum = _mm256_add_pd(p, zz), bb = _mm256_sub_pd(sum, p);
-    const __m256d err = _mm256_add_pd(_mm256_sub_pd(p, _mm256_sub_pd(sum, bb)), _mm256_sub_pd(zz, bb));
-    __m128i ok, zm;
-    const __m128i r = spu__x8_trunc0(sum, &ok, &zm, &err);
-    ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)), spu__x8_plain0(z)));
+    __m128i ok, zm, bnd;
+    const __m128i r = spu__x8_trunc0(_mm256_add_pd(p, zz), &ok, &zm, &bnd);
+    ok = _mm_andnot_si128(bnd, _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)),
+                                                                spu__x8_plain0(z))));
     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc);
 }
 SPU__X8_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0); }            /* a*b + c */
 SPU__X8_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0x80000000u); }  /* a*b - c */
 SPU__X8_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__x8_fma(a, b, c, 0x80000000u, 0); }  /* c - a*b */
 #elif defined(__SSE4_1__) && !defined(SPU_SCALAR_HELPERS)
-/* The AVX2 form above with SSE4.1 only (the default x86-64 build), each f64x4 step done as two
- * f64x2 halves: lanes 0-1 and lanes 2-3 widened exactly, the same operation, the 29 low
- * significand bits cleared, narrowed exactly. The lane rules are the AVX2 ones word for word, so a
- * lane takes the vector result only where that result is provably the exact truncation, and
- * every other lane is redone by the per-lane path (spu__*_any). There is no FMA instruction here,
- * so nothing can be contracted; the double product of two 24-bit significands is exact anyway.
+/* The AVX2 form above with SSE4.1 only, each f64x4 step done as two f64x2 halves: lanes 0-1 and
+ * lanes 2-3 widened exactly, the same operation, the 29 low significand bits cleared, narrowed
+ * exactly. The lane rules, the rounding-mode rules and the MXCSR rules are the AVX2 ones word for
+ * word, so a lane takes the vector result only where that result is provably the exact
+ * truncation, and every other lane is redone by the per-lane path (spu__*_any). There is no FMA
+ * instruction here, so nothing can be contracted; the double product of two 24-bit significands
+ * is exact anyway.
  * 64-bit compares other than equality are SSE4.2, so exponent range checks narrow the double
  * exponents to 32-bit lanes first. */
 #include <smmintrin.h>
@@ -1065,25 +1094,21 @@ SPU__X4_INLINE void spu__x4_wide(__m128i x, __m128d* lo, __m128d* hi) {
 SPU__X4_INLINE __m128i spu__x4_narrow(__m128i lo, __m128i hi) {
     return _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(lo), _mm_castsi128_ps(hi), _MM_SHUFFLE(2, 0, 2, 0)));
 }
-/* lo:hi truncated to singles. *ok: lanes whose result is a normal single or an exact zero and,
- * when err is given, did not both round and land on a 24-bit boundary. *zm: the zero lanes. */
-SPU__X4_INLINE __m128i spu__x4_trunc0(__m128d dlo, __m128d dhi, __m128i* ok, __m128i* zm,
-                                      const __m128d* elo, const __m128d* ehi) {
+/* lo:hi truncated to singles. *ok: lanes whose result is a normal single or an exact zero. *zm:
+ * the zero lanes. *bnd, when given: the lanes whose value sits on a 24-bit boundary. */
+SPU__X4_INLINE __m128i spu__x4_trunc0(__m128d dlo, __m128d dhi, __m128i* ok, __m128i* zm, __m128i* bnd) {
     const __m128i ulo = _mm_castpd_si128(dlo), uhi = _mm_castpd_si128(dhi);
     const __m128i az = spu__x4_narrow(_mm_cmpeq_epi64(_mm_slli_epi64(ulo, 1), _mm_setzero_si128()),
                                       _mm_cmpeq_epi64(_mm_slli_epi64(uhi, 1), _mm_setzero_si128()));
     /* biased double exponent, 0..2047, per lane; a normal single needs it in 1023-126..1023+127 */
     const __m128i be = _mm_and_si128(spu__x4_narrow(_mm_srli_epi64(ulo, 52), _mm_srli_epi64(uhi, 52)), _mm_set1_epi32(0x7FF));
-    __m128i good = _mm_andnot_si128(_mm_or_si128(_mm_cmpgt_epi32(_mm_set1_epi32(1023 - 126), be),
-                                                 _mm_cmpgt_epi32(be, _mm_set1_epi32(1023 + 127))),
-                                    _mm_set1_epi32(-1));
-    if (elo) {
+    const __m128i good = _mm_andnot_si128(_mm_or_si128(_mm_cmpgt_epi32(_mm_set1_epi32(1023 - 126), be),
+                                                       _mm_cmpgt_epi32(be, _mm_set1_epi32(1023 + 127))),
+                                          _mm_set1_epi32(-1));
+    if (bnd) {
         const __m128i low = _mm_set1_epi64x(0x1FFFFFFF);
-        const __m128i bnd = spu__x4_narrow(_mm_cmpeq_epi64(_mm_and_si128(ulo, low), _mm_setzero_si128()),
-                                           _mm_cmpeq_epi64(_mm_and_si128(uhi, low), _mm_setzero_si128()));
-        const __m128i rnd = spu__x4_narrow(_mm_castpd_si128(_mm_cmpneq_pd(*elo, _mm_setzero_pd())),
-                                           _mm_castpd_si128(_mm_cmpneq_pd(*ehi, _mm_setzero_pd())));
-        good = _mm_andnot_si128(_mm_and_si128(bnd, rnd), good);
+        *bnd = spu__x4_narrow(_mm_cmpeq_epi64(_mm_and_si128(ulo, low), _mm_setzero_si128()),
+                              _mm_cmpeq_epi64(_mm_and_si128(uhi, low), _mm_setzero_si128()));
     }
     *ok = _mm_or_si128(good, az);
     *zm = az;
@@ -1105,8 +1130,22 @@ SPU__X4_SLOW u128 spu__x4_fm_fix(u128 r, __m128i ok, u128 a, u128 b) {
     for (int i = 0; i < 4; i++) if (!(m >> i & 1)) r._u32[i] = spu__fm_any(a._u32[i], b._u32[i]);
     return r;
 }
+/* the exact add error of p + zz: Fast2Sum, the larger term first, exact in every rounding mode */
+SPU__X4_INLINE __m128d spu__x4_fast2sum(__m128d p, __m128d zz) {
+    const __m128d mag = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
+    const __m128d pbig = _mm_cmpge_pd(_mm_and_pd(p, mag), _mm_and_pd(zz, mag));   /* |p| >= |zz| */
+    const __m128d big = _mm_blendv_pd(zz, p, pbig), small = _mm_blendv_pd(p, zz, pbig);
+    return _mm_sub_pd(small, _mm_sub_pd(_mm_add_pd(big, small), big));
+}
+/* The fast path kept a lane when its sum is not on a 24-bit boundary. A lane on a boundary is
+ * kept only when the add was exact. */
 SPU__X4_SLOW u128 spu__x4_fma_fix(u128 r, __m128i ok, u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
-    const int m = _mm_movemask_ps(_mm_castsi128_ps(ok));
+    const __m128i x = _mm_xor_si128(spu__x4_ld(a), _mm_set1_epi32((int)negp)), y = spu__x4_ld(b);
+    const __m128i z = _mm_xor_si128(spu__x4_ld(c), _mm_set1_epi32((int)negc));
+    __m128d xl, xh, yl, yh, zl, zh; spu__x4_wide(x, &xl, &xh); spu__x4_wide(y, &yl, &yh); spu__x4_wide(z, &zl, &zh);
+    const __m128i rnd = spu__x4_narrow(_mm_castpd_si128(_mm_cmpneq_pd(spu__x4_fast2sum(_mm_mul_pd(xl, yl), zl), _mm_setzero_pd())),
+                                       _mm_castpd_si128(_mm_cmpneq_pd(spu__x4_fast2sum(_mm_mul_pd(xh, yh), zh), _mm_setzero_pd())));
+    const int m = _mm_movemask_ps(_mm_castsi128_ps(_mm_andnot_si128(rnd, ok)));
     for (int i = 0; i < 4; i++) if (!(m >> i & 1)) r._u32[i] = spu__fma_any(a._u32[i], b._u32[i], c._u32[i], negp, negc);
     return r;
 }
@@ -1118,7 +1157,7 @@ SPU__X4_INLINE u128 spu__x4_fa(u128 a, u128 b, uint32_t negb) {
                                       _mm_or_si128(gap, _mm_or_si128(spu__x4_zero(x), spu__x4_zero(y))));
     __m128d xl, xh, yl, yh; spu__x4_wide(x, &xl, &xh); spu__x4_wide(y, &yl, &yh);
     __m128i ok, zm;
-    const __m128i r = spu__x4_trunc0(_mm_add_pd(xl, yl), _mm_add_pd(xh, yh), &ok, &zm, NULL, NULL);
+    const __m128i r = spu__x4_trunc0(_mm_add_pd(xl, yl), _mm_add_pd(xh, yh), &ok, &zm, NULL);
     ok = _mm_and_si128(ok, pre);
     return spu__x4_all4(ok) ? spu__x4_st(r) : spu__x4_fa_fix(spu__x4_st(r), ok, a, b, negb);
 }
@@ -1128,26 +1167,20 @@ SPU__X4_INLINE u128 spu_fm(u128 a, u128 b) {
     const __m128i x = spu__x4_ld(a), y = spu__x4_ld(b);
     __m128d xl, xh, yl, yh; spu__x4_wide(x, &xl, &xh); spu__x4_wide(y, &yl, &yh);
     __m128i ok, zm;
-    const __m128i r = spu__x4_trunc0(_mm_mul_pd(xl, yl), _mm_mul_pd(xh, yh), &ok, &zm, NULL, NULL);
+    const __m128i r = spu__x4_trunc0(_mm_mul_pd(xl, yl), _mm_mul_pd(xh, yh), &ok, &zm, NULL);
     ok = _mm_and_si128(ok, _mm_and_si128(spu__x4_plain0(x), spu__x4_plain0(y)));
     return spu__x4_all4(ok) ? spu__x4_st(r) : spu__x4_fm_fix(spu__x4_st(r), ok, a, b);
 }
-/* (+-a*b) + (+-c): the product is exact in double; TwoSum gives the add's exact rounding error. */
-SPU__X4_INLINE void spu__x4_twosum(__m128d p, __m128d zz, __m128d* sum, __m128d* err) {
-    const __m128d s = _mm_add_pd(p, zz), bb = _mm_sub_pd(s, p);
-    *sum = s;
-    *err = _mm_add_pd(_mm_sub_pd(p, _mm_sub_pd(s, bb)), _mm_sub_pd(zz, bb));
-}
+/* (+-a*b) + (+-c): the product is exact in double. Only a sum on a 24-bit boundary needs the
+ * exact add error, so the fast path does not compute it; the redo path does. */
 SPU__X4_INLINE u128 spu__x4_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
     const __m128i x = _mm_xor_si128(spu__x4_ld(a), _mm_set1_epi32((int)negp)), y = spu__x4_ld(b);
     const __m128i z = _mm_xor_si128(spu__x4_ld(c), _mm_set1_epi32((int)negc));
     __m128d xl, xh, yl, yh, zl, zh; spu__x4_wide(x, &xl, &xh); spu__x4_wide(y, &yl, &yh); spu__x4_wide(z, &zl, &zh);
-    __m128d sl, sh, el, eh;
-    spu__x4_twosum(_mm_mul_pd(xl, yl), zl, &sl, &el);
-    spu__x4_twosum(_mm_mul_pd(xh, yh), zh, &sh, &eh);
-    __m128i ok, zm;
-    const __m128i r = spu__x4_trunc0(sl, sh, &ok, &zm, &el, &eh);
-    ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x4_plain0(x), spu__x4_plain0(y)), spu__x4_plain0(z)));
+    __m128i ok, zm, bnd;
+    const __m128i r = spu__x4_trunc0(_mm_add_pd(_mm_mul_pd(xl, yl), zl), _mm_add_pd(_mm_mul_pd(xh, yh), zh), &ok, &zm, &bnd);
+    ok = _mm_andnot_si128(bnd, _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x4_plain0(x), spu__x4_plain0(y)),
+                                                                spu__x4_plain0(z))));
     return spu__x4_all4(ok) ? spu__x4_st(r) : spu__x4_fma_fix(spu__x4_st(r), ok, a, b, c, negp, negc);
 }
 SPU__X4_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__x4_fma(a, b, c, 0, 0); }            /* a*b + c */

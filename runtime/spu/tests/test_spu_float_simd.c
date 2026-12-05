@@ -32,8 +32,17 @@ int main(void) {
         0x7f7fffffu,0x7f800000u,0x7fffffffu,0xffffffffu};
     unsigned long long lanes=0,fast=0;
     uint32_t state=0x7a91123u;
+    /* The SSE4.1 and AVX2 forms of the helpers never write MXCSR, but they can set any MXCSR
+     * status flag (a lane that is not an ordinary single, a result outside the single range).
+     * The caller starts with every status flag set for those forms, so "unchanged" below stays
+     * exact for each form. */
+#if defined(__SSE4_1__) && !defined(SPU_SCALAR_HELPERS)
+    const uint32_t may_set=0x1eu;   /* DE | ZE | OE | UE, with IE and PE of the caller value */
+#else
+    const uint32_t may_set=0;
+#endif
     for(unsigned mode=0;mode<4;++mode) {
-        uint32_t caller=0x1fa1u|(mode<<13);_mm_setcsr(caller);
+        uint32_t caller=0x1fa1u|may_set|(mode<<13);_mm_setcsr(caller);
         uint64_t outer=spu_sf_simd_enter();int capability=g_spu_sf_simd_scope;
         check(capability>=1,"SSE scope enabled");
         check(_mm_getcsr()==caller,"scope preserves rounding of other host services");
@@ -83,7 +92,7 @@ int main(void) {
     uint64_t outer=spu_sf_simd_enter();
     if(!setjmp(jump)){(void)spu_sf_simd_enter();longjmp(jump,1);}
     spu_sf_simd_leave(outer);
-    check(!g_spu_sf_simd_scope && _mm_getcsr()==0x7fa1u,"outer scope restores after nested longjmp");
+    check(!g_spu_sf_simd_scope && _mm_getcsr()==(0x1fa1u|may_set|(3u<<13)),"outer scope restores after nested longjmp");
     _mm_setcsr(0); /* Caller has every SSE exception unmasked. */
     outer=spu_sf_simd_enter();
     u128 one,above_half;

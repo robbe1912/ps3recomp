@@ -1250,6 +1250,18 @@ if(PS3RECOMP_BUILD_TESTS OR BUILD_TESTING)
     endif()
     add_test(NAME spu_float_simd COMMAND $<TARGET_FILE:test_spu_float_simd>)
     set_tests_properties(spu_float_simd PROPERTIES TIMEOUT 40)
+    # The same test through the SSE4.1 vector form of spu_fa/spu_fm/spu_fma (the form of a build
+    # without AVX2): values under the four host rounding modes, and MXCSR unchanged for a caller
+    # that has the status flags set which the form can set. A toolchain whose default ISA already
+    # has AVX2 takes the AVX2 form in both targets.
+    if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        add_executable(test_spu_float_simd_sse41 runtime/spu/tests/test_spu_float_simd.c runtime/spu/spu_float_simd.c)
+        target_include_directories(test_spu_float_simd_sse41 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu)
+        target_compile_options(test_spu_float_simd_sse41 PRIVATE -msse4.1)
+        target_link_libraries(test_spu_float_simd_sse41 PRIVATE m)
+        add_test(NAME spu_float_simd_sse41 COMMAND $<TARGET_FILE:test_spu_float_simd_sse41>)
+        set_tests_properties(spu_float_simd_sse41 PROPERTIES TIMEOUT 40)
+    endif()
 
     add_executable(test_spu_mfc_registry runtime/spu/tests/test_spu_mfc_registry.c
         runtime/platform/win32_compat.c)
