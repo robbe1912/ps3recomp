@@ -4363,7 +4363,7 @@ static int off_ds_get(u32 off, u32 w, u32 h)
     }
     if (s_d3d.off_ds[i].res) {
         /* An earlier frame may still reference it (see off_rt_get). */
-        wait_for_gpu();
+        wait_for_gpu_required();
         s_d3d.off_ds[i].res->lpVtbl->Release(s_d3d.off_ds[i].res);
         s_d3d.off_ds[i].res = NULL;
     }
