@@ -9,14 +9,18 @@ reasons; unset, nothing may be printed. Skips off Windows.
 import os
 from pathlib import Path
 import shutil
+import re
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ["libs/video/tests/test_d3d12_drop_stats.c"] + ["libs/video/" + n + ".c" for n in (
+SOURCES = ["libs/video/" + n + ".c" for n in (
     "rsx_commands", "rsx_dispatch", "rsx_texture_layout", "rsx_vertex_compact", "rsx_vertex_fetch",
     "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
+# The fork draw path reaches the CPU surface read sync and the vertex cache
+# watch gate. Link their real definitions.
+SOURCES += ["runtime/memory/guest_read_sync.c", "runtime/memory/vm_watch.c"]
 
 
 def main():
@@ -28,10 +32,18 @@ def main():
         print("FAIL: clang-cl is required (run from an x64 MSVC developer environment)")
         return 1
     with tempfile.TemporaryDirectory(prefix="d3d12-drops-") as tmp:
+        video = ROOT / "libs/video"
+        fixture = Path(tmp) / "fixture.c"
+        fixture.write_text((video / "tests/test_d3d12_drop_stats.c").read_text().replace(
+            '#include "../rsx_d3d12_backend.c"', '#include "backend-static.c"'))
+        (Path(tmp) / "backend-static.c").write_text((video / "rsx_d3d12_backend.c").read_text())
+        header = re.sub(r"(?m)^(int|void) (rsx_d3d12_backend_\w+\([^;]*;)",
+                        r"static \1 \2", (video / "rsx_d3d12_backend.h").read_text())
+        (Path(tmp) / "rsx_d3d12_backend.h").write_text(header)
         exe = Path(tmp) / "test_d3d12_drop_stats.exe"
-        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
+        cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/Gy", "/Gw", "/D_CRT_SECURE_NO_WARNINGS",
                "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
-               *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
+               str(fixture), *SOURCES, f"/Fe{exe}", "/link", "/OPT:REF", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
                "user32.lib", "gdi32.lib", "ole32.lib"]
         r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         if r.returncode:
