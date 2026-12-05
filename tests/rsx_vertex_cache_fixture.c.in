@@ -19,6 +19,7 @@
 #include "third_party/xxhash/xxhash.h"
 #include "vm_watch.h"
 #include "vm_watch_hooks.h"
+#include "ps3emu/log_first.h"
 
 #ifndef MAX_DRAWS
 #define MAX_DRAWS 8
@@ -106,10 +107,10 @@ static void vc_join_run(u32 rec, u32 rec_buf, u32 emitted);
 static struct {
     int pipeline_ready, tex_bound, merge_prev_draw;
     void *vb_mapped, *vp_root_sig, *vp_vb, *vp_vb_mapped;
-    u32 vb_offset, vp_vb_offset, vp_capacity, draw_count, merge_first_end, vp_parity, frame_count;
+    u32 vb_offset, vp_vb_offset, vp_ib_offset, vp_capacity, draw_count, merge_first_end, vp_parity, frame_count;
     rsx_state* current_rsx_state;
     D3D12DrawRecord draws[MAX_DRAWS];
-    struct { u32 off, raw, w, h, fmt, ctrl1, mips; int cube, set; } cur_texs[4];
+    struct { u32 off, raw, w, h, fmt, ctrl1, mips, pitch; int cube; int set; u32 addr, filter, ctrl0, border; } cur_texs[4];
 } s_d3d;
 
 /* Globals referenced by upload_tris_vp_indexed diagnostic hooks (off in tests). */
@@ -121,6 +122,25 @@ static float s_lock_x, s_lock_y;
 static int perf_on(void) { return 0; }
 static double perf_now(void) { return 0.0; }
 static void vp_attrs_dbg(const rsx_state* s) { (void)s; }
+
+/* Upstream draw-path hooks that the merged callbacks reach. This fixture keeps
+ * no drop statistics and no vertex log. The indexed run stays off, so the
+ * callbacks take the path through the production indexed upload. */
+enum { D3D12_DROP_NOT_READY, D3D12_DROP_BAD_COUNT, D3D12_DROP_NO_VP_RESOURCES, D3D12_DROP_PRIM_UNWIRED, D3D12_DROP_UPLOAD_EMPTY, D3D12_DROP_RECORDS_FULL };
+static struct { u64 calls, drop[D3D12_DROP_RECORDS_FULL + 1]; } s_d3d12_stats;
+#define D3D12_DROP(reason) do { s_d3d12_stats.drop[reason]++; return; } while (0)
+static void d3d12_count_record(u32 emitted) { (void)emitted; }
+static u32 rec_fp_ctrl(void) { return 0; }
+static void rec_zeta(D3D12DrawRecord* dr) { dr->zeta_off = 0; dr->no_color = 0; }
+static u64 rsx_zs_key(const rsx_state* s) { (void)s; return 0; }
+static u32 upload_quad_strip_vp(const rsx_state* s, u32 f, u32 n) { (void)s; (void)f; (void)n; return 0; }
+static u32 upload_tris_vp_ix(const rsx_state* s, u32 f, u32 n, int cont) { (void)s; (void)f; (void)n; (void)cont; return 0; }
+static void vs_arrays(const rsx_state* s, u32 p, u32 n) { (void)s; (void)p; (void)n; }
+static long long vs_begin_indexed(const rsx_state* s, u32 p, u32 f, u32 n) { (void)s; (void)p; (void)f; (void)n; return 0; }
+static void vs_end(long long t0, u32 emitted) { (void)t0; (void)emitted; }
+static int ix_on(void) { return 0; }
+static u32 s_ix_vbase, s_ix_nverts; /* The indexed run is off. The callbacks still read both. */
+static int ix_can_continue(u32 first) { (void)first; return 0; }
 
 /* Test counters and programmable stubs. */
 static u32 g_gpu_waits, g_drains, g_cb_calls, g_vertex_fetches;
@@ -220,6 +240,15 @@ static void read_vp_vertex(const rsx_state* st, u32 vi, VPSlot* out16)
 {
     g_vertex_fetches++;
     for (int i = 0; i < 16; i++) rsx_fetch_attrib(st, i, vi, out16[i].v);
+}
+
+/* The production indexed upload opens the per-draw vertex cache and reads
+ * through it. This fixture has no per-draw cache, so each lookup reads through
+ * the counted fetch above. */
+static void vc_begin_draw(void) {}
+static void read_vp_vertex_cached(const rsx_state* st, u32 vi, VPSlot* out16)
+{
+    read_vp_vertex(st, vi, out16);
 }
 
 @UPLOAD_INDEXED@
