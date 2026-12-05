@@ -7,7 +7,9 @@ void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; abort(); }
 uint32_t ppu_hle_inject_base;
 void ps3_ms(const char* key) { (void)key; abort(); }
 /* rsx_commands.c reaches two GCM helpers on its notify and semaphore paths. None runs here. */
+/* gcm_io_offset_to_ea is an authored helper of this fixture: identity. */
 u32 gcm_io_offset_to_ea(u32 io) { return io; }
+/* ps3_ms_now is an authored helper of this fixture: returns 0. */
 unsigned long long ps3_ms_now(void) { return 0; }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x); return 1; } } while(0)
 int main(void) {

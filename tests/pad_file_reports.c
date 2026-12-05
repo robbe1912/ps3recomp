@@ -41,7 +41,8 @@ int spu_coh_is_reserved(uint32_t a) {
 void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
 void spu_coh_notify_write(uint32_t a) { (void)a; }
-/* The merged pad source reads the GCM flip request count. No GCM system runs here. */
+/* The merged pad source reads cellGcm_flip_request_count. No GCM system runs here. */
+/* cellGcm_flip_request_count is an authored helper of this fixture: returns 0. */
 u32 cellGcm_flip_request_count(void) { return 0; }
 static unsigned checks, failures;
 static void check(int ok, const char *label) {
