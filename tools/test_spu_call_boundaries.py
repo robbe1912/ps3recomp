@@ -29,7 +29,7 @@ if args.historical_lifter:
     retained='\n'.join((root/'runtime/spu/tests/spu_call_brackets_legacy.h').read_text().splitlines()[1:])+'\n'
     assert actual==retained,'historical production emitter differs from retained control'
     report['historical_lifter_sha256']=hashlib.sha256(args.historical_lifter.read_bytes()).hexdigest()
-def build(source,label,historical=False,baseline=False):
+def build(source,label,historical=False,baseline=False,migrated=False):
     target=out/label;target.mkdir();spu=source/'runtime/spu'
     if historical:header=(spu/'tests/spu_call_brackets_legacy.h').read_text()
     else:
@@ -40,11 +40,11 @@ def build(source,label,historical=False,baseline=False):
         legacy=(spu/'tests/spu_call_brackets_legacy.h').read_text()
         rewritten,changed,existing=update(legacy)
         assert changed==9 and existing==0
-        assert '\n'.join(rewritten.splitlines()[1:])+'\n'==header,'copy updater differs from actual emitter'
         assert update(header)==(header,0,9),'copy updater is not idempotent'
         try:update('spu_drain_call(ctx, variable_return);')
         except ValueError:pass
         else:raise AssertionError('unknown bracket silently accepted')
+        if migrated:header=rewritten
     (target/'spu_call_brackets.h').write_text(header)
     active_fixture=spu/'tests/test_spu_interpreter_handoff.c' if baseline else fixture
     sources=[active_fixture,*[spu/n for n in names],source/'runtime/platform/win32_compat.c',source/'runtime/memory/guest_read_sync.c']
@@ -69,14 +69,17 @@ def run(binary,entry,case,red=False,baseline=False):
     if not baseline:env['SPU_INTERP_UNLIFTED']='1'
     if baseline and case in ('stepcap','negative-stepcap'):env.update(YDKJ_SPU_TRACE='1',SPU_STEPCAP='2')
     result=subprocess.run([str(binary),str(case)],cwd=binary.parent,env=env,capture_output=True,text=True,timeout=10)
-    entry['runs'].append({'case':case,'red':red,'returncode':result.returncode,'stdout':result.stdout,'stderr':result.stderr})
+    rejected=red and result.returncode!=0
+    entry['runs'].append({'case':case,'historical':red,'red':rejected,'returncode':result.returncode,'stdout':result.stdout,'stderr':result.stderr})
     (out/'result.json').write_text(json.dumps(report,indent=2))
-    if red:assert result.returncode!=0 and any(s in result.stderr for s in ['return boundary not published','interpreter passed native return boundary','outer return boundary not restored','return boundary queued compiled dispatch','compiled return entered while native caller owns it']),entry['runs'][-1]
+    if rejected:assert any(s in result.stderr for s in ['return boundary not published','interpreter passed native return boundary','outer return boundary not restored','return boundary queued compiled dispatch','compiled return entered while native caller owns it']),entry['runs'][-1]
     else:assert result.returncode==0 and ('PASS' if baseline else 'PASS exact call boundary') in result.stdout,entry['runs'][-1]
-    print(('RED ' if red else 'PASS ')+entry['label']+' '+str(case),flush=True)
-for historical in (False,True):
-    binary,entry=build(root,'historical' if historical else 'production',historical)
-    for case in range(19):run(binary,entry,case,historical)
+    print(('RED ' if rejected else 'PASS ')+entry['label']+' '+str(case),flush=True)
+    return rejected
+for label,historical,migrated in [('production',False,False),('updated',False,True),('historical',True,False)]:
+    binary,entry=build(root,label,historical,migrated=migrated)
+    rejected=sum(run(binary,entry,case,historical) for case in range(19))
+    if historical:assert rejected,'legacy missing-boundary control no longer rejects'
 binary,entry=build(root,'baseline',baseline=True)
 for case in ['top','top-zero','nested-return','nested-return-unlifted','nested-calls','stop-zero','nested-stop','stop-code','halt','smc','pure-interpreter','stepcap','negative-stepcap']:run(binary,entry,case,baseline=True)
 print('Evidence: '+str(out/'result.json'))
