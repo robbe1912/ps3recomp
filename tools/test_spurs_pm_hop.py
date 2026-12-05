@@ -7,9 +7,9 @@ six lanes. With per-worker wake on, no worker may wake with nothing to run.
 PS3RECOMP_SPURS_STORE_WAKE=1: with a PPU stand-in storing each request while
 the workers sleep, the scheduler's request-line watch must be registered (and
 absent with the switch off), every store must reach the line's watches, and
-the store-to-start p50 must be under 500 us (up to three attempts on a busy
-host). Other timings are printed, not asserted. `--hops N` and `--runs R` for a
-benchmark run.
+the store-to-start p50 must be under 500 us and under half of the timed
+pass's (up to three attempts on a busy host). Other timings are printed, not
+asserted. `--hops N` and `--runs R` for a benchmark run.
 """
 import argparse
 import os
@@ -81,11 +81,11 @@ with tempfile.TemporaryDirectory(prefix='spurs-pm-hop-') as tmp:
         if int(on['ppu_stores']) < 1 or on['line_writes'] != on['ppu_stores']:
             failed.append(f"{on['ppu_stores']} PPU stores reached the request line's watches {on['line_writes']} times")
             break
-        if float(on['p50_us']) < 500:
+        if float(on['p50_us']) < 500 and float(on['p50_us']) * 2 < float(off['p50_us']):
             print(f"store wake p50 {on['p50_us']} us vs {off['p50_us']} us with the timed pass")
             break
     else:
-        failed.append('the store wake p50 was not under 500 us in any attempt')
+        failed.append('the store wake p50 was not under 500 us and half of the timed pass in any attempt')
     if failed:
         raise SystemExit('FAIL: ' + '; '.join(failed))
     print('PASS')
