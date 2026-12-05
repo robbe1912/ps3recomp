@@ -44,7 +44,10 @@ def main():
     assert p.returncode==0,f'growth: {out}/result.json';print(p.stdout.strip())
     p=command([str(exe),'growth-only'],'reference-growth-red',dict(env,RSX_TEXTURE_RETENTION='0',RSX_TEXTURE_CACHE_MIB='2'))
     assert p.returncode==7 and 'grown==10&&' in p.stderr,f'Expected reference growth failure: {out}/result.json';print('PASS actual reference growth RED')
-    for tag,arguments,required in [('reference-red',[],'c==2&&'),('source-reference-red',['source-only'],'v[0]==src[1]'),('cube-reference-red',['cube-only'],'v[0]==src[1]')]:
+    # Off mode keeps both earlier textures while an empty slot exists: the
+    # upstream slot scan prefers empty storage. Off mode has no byte budget, so
+    # it fails at the over-budget accounting check.
+    for tag,arguments,required in [('reference-red',[],'peak_over_budget=='),('source-reference-red',['source-only'],'v[0]==src[1]'),('cube-reference-red',['cube-only'],'v[0]==src[1]')]:
         p=command([str(exe)]+arguments,tag,dict(env,RSX_TEXTURE_RETENTION='0'))
         assert p.returncode==7 and required in p.stderr,f'Expected reference contract failure: {out}/result.json';print('PASS actual reference RED:',tag)
     if args.historical_backend:

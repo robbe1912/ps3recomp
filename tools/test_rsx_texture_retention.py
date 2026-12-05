@@ -46,7 +46,8 @@ static void fill(void) {
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"lookup contract failed line %d: %s\n",__LINE__,#x);return 3;}}while(0)
 int main(int argc,char**argv) {
     int native=argc>1&&!strcmp(argv[1],"native");
-    reset();CHECK(pick(768,0,1)==(native?2:0));
+    /* The upstream slot scan prefers empty storage in both modes. */
+    reset();CHECK(pick(768,0,1)==2);
     reset();CHECK(pick(256,0,1)==0);CHECK(s_d3d.vp_tex[0].used==1);
     CHECK(pick(512,0,1)==1);CHECK(pick(768,0,1)==2);
     reset();s_d3d.vp_tex[0].used=s_d3d.vp_tex[1].used=s_d3d.vp_tex[2].used=1;
