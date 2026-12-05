@@ -29,6 +29,9 @@ static HANDLE event_handle;
 static UINT slots[2];
 static int legacy, eager_depth, fallback_depth, last_target = -1;
 static unsigned checks, failures;
+/* rsx_commands.c reaches two GCM helpers on its notify and semaphore paths. None runs here. */
+u32 gcm_io_offset_to_ea(u32 io) { return io; }
+unsigned long long ps3_ms_now(void) { return 0; }
 
 static void check(HRESULT result, const char* operation)
 {
