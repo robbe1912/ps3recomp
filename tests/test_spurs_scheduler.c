@@ -67,6 +67,10 @@ uint64_t spurs_pm_build_context(uint8_t* ls,uint32_t ea,uint32_t id,uint32_t a,u
 { unexpected_api("taskset context build");abort(); }
 void ydkj_wake_all_event_flags(void)
 { unexpected_api("unrelated event-flag wake"); }
+/* Upstream HLE entry points register their context handlers here. This
+ * fixture owns its handlers, so a registration is out of scope. */
+void ps3_hle_register_ctx(uint32_t nid,const char* name,void (*fn)(ppu_context*))
+{ (void)nid;(void)name;(void)fn;unexpected_api("HLE context handler registration"); }
 void (*g_rsx_main_release_hook)(uint32_t line);   /* libs/video/rsx_commands.c */
 /* Observe the legacy bypass without substituting any policy completion. */
 static atomic_uint unbounded_dispatches;
