@@ -1,15 +1,20 @@
-/* Actual registry, authored opaque contexts/engine payloads. No guest bytes. */
+/* Actual registry, authored context and engine payloads. No guest bytes. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
+#include <limits.h>
 #include "win32_compat.h"
 #ifdef _MSC_VER
-#define SPU_THREAD_LOCAL __declspec(thread)
+#define SPU_TLS __declspec(thread)
 #else
-#define SPU_THREAD_LOCAL __thread
+#define SPU_TLS __thread
 #endif
-typedef struct { unsigned identity; } spu_context;
+/* The registry sampler reads these context words. The payloads stay authored. */
+typedef struct { unsigned _u32[4]; } spu_test_reg;
+typedef struct { unsigned identity; int image_id, spu_id; unsigned pc; spu_test_reg gpr[128]; } spu_context;
+#define SPU_LS_MASK 0x3FFFFu
 typedef struct { unsigned tag_mask, queue_count; } mfc_engine;
 static void mfc_engine_init(mfc_engine *e) { memset(e, 0, sizeof(*e)); }
 static void mfc_engine_destroy(mfc_engine *e) { (void)e; }
