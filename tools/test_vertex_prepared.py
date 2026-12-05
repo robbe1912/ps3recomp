@@ -76,7 +76,7 @@ if a.mutants:
         assert text.count(before)==1,(name,before)
         changed=text.replace(before,after)
         if name=='cached-live-data':
-            anchor='        default: /* 7: UB256 */ for (u32 k = 0; k < n; k++) o[k] = (float)p[k]; break;\n        }\n    }'
+            anchor='        if (n < 2) o[1] = 0.0f;\n    }'
             assert changed.count(anchor)==1;changed=changed.replace(anchor,anchor+'\n    memcpy(saved,out,sizeof saved);valid=1;')
         exe,folder=build(name,changed)
         for mode in [False,True]:run(exe,folder,expected=why,nofreq=mode)
