@@ -17,6 +17,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+/* The Windows CRT has no setenv or unsetenv. An empty value removes the variable. */
+static int setenv(const char* name, const char* value, int overwrite)
+{
+    (void)overwrite;
+    return _putenv_s(name, value);
+}
+static int unsetenv(const char* name)
+{
+    return _putenv_s(name, "");
+}
+#endif
 
 static int g_pass = 0, g_fail = 0;
 
