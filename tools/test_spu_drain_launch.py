@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPU = ROOT / 'runtime/spu'
 UNITS = ['spu_channels', 'spu_lockstep', 'spu_coherency', 'spu_workload',
          'spurs_policy', 'spurs_job', 'spu_tsp_weak', 'spu_vm_pagemap',
-         'spurs_policy_blob_weak', 'spu_interp']
+         'spurs_policy_blob_weak', 'spu_interp', 'spu_float_simd', 'spu_task_lifecycle']
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutants', action='store_true')
 args = parser.parse_args()
@@ -61,6 +61,7 @@ with tempfile.TemporaryDirectory(prefix='spu-drain-launch-') as td:
         command = [cc, *flags, str(SPU / 'tests/test_spu_drain_launch.c'), str(path),
                    *[str(SPU / (unit + '.c')) for unit in UNITS],
                    str(ROOT / 'runtime/platform/win32_compat.c'),
+                   str(ROOT / 'runtime/memory/guest_read_sync.c'),
                    *([] if os.name == 'nt' else ['-pthread', '-lm']), '-o', str(exe)]
         built = subprocess.run(command, capture_output=True, text=True, timeout=60)
         assert built.returncode == 0, built.stdout + built.stderr
