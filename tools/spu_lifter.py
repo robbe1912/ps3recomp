@@ -219,7 +219,8 @@ _COND_BR = {"brz", "brnz", "brhz", "brhnz"}
 # nested another host frame until the depth guard halted the SPU.
 # `ret` is the C expression of the return pc (SPULifter._pc: --reloc moves it).
 def _drain_ret_open(ret: str) -> str:
-    return f"uint32_t _dr = ctx->drain_ret_pc; ctx->drain_ret_pc = {ret}; "
+    return (f"uint32_t _dr = ctx->drain_ret_pc; const uint32_t _rp = {ret}; "
+            "ctx->drain_ret_pc = _rp ? _rp : SPU_LS_SIZE; ")
 
 
 _DRAIN_RET_CLOSE = "ctx->drain_ret_pc = _dr; "
