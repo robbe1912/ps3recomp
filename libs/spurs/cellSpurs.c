@@ -560,6 +560,12 @@ static void spurs_commit_hook(uint32_t line)
  * request, the current contention) are skipped through a thread-local flag,
  * so a dispatch doesn't schedule a second, empty pass. */
 static int s_spurs_store_wake = -1;
+static void spurs_store_wake_option_read(void)
+{
+    if (s_spurs_store_wake >= 0) return;
+    const char* e = getenv("PS3RECOMP_SPURS_STORE_WAKE");
+    s_spurs_store_wake = e && !strcmp(e, "1");
+}
 static SPU_THREAD_LOCAL int t_spurs_scheduler_write;
 static void spurs_request_line_written(void* opaque)
 {
@@ -703,7 +709,16 @@ static void spurs_api_unlock(struct SpursInst* si)
 static int spurs_kernel_notify(void)
 {
     static int v = -1;
-    if (v < 0) { const char* e = getenv("SPURS_KERNEL_NOTIFY"); v = e && e[0] == '1' && !e[1]; }
+    if (v < 0) {
+        const char* e = getenv("SPURS_KERNEL_NOTIFY");
+        v = e && e[0] == '1' && !e[1];
+        /* The store wake ends the coordinator's wait through si->wake and
+         * si->kick. Reference mode waits on neither: it sleeps in Sleep(1),
+         * and a store that lands in that sleep waits for the next pass. So
+         * PS3RECOMP_SPURS_STORE_WAKE=1 turns the notification on too. */
+        spurs_store_wake_option_read();
+        v = v || s_spurs_store_wake > 0;
+    }
     return v;
 }
 static void spurs_kick(struct SpursInst* si)
@@ -2461,6 +2476,7 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
     memset(si->active, 0, sizeof(si->active));
     memset(si->idle, 0, sizeof(si->idle));
     spurs_worker_wake_option_read();
+    spurs_store_wake_option_read();
     for (u32 sn = 0; sn < si->nspus; sn++) {
         struct SpursPmSlot* slot = &si->slots[sn];
         const CONDITION_VARIABLE wake = slot->wake;   /* kept across restarts */
@@ -2472,11 +2488,7 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
     }
     si->coordinator = CreateThread(NULL, 1u << 20, spurs_kernel_thread, si, 0, NULL);
     if (!si->coordinator) goto failed;
-    if (s_spurs_store_wake < 0) {
-        const char* e = getenv("PS3RECOMP_SPURS_STORE_WAKE");
-        s_spurs_store_wake = e && !strcmp(e, "1");
-    }
-    if (s_spurs_store_wake) spurs_request_watch(si, 1);
+    if (s_spurs_store_wake > 0) spurs_request_watch(si, 1);
     return CELL_OK;
 failed:
     AcquireSRWLockExclusive(&si->lock);

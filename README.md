@@ -532,6 +532,8 @@ changes that are on by default are marked below.*
   (#819), `PS3RECOMP_SPURS_STORE_WAKE=1` (#820),
   `PS3RECOMP_RSX_RELEASE_LINE_WAKE=1` (#729), `PS3RECOMP_SPU_LIVE_HOLDERS=1`
   (#731), `PS3RECOMP_SPU_TASK_POOL=1` (#733), `PS3RECOMP_SPU_PUT_WATCH` (#744).
+  `PS3RECOMP_SPURS_STORE_WAKE=1` turns on `SPURS_KERNEL_NOTIFY` too: the store
+  wake ends the coordinator's condition wait, and reference mode has none.
 
 **lv2, PPU and HLE**
 - **lv2**: semaphore and rwlock calls pin their slot, and a destroyed event
