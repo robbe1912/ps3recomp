@@ -32,6 +32,14 @@ def function(text,signature):
     depth=1;i=opening+1
     while depth:depth+=(clean[i]=='{')-(clean[i]=='}');i+=1
     return text[start:i]
+def span(text,first,last):
+    # The line that holds `first` through the line that holds `last`.
+    start=text.rindex('\n',0,text.index(first))+1
+    return text[start:text.index(last,start)+len(last)]
+def block(text,first,signature):
+    # The line that holds `first` through the end of a later function.
+    start=text.rindex('\n',0,text.index(first))+1;last=function(text,signature)
+    return text[start:text.index(last,start)+len(last)]
 def execute(cmd,d,label):
     (d/(label+'-command.json')).write_text(json.dumps(cmd,indent=2))
     r=subprocess.run(cmd,cwd=d,env=env,capture_output=True,text=True,timeout=90)
@@ -82,6 +90,19 @@ def build_run(name,enabled,changes=None,readers=True):
     assert '__attribute__((musttail)) return fn(ctx);' in tail
     assert fixture.count('/* ACTUAL_RESOLVED_TAIL */')==1
     fixture=fixture.replace('/* ACTUAL_RESOLVED_TAIL */',tail)
+    # The scoped body runs on the production launch checkpoints: step history,
+    # direct-dispatch gate, depth guard and the jump-buffer helper. Carry their
+    # real definitions, not authored no-ops.
+    drain=contents['runtime/spu/spu_drain.c']
+    checkpoints='\n\n'.join([
+        span(drain,'#if defined(_WIN32)\n#define SPU_SETJMP(env) setjmp(env)',
+             '#define SPU_LONGJMP(env, v) _longjmp(env, v)\n#endif'),
+        block(drain,'g_pm_flow_buf[8192];','static void spu_task_launch_slow(spu_context* ctx)\n{'),
+        block(drain,'uint32_t g_spu_depth_guard_limit;','int spu_tailret_enabled(void)\n{'),
+        function(drain,'void spu_irqwait_diag(spu_context* ctx)\n{'),
+        function(contents['runtime/spu/spu_channels.c'],'void spu_jmp_no_unwind(void* env)\n{')])
+    assert fixture.count('/* ACTUAL_DRAIN_CHECKPOINTS */')==1
+    fixture=fixture.replace('/* ACTUAL_DRAIN_CHECKPOINTS */',checkpoints)
     (d/'fixture.c').write_text(fixture.replace('/* ACTUAL_SCOPED_BODY */',body))
     exe=d/('fixture.exe'if os.name=='nt'else'fixture')
     # Production owned-job option readers (spu_channels.c), compiled in the same

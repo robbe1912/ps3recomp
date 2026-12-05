@@ -1,9 +1,11 @@
 /* Authored control-flow streams and dependencies; no original game code. */
 #include "spu_interp.h"
+#include "spu_lockstep.h"
 #include "spu_native_leaf.h"
 #include "spu_native_owned.h"   /* actual owned policy used by the extracted drain body */
 #include <assert.h>
 #include <setjmp.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,10 +32,13 @@ uint32_t spu_rchcnt(spu_context*c,uint32_t ch){(void)c;(void)ch;abort();}
 void spu_spurs_taskset_syscall(spu_context*c){(void)c;abort();}
 void spu_trace_pc(spu_context*c,uint32_t pc){(void)c;(void)pc;abort();}
 spu_lifted_fn spu_lifted_lookup(const spu_context*c,uint32_t pc){(void)c;(void)pc;return resolved_function;}
-void spu_depth_guard(spu_context*c){(void)c;}
-int spu_tailret_enabled(void){return 0;}
 void yz_lockstep_tick(spu_context*c){(void)c;}
-void spu_task_launch_check(spu_context*c,void*fn){(void)c;(void)fn;}
+/* Runtime state that no fixture path changes: no stack-reset entry is
+ * registered and lockstep is off. A halt is a fixture fault. */
+unsigned g_spu_stack_reset_count;
+uint8_t g_spu_stack_reset_hint[1024];
+volatile int g_yz_lockstep_on = 0;
+void spu_halt(spu_context*c){(void)c;abort();}
 void spu_restart_dispatch(spu_context*c){(void)c;abort();}
 void spu_indirect_branch(spu_context*c){(void)c;abort();}
 void (*spu_lookup(uint32_t pc,int image))(spu_context*){(void)pc;(void)image;return 0;}
@@ -41,8 +46,10 @@ static void irq(spu_context*c){++irq_calls;c->pc=0x400;}
 void (*spu_take_interrupt(spu_context*c,void(*fn)(spu_context*)))(spu_context*){
     (void)fn;c->int_enable=0;c->pc=0x40;return irq;
 }
-/* ACTUAL_SCOPED_BODY */
+/* Authored: no stack-reset entry is registered, so the checkpoints never call it. */
 void spu_check_stack_reset(spu_context*c,void(*fn)(spu_context*)){(void)c;(void)fn;}
+/* ACTUAL_DRAIN_CHECKPOINTS */
+/* ACTUAL_SCOPED_BODY */
 static void resolved_tail(spu_context*ctx){
     spu_lifted_fn fn=resolved_function;
     /* ACTUAL_RESOLVED_TAIL */
