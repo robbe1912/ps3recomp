@@ -124,7 +124,7 @@ int main(void) {
 
 def parts(backend, commands):
     start = backend.index("static u32 rsx_cull_key(")
-    key = backend[start : backend.index("\nstatic u32 rsx_blend_key(", start)]
+    key = backend[start : backend.index("\nstatic u32 rsx_stencil_op(", start)]
     decode = re.search(
         r"    /\* Polygon offset: fill enable.*?OFFSET_BIAS\) \{.*?return 0;\n    \}\n",
         commands,
