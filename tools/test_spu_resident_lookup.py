@@ -17,6 +17,25 @@ def main():
     text = source.read_text()
     registry = text[text.index('typedef void (*spu_fn)(spu_context*);'):
                     text.index('/* ---- Swappable code overlays')]
+    tls_start = text.index('#if defined(_MSC_VER)')
+    tls = text[tls_start:text.index('#endif', tls_start) + len('#endif')]
+    if 'spu_overlay_resident_verified(' in registry:
+        # The registry verifies a resident overlay before it returns its code.
+        # Carry the real source table, states and verifier.
+        overlay = text[text.index('/* ---- Swappable code overlays'):]
+        begin = overlay.index('typedef struct { uint32_t src_ea;')
+        table = overlay[begin:overlay.index('\n', overlay.index('static spu_ovl_src s_ovl_src')) + 1]
+        define = overlay[overlay.index('#define SPU_OVL_SRC_MAX'):]
+        define = define[:define.index('\n') + 1]
+        states = overlay[overlay.index('enum { SPU_OVERLAY_PENDING = 1,'):]
+        states = states[:states.index('\n') + 1]
+        start = overlay.index('static int spu_overlay_resident_verified(spu_context* ctx, unsigned slot)\n{')
+        brace = overlay.index('{', start)
+        depth, end = 1, brace + 1
+        while depth:
+            depth += (overlay[end] == '{') - (overlay[end] == '}')
+            end += 1
+        tls = '#include <string.h>\n#include "spu_overlay_residency.h"\n' + define + table + states + overlay[start:end] + '\n' + tls
     out = ROOT/'temp/checks'/('resident-lookup-'+str(time.time_ns()))
     out.mkdir(parents=True)
     fixture = r'''
@@ -26,14 +45,14 @@ def main():
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-''' + registry + r'''
+''' + tls + '\n' + registry + r'''
 static volatile unsigned called;
 static void base(spu_context*c){(void)c;called=1;abort();}
 static void owner(spu_context*c){(void)c;called=2;abort();}
 static void other(spu_context*c){(void)c;called=3;abort();}
 static void global(spu_context*c){(void)c;called=4;abort();}
 static unsigned checks;
-static void expect(spu_context*c,uint32_t pc,spu_fn wanted){
+@CHANGED@static void expect(spu_context*c,uint32_t pc,spu_fn wanted){
     spu_fn got=spu_lifted_lookup(c,pc);checks++;
     if(got!=wanted){fprintf(stderr,"ownership mismatch check=%u pc=%x\n",checks,pc);exit(1);}
 }
@@ -49,29 +68,35 @@ int main(void){
     spu_begin_image(9);spu_register_function(0x4000,other);
     spu_begin_image(0);spu_register_function(0x200,global);
     expect(a,0x4000,base);expect(NULL,0x200,global);expect(a,0x200,global);
-    a->resident_code[0].lsa=0x4000;a->resident_code[0].size=0x100;a->resident_code[0].image_id=7;
-    b->resident_code[0].lsa=0x4000;b->resident_code[0].size=0x100;b->resident_code[0].image_id=9;
+    a->resident_code[0].lsa=0x4000;a->resident_code[0].size=0x100;a->resident_code[0].image_id=7;changed(a);
+    b->resident_code[0].lsa=0x4000;b->resident_code[0].size=0x100;b->resident_code[0].image_id=9;changed(b);
     expect(a,0x4000,owner);expect(b,0x4000,other);
     expect(a,0x4080,NULL); /* Owned span must not fall through to stale primary code. */
     expect(a,0x40fc,owner);expect(a,0x4100,base);expect(a,0x3ffc,base);
-    a->resident_code[1]=b->resident_code[0];expect(a,0x4000,owner); /* First containing slot wins. */
-    a->resident_code[0].image_id=0;expect(a,0x4000,other);
-    a->resident_code[1].size=0;expect(a,0x4000,base);
-    a->resident_code[0].image_id=7;a->resident_code[0].size=0x100;
-    expect(a,0x4000,owner);a->resident_code[0].image_id=9;expect(a,0x4000,other);
-    a->resident_code[0].image_id=7;a->resident_code[0].lsa=0x3f000;a->resident_code[0].size=0x1000;
+    a->resident_code[1]=b->resident_code[0];changed(a);expect(a,0x4000,owner); /* First containing slot wins. */
+    a->resident_code[0].image_id=0;changed(a);expect(a,0x4000,other);
+    a->resident_code[1].size=0;changed(a);expect(a,0x4000,base);
+    a->resident_code[0].image_id=7;a->resident_code[0].size=0x100;changed(a);
+    expect(a,0x4000,owner);a->resident_code[0].image_id=9;changed(a);expect(a,0x4000,other);
+    a->resident_code[0].image_id=7;a->resident_code[0].lsa=0x3f000;a->resident_code[0].size=0x1000;changed(a);
     expect(a,0x3fffc,owner);expect(a,0x4000,base);
     /* RELATIVE_CASES */
     assert(!called);free(a);free(b);printf("PASS %u ownership checks\n",checks);return 0;
 }
 '''
+    # The dispatch cache keys its entries by dcache_residency. The production
+    # writer of the resident code slots ends each change with a bump. This
+    # fixture writes the slots directly, so it bumps the same way.
+    header = (source.parent/'spu_context.h').read_text()
+    fixture = fixture.replace('@CHANGED@', 'static void changed(spu_context*c){c->dcache_residency++;}\n'
+                              if 'dcache_residency' in header else 'static void changed(spu_context*c){(void)c;}\n')
     # Curated runtimes may additionally carry the relocation used by their
     # indirect dispatcher. Test that ABI too when it is actually present.
-    if 'uint32_t rel;' in (source.parent/'spu_context.h').read_text():
+    if 'uint32_t rel;' in header:
         fixture=fixture.replace('/* RELATIVE_CASES */', '''
     spu_begin_image(7);spu_register_function(0x80,owner);
     spu_begin_image(3);spu_register_function(0x5080,base);spu_register_function(0x5084,base);
-    a->resident_code[0].lsa=0x5000;a->resident_code[0].size=0x100;a->resident_code[0].rel=0x5000;
+    a->resident_code[0].lsa=0x5000;a->resident_code[0].size=0x100;a->resident_code[0].rel=0x5000;changed(a);
     expect(a,0x5080,owner);expect(a,0x5084,NULL);
 ''')
     (out/'fixture.c').write_text(fixture)
