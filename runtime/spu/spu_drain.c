@@ -152,6 +152,13 @@ void spu_direct_init(void)
         const char* d = getenv(diag[i]);
         if (d && *d && strcmp(d, "0")) { on = 0; why = diag[i]; }
     }
+    /* Owned-job mode needs the drain's code-owner check on every transfer. */
+    if (on && spu_native_owned_enabled()) {
+        on = 0; why = "SPU_NATIVE_OWNED_JOBS";
+    }
+#if PS3_EXECUTION_OBSERVATION || PS3_ATOMIC_OBSERVATION
+    on = 0; why = "execution observation";
+#endif
 #ifndef SPU_DIRECT_TAILCALLS
     on = 0; why = "no musttail in this compiler";
 #endif
