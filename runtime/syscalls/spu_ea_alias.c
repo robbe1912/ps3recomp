@@ -156,6 +156,16 @@ void sysmem_alias_record(uint32_t addr, uint32_t size)
     spu_alias_record_unlock();
 }
 
+/* sys_memory_init forgets every allocation, so every recorded image is stale. */
+void sysmem_alias_reset(void)
+{
+    spu_alias_record_lock();
+    atomic_store_explicit(&s_alias_n, 0, memory_order_release);
+    for (uint32_t i = 0; i < SPU_ALIAS_PAGES; i++)
+        atomic_store_explicit(&s_alias_page[i], SPU_ALIAS_PAGE_IDENTITY, memory_order_release);
+    spu_alias_record_unlock();
+}
+
 /* Normalize an SPU/PPU-side EA through the LV1 dual mapping. Returns the EA
  * the PPU-side protocol memory lives at; identity when the alias does not
  * apply.

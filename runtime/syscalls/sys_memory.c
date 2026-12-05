@@ -646,6 +646,9 @@ void sys_memory_init(lv2_syscall_table* tbl)
     s_total_allocated  = 0;
     s_mapper_bump_ptr = SYS_MAPPER_BASE;
     memset(s_mapper_reservations, 0, sizeof(s_mapper_reservations));
+    /* The allocator forgets every allocation here. Their SPU alias images go with them. */
+    extern void sysmem_alias_reset(void);
+    sysmem_alias_reset();
     bump_unlock();
 
     lv2_syscall_register(tbl, SYS_MEMORY_ALLOCATE,             sys_memory_allocate);

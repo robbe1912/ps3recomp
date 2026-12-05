@@ -52,7 +52,9 @@ int main(void) {
  CHECK(alloc(USER_TOTAL-16*MB)==CELL_OK); uint32_t big=rd(OUT);
  CHECK(size_of(DEFAULT_CID,&total,&avail)==CELL_OK); CHECK(avail==0);
  CHECK(alloc_in(a,4*MB)==CELL_OK); uint32_t in_a2=rd(OUT);
- CHECK(alloc_in(a,8*MB+1)==(int64_t)(int32_t)CELL_ENOMEM);   /* but no more than its own */
+ CHECK(alloc_in(a,9*MB)==(int64_t)(int32_t)CELL_ENOMEM);   /* but no more than its own: 8 MB are free */
+ /* Fork contract (tests/test_memory_container.c): a size that is not a multiple of the page size is CELL_EALIGN, before any capacity check. */
+ CHECK(alloc_in(a,8*MB+1)==(int64_t)(int32_t)CELL_EALIGN);
  /* And a container the default pool cannot cover is refused. */
  CHECK(create(MB)==(int64_t)(int32_t)CELL_ENOMEM);
  CHECK(release(big)==CELL_OK);
