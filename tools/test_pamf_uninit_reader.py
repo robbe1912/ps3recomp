@@ -24,7 +24,8 @@ import tempfile
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TOOLS)
-SOURCES = [os.path.join(ROOT, "libs", "codec", "tests", "test_pamf_uninit_reader.c")]
+SOURCES = [os.path.join(ROOT, "libs", "codec", "tests", "test_pamf_uninit_reader.c"),
+           os.path.join(ROOT, "runtime", "memory", "guest_read_sync.c")]
 
 
 def _cc():

@@ -23,7 +23,8 @@ import tempfile
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TOOLS)
 TESTS = os.path.join(ROOT, "libs", "audio", "tests")
-SOURCES = [os.path.join(TESTS, "test_voice_port_control.c")]
+SOURCES = [os.path.join(TESTS, "test_voice_port_control.c"),
+           os.path.join(ROOT, "runtime", "memory", "guest_read_sync.c")]
 
 
 def _cc():
