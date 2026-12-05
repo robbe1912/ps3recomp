@@ -30,7 +30,11 @@ def main():
     fetch_start = text.index('static void read_vp_vertex(')
     fetch_end = text.index('\n/* VTX_POS=', fetch_start)
     assert template.count('@FETCH_VERTEX_FUNCTION@') == 1
-    c.write_text(template.replace('@INDEXED_STRIP_FUNCTION@', text[start:end]).replace('@FETCH_VERTEX_FUNCTION@', text[fetch_start:fetch_end]), encoding='utf-8')
+    stats_start = text.index('static int s_vs_on =')
+    stats_end = text.index('static u32* s_vs_stamp;', stats_start)
+    c.write_text(template.replace('@INDEXED_STRIP_FUNCTION@', text[start:end]).replace(
+        '@FETCH_VERTEX_FUNCTION@', text[stats_start:stats_end] + text[fetch_start:fetch_end]),
+        encoding='utf-8')
     fetch = VIDEO / 'rsx_vertex_fetch.c'
     include = ROOT / 'include'
     env = os.environ.copy()
