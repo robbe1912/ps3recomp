@@ -17,6 +17,10 @@
 #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
 #ifdef _WIN32
 #include <windows.h>
+#if _WIN32_WINNT < 0x0602
+/* Windows 8 API. MinGW headers default to an older target level. */
+WINBASEAPI VOID WINAPI GetCurrentThreadStackLimits(PULONG_PTR LowLimit, PULONG_PTR HighLimit);
+#endif
 #else
 #include <pthread.h>
 #include <errno.h>
