@@ -13,6 +13,10 @@ int sysmem_alias_va_conflicts(uint32_t address, uint32_t size)
 { return address < conflict_end && conflict_start < address + size; }
 void sysmem_alias_record(uint32_t address, uint32_t size) { (void)address; (void)size; }
 uint32_t sysmem_spu_alias_fixup(uint32_t address) { return address; }
+/* Authored helper of this fixture. The production lv2_syscall_unimplemented is defined in
+   runtime/syscalls/lv2_register.c. The unit test does not link that file: its static handler
+   tables keep 51 runtime symbols alive, so the link fails. This helper returns the same code. */
+int64_t lv2_syscall_unimplemented(ppu_context* ctx) { (void)ctx; return (int64_t)(int32_t)CELL_ENOSYS; }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); exit(1); } } while (0)
 #define RC(x) ((int64_t)(int32_t)(x))
 static lv2_syscall_table table;
