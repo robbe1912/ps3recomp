@@ -260,7 +260,7 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
     with open(tmp_elf, "wb") as f:
         f.write(elf)
 
-    cmd = [sys.executable, LIFTER, "--auto-functions", tmp_elf, "--base", hex(base),
+    cmd = [sys.executable, LIFTER, "--auto-functions", tmp_elf,
            "--symbol-prefix", prefix, "-o", outsub,
            "--source-name", "spu_recomp.c", "--header-name", "spu_recomp.h"]
     end = code_end or CODE_END.get(name)
