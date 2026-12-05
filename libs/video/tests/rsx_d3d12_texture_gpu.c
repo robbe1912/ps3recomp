@@ -149,7 +149,9 @@ int main(int argc,char**argv){
  s_d3d.srv_inc=s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(s_d3d.device,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
  s_d3d.vp_tex_capacity=10;s_d3d.vp_tex=calloc(10,sizeof(VPTexSlot));REQUIRE(s_d3d.vp_tex);
  vm_base=calloc(1,2*1024*1024);REQUIRE(vm_base);
- for(unsigned id=0;id<11;id++)for(unsigned j=0;j<128*128;j++){
+ /* Twenty 128x128 slots hold 1.25 MiB. The shared upload ring leaves each slot
+ * its 64 KiB default texture only. */
+ for(unsigned id=0;id<20;id++)for(unsigned j=0;j<128*128;j++){
   uint8_t*v=vm_base+0x1000+id*0x10000+j*4;v[0]=255;v[1]=id%3==0?255:0;v[2]=id%3==1?255:0;v[3]=id%3==2?255:0;
  }
  const int growth=argc>1&&!strcmp(argv[1],"growth-only");
@@ -192,7 +194,7 @@ int main(int argc,char**argv){
  address_retire();texture_retention_begin_batch();reset_commands();
  int c=upload(2);REQUIRE(c==2&&s_d3d.vp_tex[a].res==ra&&s_d3d.vp_tex[b].res==rbefore);
  REQUIRE(upload(0)==a&&upload(1)==b);
- for(unsigned id=3;id<10;id++)REQUIRE(upload(id)==(int)id);
+ for(unsigned id=3;id<20;id++)REQUIRE(upload(id)==(int)id);
  REQUIRE(s_d3d.vp_tex_bytes>texture_retention_budget());REQUIRE(s_d3d.vp_tex_peak_over_budget==s_d3d.vp_tex_bytes-texture_retention_budget());
  capture(c);
  HR(s_d3d.device->lpVtbl->CreateFence(s_d3d.device,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,(void**)&gate));
@@ -200,7 +202,7 @@ int main(int argc,char**argv){
  REQUIRE(!gpu_pso_retire());REQUIRE(s_d3d.vp_tex[a].res==ra&&s_d3d.vp_tex[b].res==rbefore&&s_d3d.vp_tex[a].used&&s_d3d.vp_tex[b].used);
  HR(gate->lpVtbl->Signal(gate,1));REQUIRE(gpu_pso_retire());pixels(0,0,255);
  address_retire();texture_retention_begin_batch();REQUIRE(s_d3d.vp_tex_bytes<=texture_retention_budget());REQUIRE(s_d3d.vp_tex_evictions>0);
- for(unsigned i=0;i<10;i++)texture_slot_release(&s_d3d.vp_tex[i]);REQUIRE(!s_d3d.vp_tex_bytes);
+ for(unsigned i=0;i<s_d3d.vp_tex_capacity;i++)texture_slot_release(&s_d3d.vp_tex[i]);REQUIRE(!s_d3d.vp_tex_bytes);
  }
  if(argc==1||strcmp(argv[1],"cube-only")) {
   reset_commands();int slot=upload(0);REQUIRE(slot>=0);
