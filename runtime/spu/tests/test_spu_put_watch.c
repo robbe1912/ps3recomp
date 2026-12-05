@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../spu_dma.h"
+#include "../spu_inplace_merge_runtime.inc"   /* Real in-place merge readers; opt-in, off here */
+static spu_ipm_state fixture_ipm;   /* No MFC registry in this fixture */
+spu_ipm_state* spu_ipm_for(spu_context* ctx) { (void)ctx; return &fixture_ipm; }
 spu_context* spu_thread_ls_peer(const spu_context* self, uint32_t spu_num) { (void)self; (void)spu_num; return 0; }   /* #800 */
 
 static uint8_t memory[0x40000];
