@@ -1374,10 +1374,10 @@ if(PS3RECOMP_BUILD_TESTS OR BUILD_TESTING)
     add_test(NAME vm_write_watch_consumers COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_vm_write_watch.py")
     set_tests_properties(vm_write_watch_consumers PROPERTIES TIMEOUT 30)
-endif()
-
 add_executable(test_rsx_capture_schedule tests/rsx_capture_schedule.c)
 target_include_directories(test_rsx_capture_schedule PRIVATE libs/video)
 add_test(NAME rsx_capture_schedule COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/tests/check_rsx_capture_schedule.py $<TARGET_FILE:test_rsx_capture_schedule>)
 set_tests_properties(rsx_capture_schedule PROPERTIES TIMEOUT 30)
+endif()
+
