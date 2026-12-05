@@ -52,7 +52,7 @@ static void pixels(int r,int g,int b){
  }
  D3D12_RANGE wr={0,0};rb->lpVtbl->Unmap(rb,0,&wr);
 }
-static int upload(unsigned id){return vp_upload_tex_slot_impl(0x1000+id*0x10000,128,128,0xa5,0,1,NULL);}
+static int upload(unsigned id){return vp_upload_tex_slot_impl(0x1000+id*0x10000,128,128,0xa5,0,1,0,NULL);}
 static DWORD WINAPI release_gate(void* value){
  Sleep(500);ID3D12Fence*gate=value;return FAILED(gate->lpVtbl->Signal(gate,1))?1:0;
 }
@@ -131,7 +131,7 @@ int main(int argc,char**argv){
  ID3D12Debug*debug=NULL;HR(D3D12GetDebugInterface(&IID_ID3D12Debug,(void**)&debug));debug->lpVtbl->EnableDebugLayer(debug);debug->lpVtbl->Release(debug);
  const char*choice=getenv("RSX_TEST_ADAPTER");int warp=choice&&!strcmp(choice,"warp");IDXGIAdapter*chosen=NULL;
  if(warp){IDXGIFactory4*f=NULL;HR(CreateDXGIFactory1(&IID_IDXGIFactory4,(void**)&f));HR(f->lpVtbl->EnumWarpAdapter(f,&IID_IDXGIAdapter,(void**)&chosen));f->lpVtbl->Release(f);}
- HR(D3D12CreateDevice(chosen,D3D_FEATURE_LEVEL_11_0,&IID_ID3D12Device,(void**)&s_d3d.device));if(chosen)chosen->lpVtbl->Release(chosen);
+ HR(D3D12CreateDevice((IUnknown*)chosen,D3D_FEATURE_LEVEL_11_0,&IID_ID3D12Device,(void**)&s_d3d.device));if(chosen)chosen->lpVtbl->Release(chosen);
  LUID luid;s_d3d.device->lpVtbl->GetAdapterLuid(s_d3d.device,&luid);
  IDXGIFactory4*factory=NULL;IDXGIAdapter1*adapter=NULL;DXGI_ADAPTER_DESC1 ad;
  HR(CreateDXGIFactory1(&IID_IDXGIFactory4,(void**)&factory));
@@ -172,7 +172,7 @@ int main(int argc,char**argv){
   for(unsigned f=0;f<6;f++)for(unsigned i=0;i<128*128;i++){
    uint8_t*p=vm_base+source+f*stride+i*4;p[0]=255;p[1]=(f&1)?255:0;p[2]=(f&2)?255:0;p[3]=(f&4)?255:0;
   }
-  reset_commands();int a=upload(0),b=upload(1),c=vp_upload_tex_slot_impl(source,128,128,0xA5,1,2,NULL);REQUIRE(a>=0&&b>=0&&c>=0);
+  reset_commands();int a=upload(0),b=upload(1),c=vp_upload_tex_slot_impl(source,128,128,0xA5,1,2,0,NULL);REQUIRE(a>=0&&b>=0&&c>=0);
   sample_descriptors(a,b,c);address_retire();texture_retention_begin_batch();
   for(unsigned i=0;i<s_d3d.vp_tex_capacity;i++)texture_slot_release(&s_d3d.vp_tex[i]);REQUIRE(!s_d3d.vp_tex_bytes);goto finish;
  }
@@ -215,13 +215,13 @@ int main(int argc,char**argv){
  for(unsigned f=0;f<6;f++)for(unsigned j=0;j<128*128;j++){
   uint8_t*v=vm_base+cube_off+f*cube_stride+j*4;v[0]=255;v[1]=(f&1)?255:0;v[2]=(f&2)?255:0;v[3]=(f&4)?255:0;
  }
- reset_commands();int cube=vp_upload_tex_slot_impl(cube_off,128,128,0xa5,1,2,NULL);REQUIRE(cube>=0);
+ reset_commands();int cube=vp_upload_tex_slot_impl(cube_off,128,128,0xa5,1,2,0,NULL);REQUIRE(cube>=0);
  for(unsigned f=0;f<6;f++){
   capture_face(cube,f);submit();REQUIRE(vp_upload_retire(NULL));pixels_argb(vm_base+cube_off+f*cube_stride);
   address_retire();texture_retention_begin_batch();reset_commands();
  }
  vm_base[cube_off+5*cube_stride+7]^=255;
- REQUIRE(vp_upload_tex_slot_impl(cube_off,128,128,0xa5,1,2,NULL)==cube);
+ REQUIRE(vp_upload_tex_slot_impl(cube_off,128,128,0xa5,1,2,0,NULL)==cube);
  capture_face(cube,5);submit();REQUIRE(vp_upload_retire(NULL));pixels_argb(vm_base+cube_off+5*cube_stride);
  address_retire();texture_retention_begin_batch();
  for(unsigned i=0;i<10;i++)texture_slot_release(&s_d3d.vp_tex[i]);REQUIRE(!s_d3d.vp_tex_bytes);
