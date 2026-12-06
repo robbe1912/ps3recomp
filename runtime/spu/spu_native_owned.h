@@ -77,6 +77,12 @@ void spu_pm_services_counters(uint64_t out[SPU_PM_SERVICES_COUNTERS]);
 extern int g_spu_pm_svc_on;
 int spu_pm_svc_can_run(const spu_context* ctx, uint32_t pc);
 void spu_pm_svc_drain_done(spu_context* ctx, uint32_t return_pc);
+/* The bracket a native service was entered from: the caller's context, the
+ * job's return pc and the bracket depth (spu_channels.c owns the scope). The
+ * admission test reads the context here without a call. */
+typedef struct { const spu_context* ctx; uint32_t ret; int depth; } svc_scope;
+SPU_GATE SPU_THREAD_LOCAL svc_scope g_spu_svc_scope = {0};
+
 /* Policy test. The drain loop makes this test one time per iteration and
  * hands the result to spu_native_owned_run_ok. */
 static inline int spu_native_owned_policy(const spu_context* ctx) {
@@ -90,15 +96,76 @@ static inline int spu_native_owned_policy(const spu_context* ctx) {
  *   SPU_LS_WATCH, SPU_LS_LOWREAD, SPU_SMC_WATCH: the local store probes and
  *     the watchpoints, with the invalidation of overwritten owners;
  *   an observation option: tracing keeps the interpreter granularity.
- * The job dump probe sees each address that this test examines. */
+ * The job dump probe sees each address that this test examines.
+ *
+ * The state of the context is read on each call. The switches of the last two
+ * items come from the admission word (spu_context.h), which a job takes when
+ * it starts. Until the word holds them (without SPU_ADM_GATE), the test is
+ * the stop list of spu_native_owned_stop_reason, which reads each switch on
+ * the call: the two paths give the same result. */
+static inline int spu_native_owned_stop_reason(const spu_context* ctx, uint32_t pc);
+/* Takes the admission word from the switches that the runtime has read. The
+ * word holds nothing that was not read, and an unread switch keeps the call
+ * that reads it. The local store probes are read at their first accessor
+ * call, the owner image and the observation option at the first admission.
+ * Until then the word has no SPU_ADM_GATE: the test is the stop list of
+ * spu_native_owned_stop_reason, which reads each switch on the call, and the
+ * next call takes the word again. Each bit is the result of one per-call test:
+ *  - SPU_ADM_NO_LOCKSTEP: SPU_LOCKSTEP is off;
+ *  - SPU_ADM_NO_STACK_RESET: no stack-reset entry is registered;
+ *  - SPU_ADM_NO_LS0_END: SPU_NO_LS0_END is set;
+ *  - SPU_ADM_LAUNCH_QUIET_POLICY, SPU_ADM_LAUNCH_QUIET_JOB: the parts of
+ *    spu_task_launch_check that can act for a policy context or a job context;
+ *  - SPU_ADM_PROBE: the job dump is on (the probe keeps its per-call test);
+ *  - SPU_ADM_STOP: the three probes, the watch list or an observation option;
+ *  - SPU_ADM_IMAGE, SPU_ADM_SVC: the owner image limit, the native services.
+ * The code that reads a switch later (spu_launch_flags_init, ls_arm_now) and
+ * a registration call spu_admission_retake(), so that the next call takes
+ * the word again. */
+static inline __attribute__((noinline, cold)) unsigned spu_admission_read(void)
+{
+    unsigned admission = 0;
+    const int lockstep = g_yz_lockstep_on;
+    if (lockstep == 0) admission |= SPU_ADM_NO_LOCKSTEP;
+    const int stack = g_spu_stack_reset_n;
+    if (!stack) admission |= SPU_ADM_NO_STACK_RESET;
+    const int launch = spu_owned_word_load(&g_spu_launch_options);
+    if (launch) {
+        const int trace = launch & (SPU_LAUNCH_EXITTRACE | SPU_LAUNCH_STEPTRACE);
+        if (launch & SPU_LAUNCH_NO_LS0_END) admission |= SPU_ADM_NO_LS0_END;
+        if (!(trace | (launch & SPU_LAUNCH_JOBDRAIN))) admission |= SPU_ADM_LAUNCH_QUIET_POLICY;
+        if (!(trace | stack) && (launch & SPU_LAUNCH_NO_LS0_END)) admission |= SPU_ADM_LAUNCH_QUIET_JOB;
+    }
+    if (g_spu_job_dump && g_spu_ls_watch_n >= 0 && g_spu_ls_probe >= 0 && g_spu_smc_watch >= 0 &&
+        spu_owned_word_load(&g_spu_native_owned_observed) && spu_owned_word_load(&g_spu_native_owned_image)) {
+        admission |= SPU_ADM_GATE;
+        if (g_spu_job_dump > 0) admission |= SPU_ADM_PROBE;
+        if (g_spu_ls_watch_n > 0 || g_spu_ls_probe > 0 || g_spu_smc_watch > 0 ||
+            spu_owned_observed()) admission |= SPU_ADM_STOP;
+        if (spu_owned_image()) admission |= SPU_ADM_IMAGE;
+        if (g_spu_pm_svc_on) admission |= SPU_ADM_SVC;
+    }
+    spu_owned_word_store(&g_spu_admission, (int)admission);
+    return admission | (admission & SPU_ADM_GATE ? 0 : SPU_ADM_UNRESOLVED);
+}
+/* The admission word. A job takes it when it starts (spu_run_with_halt). */
+static inline unsigned spu_admission(void) {
+    int admission = spu_owned_word_load(&g_spu_admission);
+    return __builtin_expect(admission & SPU_ADM_GATE, 1) ? (unsigned)admission : spu_admission_read();
+}
+/* A registration after the word was taken: the next call takes the word again. */
+static inline void spu_admission_retake(void) { spu_owned_word_store(&g_spu_admission, 0); }
 static inline int spu_native_owned_run_ok(const spu_context* ctx, uint32_t pc) {
-    if (g_spu_job_dump >= 0) spu_job_dump_probe(ctx, pc);
+    const unsigned admission = spu_admission();
+    if (__builtin_expect(admission & (SPU_ADM_UNRESOLVED | SPU_ADM_PROBE), 0)) {
+        if (g_spu_job_dump >= 0) spu_job_dump_probe(ctx, pc);
+        if (admission & SPU_ADM_UNRESOLVED) return !spu_native_owned_stop_reason(ctx, pc);
+    }
     if (ctx->image_id < 0 || !ctx->ls ||
         pc >= SPU_LS_SIZE || (pc & 3) || ctx->irq_frame || ctx->irq_saved ||
         (ctx->int_enable && (ctx->event_status & ctx->event_mask)) ||
-        g_spu_ls_watch_n > 0 || g_spu_ls_probe > 0 || g_spu_smc_watch > 0 ||
-        spu_owned_observed()) return 0;
-    const int image = spu_owned_image();
+        (admission & SPU_ADM_STOP)) return 0;
+    const int image = (admission & SPU_ADM_IMAGE) ? spu_owned_image() : 0;
     for (unsigned i=0;i<sizeof(ctx->resident_code)/sizeof(ctx->resident_code[0]);++i) {
         if (!ctx->resident_code[i].image_id) continue;
         uint32_t base=ctx->resident_code[i].lsa, size=ctx->resident_code[i].size;
@@ -110,7 +177,9 @@ static inline int spu_native_owned_run_ok(const spu_context* ctx, uint32_t pc) {
                size <= SPU_LS_SIZE-base;
     }
     if (image) return 0;
-    return g_spu_pm_svc_on && spu_pm_svc_can_run(ctx,pc);
+    /* spu_pm_svc_can_run returns 0 without a scope of this context: the scope
+     * is read here without the call. */
+    return (admission & SPU_ADM_SVC) && g_spu_svc_scope.ctx == ctx && spu_pm_svc_can_run(ctx,pc);
 }
 static inline int spu_native_owned_can_run(const spu_context* ctx, uint32_t pc) {
     return spu_native_owned_policy(ctx) && spu_native_owned_run_ok(ctx, pc);

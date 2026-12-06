@@ -974,6 +974,69 @@ static inline void spu_pchist_tick(const spu_context* ctx)
     }
 }
 
+/* Options of the SPURS task-launch check. spu_drain.c reads them one time per
+ * process and stores them here for the admission word. 0 until then. */
+#define SPU_LAUNCH_INIT       1   /* the options are read */
+#define SPU_LAUNCH_EXITTRACE  2   /* SPU_EXITTRACE selects an image */
+#define SPU_LAUNCH_NO_LS0_END 4   /* SPU_NO_LS0_END: no LS-0 job completion */
+#define SPU_LAUNCH_STEPTRACE  8   /* SPU_STEPTRACE selects an image */
+#define SPU_LAUNCH_JOBDRAIN  16   /* SPU_JOBDRAIN */
+SPU_GATE int g_spu_launch_options = 0;
+/* Stack-reset entries that spu_register_stack_reset_entry (spu_channels.c)
+ * has registered. A title registers them before its SPU work starts. */
+SPU_GATE int g_spu_stack_reset_n = 0;
+/* SPU_LOCKSTEP: -1 not read, 0 off, 1 on. spu_lockstep.c reads it. */
+SPU_GATE volatile int g_yz_lockstep_on = -1;
+/* The policy run that records its trampoline PCs: SPURS_PM_FLOW (spurs_policy.c). */
+SPU_GATE void* volatile g_pm_flow_ctx = 0;
+
+/* The admission word. The SPU admission checks read switches that have one
+ * value for the whole process: environment options and registrations. The
+ * word holds the decisions that these switches permit, so that a check reads
+ * one word instead of its switches on each call. spu_native_owned.h takes the
+ * word (spu_admission_read). The word is 0 until then. A set bit permits one
+ * check to skip its per-call test. Without the bit, the check makes the test
+ * on each call, as it does without the word. The state of a context (interrupt
+ * registers, image, owner, steps) is tested on each call and is not in the word. */
+enum {
+    SPU_ADM_NO_LOCKSTEP         = 1u<<0,  /* SPU_LOCKSTEP is off */
+    SPU_ADM_PROBE               = 1u<<1,  /* the job dump is on: the probe runs on each call */
+    SPU_ADM_STOP                = 1u<<2,  /* an observation option keeps lifted code out */
+    SPU_ADM_IMAGE               = 1u<<3,  /* SPU_NATIVE_OWNED_IMAGE limits the owner image */
+    SPU_ADM_SVC                 = 1u<<4,  /* native policy services are on */
+    SPU_ADM_NO_STACK_RESET      = 1u<<5,  /* no stack-reset entry is registered */
+    SPU_ADM_NO_LS0_END          = 1u<<6,  /* SPU_NO_LS0_END is set */
+    SPU_ADM_LAUNCH_QUIET_POLICY = 1u<<7,  /* policy context: the launch check only counts steps */
+    SPU_ADM_LAUNCH_QUIET_JOB    = 1u<<8,  /* job context: the launch check has nothing to do */
+    SPU_ADM_GATE                = 1u<<9,  /* PROBE, STOP, IMAGE and SVC are taken */
+    SPU_ADM_UNRESOLVED          = 1u<<31  /* returned by spu_admission_read, never stored */
+};
+SPU_GATE int g_spu_admission = 0;
+
+/* The two hooks of one trampoline hop, inline in each translation unit that
+ * includes this header. Each hook reads the admission word. With its bit set,
+ * the hook has no work and makes no call. The order of the two hooks is the
+ * order of the two calls that they replace. */
+static inline void spu_hop_lockstep(spu_context* ctx) {
+    if (__builtin_expect(g_spu_admission & SPU_ADM_NO_LOCKSTEP, 1)) return;
+    yz_lockstep_tick(ctx);
+}
+/* spu_task_launch_check counts the steps of a job and holds the trace options.
+ * Without a trace option, a policy context has only the step count. A job
+ * context (policy_mode 0) has also the stack-reset entries and the LS-0 job
+ * end, so the word permits the skip only without both. The flow record of the
+ * policy module is armed per run, so it is read on each hop. */
+static inline void spu_hop_launch(spu_context* ctx, void* fn) {
+    const int admission = g_spu_admission;
+    if (__builtin_expect(admission & (ctx->policy_mode ? SPU_ADM_LAUNCH_QUIET_POLICY
+                                                       : SPU_ADM_LAUNCH_QUIET_JOB), 1) &&
+        g_pm_flow_ctx != (void*)ctx) {
+        if (!(admission & SPU_ADM_NO_LS0_END)) ++ctx->steps;
+        return;
+    }
+    spu_task_launch_check(ctx, fn);
+}
+
 /* Drain the pending trampoline chain: run each queued transfer target until
  * none remain. The one central hook site for the faithful execution model. */
 #define SPU_DRAIN(ctx) do {                                    \
@@ -995,8 +1058,8 @@ static inline void spu_pchist_tick(const spu_context* ctx)
             void (*_tf)(spu_context*) = g_spu_trampoline_fn;    \
             g_spu_trampoline_fn = 0;                            \
             PS3_SPU_DISPATCH_BASE(_tf); \
-            yz_lockstep_tick(ctx);                             \
-            spu_task_launch_check((ctx), (void*)_tf);          \
+            spu_hop_lockstep(ctx);                              \
+            spu_hop_launch((ctx), (void*)_tf);                   \
             if ((ctx)->int_enable &&                            \
                 ((ctx)->event_status & (ctx)->event_mask))      \
                 _tf = spu_take_interrupt((ctx), _tf);          \

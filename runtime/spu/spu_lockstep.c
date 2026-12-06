@@ -59,7 +59,7 @@ static uint64_t ls_now_ns(void)
 }
 #endif
 
-volatile int g_yz_lockstep_on = -1;
+#include "spu_native_owned.h"   /* spu_admission_retake */
 
 #define YZ_LOCKSTEP_MAX_SPUS         32
 #define YZ_LOCKSTEP_DEFAULT_QUANTUM  65536ull
@@ -97,6 +97,7 @@ static void ls_arm_now(void)
         fflush(stderr);
     }
     g_yz_lockstep_on = on;
+    spu_admission_retake();     /* the admission word takes SPU_LOCKSTEP */
 }
 
 int yz_lockstep_enabled(void)

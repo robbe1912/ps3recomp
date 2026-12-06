@@ -311,6 +311,8 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
      * executes at a time. No-op when unarmed. The thread-local halt env above
      * makes a token pause/resume mid-run safe. */
     yz_lockstep_register(ctx);
+    /* Take the admission word for this job (spu_native_owned.h). */
+    (void)spu_admission();
     switch (setjmp(s_spu_halt_env)) {
     case 1:
         halted = 1;
@@ -573,7 +575,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * tick here a polling SPU would hold the run token forever while the
          * peer that must WRITE the line waits for it (canersaka ticks the
          * GETLLAR fast+slow paths for exactly this reason). */
-        yz_lockstep_tick(ctx);
+        spu_hop_lockstep(ctx);
         spu_lockline_lock();
         /* Tell the PPU store paths this line is live, so a store into it goes
          * through the lock and raises SPU_EVENT_LR here instead of landing
@@ -1688,20 +1690,10 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
         if (__builtin_expect(fn != NULL, 1))
             return (spu_lifted_fn)fn;
         fn = spu_lookup_hash(lsa, ctx->image_id);
-        if (!fn && ctx->policy_mode && ctx->img_ls_base &&
-            lsa >= ctx->img_ls_base) {
-            const uint32_t rel_lsa = lsa - ctx->img_ls_base;
-            fn = spu_flat_get(ctx->image_id, rel_lsa);
-            if (!fn)
-                fn = spu_lookup_hash(rel_lsa, ctx->image_id);
-        }
         return (spu_lifted_fn)fn;
     }
     spu_lifted_fn full = spu_lifted_lookup_full(ctx, lsa);
     spu_fn flat = spu_flat_get(ctx->image_id, lsa);
-    if (!flat && ctx->policy_mode && ctx->img_ls_base &&
-        lsa >= ctx->img_ls_base && !spu_lookup_hash(lsa, ctx->image_id))
-        flat = spu_flat_get(ctx->image_id, lsa - ctx->img_ls_base);
     if (flat != NULL && (spu_lifted_fn)flat != full) {
         if (__atomic_fetch_add(&s_flat_shadow_bad, 1, __ATOMIC_RELAXED) < 16)
             fprintf(stderr, "[spu-flat] shadow mismatch img=%d lsa=0x%05X flat=%p full=%p\n",
@@ -1725,6 +1717,10 @@ static spu_ovl_src s_ovl_src[SPU_OVL_SRC_MAX];
 static int s_ovl_src_count = 0;
 static uint16_t s_ovl_ea_idx[SPU_OVL_HASH_CAP];
 static uint16_t s_ovl_sig_idx[SPU_OVL_HASH_CAP];
+/* Summary for the O(1) reject in spu_overlay_note_get: the EA range of the
+ * entries keyed by EA, and the count of the entries keyed by signature. */
+static uint32_t s_ovl_ea_lo = 0xFFFFFFFFu, s_ovl_ea_hi;
+static int s_ovl_sig_n = 0;
 
 static inline uint32_t spu_ovl_hash_ea(uint32_t ea)
 {
@@ -1762,6 +1758,13 @@ static void spu_ovl_append_entry(uint32_t content_ea, uint32_t span,
     e->span = span;
     if (has_sig) memcpy(e->sig, sig, 16);
     else memset(e->sig, 0, 16);
+    /* The summary precedes the count: a GET on another thread that sees the
+     * count sees the summary of this entry too. */
+    if (has_sig) s_ovl_sig_n++;
+    else {
+        if (content_ea < s_ovl_ea_lo) s_ovl_ea_lo = content_ea;
+        if (content_ea > s_ovl_ea_hi) s_ovl_ea_hi = content_ea;
+    }
     s_ovl_src_count = ord + 1;
     if (has_sig) {
         uint32_t slot = spu_ovl_hash_sig(e->sig) & SPU_OVL_HASH_MASK;
@@ -1821,15 +1824,17 @@ void spu_overlay_register_region(uint32_t content_ea, uint32_t span, int image_i
 
 /* Register one-way runtime entries that replace the guest call stack.
  * Matching the resolved function, not just its LS address, avoids affecting
- * unrelated overlays using the same address. Registration precedes execution. */
+ * unrelated overlays using the same address. Registration precedes execution.
+ * The count is a header word: the admission word reads it (spu_native_owned.h). */
 static struct { uint32_t entry; int image_id; } s_stack_reset[16];
-static unsigned s_stack_reset_count;
 void spu_register_stack_reset_entry(uint32_t entry, int image_id)
 {
-    if (s_stack_reset_count < 16) {
-        s_stack_reset[s_stack_reset_count].entry = entry & SPU_LS_MASK;
-        s_stack_reset[s_stack_reset_count++].image_id = image_id;
+    if (g_spu_stack_reset_n < 16) {
+        s_stack_reset[g_spu_stack_reset_n].entry = entry & SPU_LS_MASK;
+        s_stack_reset[g_spu_stack_reset_n++].image_id = image_id;
     }
+    /* The entry is stored: the admission word is taken again after the count. */
+    spu_admission_retake();
 }
 
 /* Also called before direct trampoline transfers: generated calls can enter
@@ -1837,7 +1842,7 @@ void spu_register_stack_reset_entry(uint32_t entry, int image_id)
 void spu_check_stack_reset(spu_context* ctx, void (*fn)(spu_context*))
 {
     if (!ctx->host_depth || !s_spu_halt_armed || ctx->policy_mode) return;
-    for (unsigned i = 0; i < s_stack_reset_count; ++i)
+    for (unsigned i = 0; i < (unsigned)g_spu_stack_reset_n; ++i)
         if (ctx->pc == s_stack_reset[i].entry &&
             fn == spu_lookup(ctx->pc, s_stack_reset[i].image_id)) {
             g_spu_trampoline_fn = 0;
@@ -1961,6 +1966,18 @@ void spu_lockguard_check(spu_context* ctx, uint32_t ea, const uint8_t* src, uint
                 ea, size, os, on, ns, nn); }
 }
 
+/* O(1) reject for the MFC GET path, for a transfer after the resident-code
+ * loop. The transfer can change no decision and no state that a later
+ * transfer reads when: no entry keyed by EA holds its EA (the registry
+ * summary gives the range) and no entry keyed by signature can match (they
+ * need at least 512 bytes). */
+static inline int spu_overlay_get_reject(uint32_t ea, uint32_t size)
+{
+    if (ea >= s_ovl_ea_lo && ea <= s_ovl_ea_hi) return 0;
+    if (size >= 512 && s_ovl_sig_n) return 0;
+    return 1;
+}
+
 void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
 {
     uint32_t lsa = (uint32_t)(ls - ctx->ls);
@@ -1973,6 +1990,7 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
             (lsa < base || ea != ctx->resident_code[slot].source_ea + (lsa - base)))
             ctx->resident_code[slot].image_id = 0;
     }
+    if (spu_overlay_get_reject(ea, size)) return;
     {
         int a = spu_ovl_find_ea(ea);
         int b = (size >= 512) ? spu_ovl_find_sig(ls) : -1;
@@ -2400,10 +2418,6 @@ static int s_svc_verify;
 static volatile LONG s_svc_once;
 static volatile LONG s_svc_native, s_svc_vok, s_svc_vbad, s_svc_vincomplete,
                      s_svc_voverflow, s_svc_text_differs, s_svc_not_job_call;
-/* The bracket a native service was entered from: the caller's context, the
- * job's return pc and the bracket depth. */
-typedef struct { const spu_context* ctx; uint32_t ret; int depth; } svc_scope;
-static SPU_THREAD_LOCAL svc_scope t_svc;
 
 static int pm_svc_ready(void);
 static int pm_svc_switch(const char* name)
@@ -2425,6 +2439,7 @@ void spu_pm_services_register(const spu_pm_services* d)
         !d->tmpl_len || d->tmpl_len > d->text_len) {
         fprintf(stderr, "[pm-svc] invalid service registration: native services off\n");
         g_spu_pm_svc_on = 0;
+        spu_admission_retake();
         return;
     }
     for (int i = 0; i < d->ncode; ++i) {
@@ -2432,6 +2447,7 @@ void spu_pm_services_register(const spu_pm_services* d)
         if (lo < d->ls_base || hi <= lo || hi > d->ls_base + d->text_len || (lo & 3) || (hi & 3)) {
             fprintf(stderr, "[pm-svc] code range %d outside the registered text: native services off\n", i);
             g_spu_pm_svc_on = 0;
+            spu_admission_retake();
             return;
         }
         s_svc.code[i][0] = lo; s_svc.code[i][1] = hi;
@@ -2443,6 +2459,7 @@ void spu_pm_services_register(const spu_pm_services* d)
     s_svc.registered = 1;
     s_svc_verify = on && verify;
     g_spu_pm_svc_on = on;
+    spu_admission_retake();
     s_svc_once = 0;
     if (on && vm_base) pm_svc_ready();   /* guest memory already loaded: copy now */
 }
@@ -2487,10 +2504,10 @@ static int pm_svc_ready(void)
  * still returning to the job. Anything else means the bracket ended. */
 static int pm_svc_active(const spu_context* ctx)
 {
-    if (t_svc.ctx != ctx) return 0;
-    if (ctx->host_depth > t_svc.depth ||
-        (ctx->host_depth == t_svc.depth && (ctx->drain_ret_pc & SPU_LS_MASK) == t_svc.ret)) return 1;
-    t_svc.ctx = NULL;
+    if (g_spu_svc_scope.ctx != ctx) return 0;
+    if (ctx->host_depth > g_spu_svc_scope.depth ||
+        (ctx->host_depth == g_spu_svc_scope.depth && (ctx->drain_ret_pc & SPU_LS_MASK) == g_spu_svc_scope.ret)) return 1;
+    g_spu_svc_scope.ctx = NULL;
     return 0;
 }
 int spu_pm_svc_can_run(const spu_context* ctx, uint32_t pc)
@@ -2502,8 +2519,8 @@ int spu_pm_svc_can_run(const spu_context* ctx, uint32_t pc)
 }
 void spu_pm_svc_drain_done(spu_context* ctx, uint32_t return_pc)
 {
-    if (t_svc.ctx == ctx && t_svc.ret == (return_pc & SPU_LS_MASK) && ctx->host_depth == t_svc.depth)
-        t_svc.ctx = NULL;
+    if (g_spu_svc_scope.ctx == ctx && g_spu_svc_scope.ret == (return_pc & SPU_LS_MASK) && ctx->host_depth == g_spu_svc_scope.depth)
+        g_spu_svc_scope.ctx = NULL;
 }
 /* Is this indirect branch a compiled job's call into a registered entry, with
  * the code ranges in LS equal to the pristine text? */
@@ -2630,17 +2647,17 @@ static void pm_svc_verify_call(spu_context* ctx, uint32_t pc)
     }
     if (L->overflow) { InterlockedIncrement(&s_svc_voverflow); return; }
     void (*saved_tf)(spu_context*) = g_spu_trampoline_fn;
-    svc_scope saved_scope = t_svc;
+    svc_scope saved_scope = g_spu_svc_scope;
     sh->ls = sls;
     t_rp = L; t_rp_ctx = sh; t_rp_i = 0; t_rp_bad = 0;
-    t_svc.ctx = sh; t_svc.ret = stop; t_svc.depth = sh->host_depth;
+    g_spu_svc_scope.ctx = sh; g_spu_svc_scope.ret = stop; g_spu_svc_scope.depth = sh->host_depth;
     spu_lifted_fn fn = spu_lifted_lookup(sh, pc);
     if (fn) {
         sh->pc = pc; g_spu_trampoline_fn = 0;
         fn(sh);
         spu_drain_call(sh, stop);
     } else t_rp_bad |= 8;
-    t_rp = NULL; t_rp_ctx = NULL; t_svc = saved_scope; g_spu_trampoline_fn = saved_tf;
+    t_rp = NULL; t_rp_ctx = NULL; g_spu_svc_scope = saved_scope; g_spu_trampoline_fn = saved_tf;
     unsigned bad = t_rp_bad;
     if (t_rp_i != L->nop) bad |= 16;
     if ((sh->pc & SPU_LS_MASK) != (ctx->pc & SPU_LS_MASK)) bad |= 32;
@@ -2665,10 +2682,10 @@ static int pm_svc_branch(spu_context* ctx)
     if (!pm_svc_call_ok(ctx, pc)) return 0;
     spu_lifted_fn fn = spu_lifted_lookup(ctx, pc);
     if (!fn) return 0;
-    svc_scope saved = t_svc;
-    t_svc.ctx = ctx; t_svc.ret = ctx->drain_ret_pc & SPU_LS_MASK; t_svc.depth = ctx->host_depth;
-    if (!spu_native_owned_can_run(ctx, pc)) { t_svc = saved; return 0; }   /* IRQ, watches, observers */
-    if (s_svc_verify) { t_svc = saved; pm_svc_verify_call(ctx, pc); return 1; }
+    svc_scope saved = g_spu_svc_scope;
+    g_spu_svc_scope.ctx = ctx; g_spu_svc_scope.ret = ctx->drain_ret_pc & SPU_LS_MASK; g_spu_svc_scope.depth = ctx->host_depth;
+    if (!spu_native_owned_can_run(ctx, pc)) { g_spu_svc_scope = saved; return 0; }   /* IRQ, watches, observers */
+    if (s_svc_verify) { g_spu_svc_scope = saved; pm_svc_verify_call(ctx, pc); return 1; }
     InterlockedIncrement(&s_svc_native);
     ctx->pc = pc;
     fn(ctx);
@@ -3194,7 +3211,7 @@ void spu_indirect_branch(spu_context* ctx)
         spu_native_owned_interpret(ctx); return;
     }
     if (fn) {
-        spu_check_stack_reset(ctx, fn);
+        if (!(g_spu_admission & SPU_ADM_NO_STACK_RESET)) spu_check_stack_reset(ctx, fn);
         PS3_SPU_RESOLVED(ctx, fn);
         /* MUSTTAIL: a guest loop that iterates through an indirect branch (the
          * Bink decoder's per-command dispatch does) must not grow the host
@@ -3418,8 +3435,7 @@ void spu_trace_pc(spu_context* ctx, uint32_t pc)
      * other 13 jobmanager wids otherwise exhaust the budget in under a second. */
     { static int s_fc = -1;
       if (s_fc < 0) s_fc = getenv("SPU_TRACE_FLOWCTX") ? 1 : 0;
-      if (s_fc) { extern void* volatile g_pm_flow_ctx;
-                  if (g_pm_flow_ctx != (void*)ctx) { s_trace_suppress = 1; return; } } }
+      if (s_fc && g_pm_flow_ctx != (void*)ctx) { s_trace_suppress = 1; return; } }
     /* SPU_TRACE_IMG=<n>: trace only contexts running image n (e.g. 1 = the
      * WWS job binary, to catch the crt corrupting the job's r3/r4 args). */
     { static int64_t s_ti = -2;

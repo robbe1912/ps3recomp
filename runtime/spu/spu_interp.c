@@ -10,8 +10,14 @@
 #include "spu_helpers.h"
 #include "spu_native_leaf.h"
 #include <stdatomic.h>
+#include "spu_interp_pc_hist.h"
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
 /* Channel ABI (runtime/spu/spu_channels.c); the lifter emits these same protos
  * into each generated spu_recomp.h — declared here to stay header-independent. */
@@ -496,9 +502,84 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa) {
     return spu_interp_run_until(ctx, start_lsa, 0);
 }
 
+/* SPU_INTERP_PC_HIST=1 (default off): the histogram of the guest pcs that
+ * this thread's interpreter steps (spu_interp_pc_hist.h). The pointer is null
+ * while the switch is off: the loop tests one pointer per step.
+ * SPU_INTERP_PC_HIST_WRITE=<seconds> also writes the tables during the run:
+ * the period is tested at each interpreter entry and each 0xFFFFF steps. */
+static _Thread_local spu_pc_hist* s_pc_hist;
+static spu_pc_hist g_pc_hist[SPU_PC_HIST_TABLES];
+static uint32_t g_pc_hist_tid[SPU_PC_HIST_TABLES];
+static long g_pc_hist_claimed;
+static uint32_t g_pc_hist_written_ms;
+
+/* Write each table that has steps: the most counted lines, then the entries. */
+void spu_interp_pc_hist_write(const char* why)
+{
+    for (unsigned t = 0; t < (unsigned)SPU_PC_HIST_TABLES; t++) {
+        uint32_t best[SPU_PC_HIST_TOP][2];
+        unsigned lines = spu_pc_hist_top(&g_pc_hist[t], best, SPU_PC_HIST_TOP);
+        if (!lines) continue;
+        fprintf(stderr, "[spu-pchist] %s tid=%u table=%u lines=%u top:", why, g_pc_hist_tid[t], t, lines);
+        for (unsigned i = 0; i < (unsigned)SPU_PC_HIST_TOP && i < lines; i++)
+            fprintf(stderr, " 0x%05X=%u", best[i][0], best[i][1]);
+        fprintf(stderr, " entries:");
+        for (unsigned i = 0; i < (unsigned)SPU_PC_HIST_ENTRIES; i++)
+            if (g_pc_hist[t].entry_count[i])
+                fprintf(stderr, " 0x%05X=%u", g_pc_hist[t].entry_pc[i], g_pc_hist[t].entry_count[i]);
+        fputc('\n', stderr);
+    }
+    fflush(stderr);
+}
+
+static void spu_pc_hist_exit(void) { spu_interp_pc_hist_write("exit"); }
+
+/* The table of this thread, or null while the switch is off. */
+static spu_pc_hist* spu_pc_hist_claim(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SPU_INTERP_PC_HIST"); on = e ? atoi(e) : 0; }
+    if (!on) return NULL;
+    long i = __atomic_fetch_add(&g_pc_hist_claimed, 1, __ATOMIC_RELAXED);
+    if (i >= SPU_PC_HIST_TABLES) return &g_pc_hist[SPU_PC_HIST_TABLES - 1];
+    if (!i) atexit(spu_pc_hist_exit);
+#ifdef _WIN32
+    g_pc_hist_tid[i] = (uint32_t)GetCurrentThreadId();
+#else
+    g_pc_hist_tid[i] = (uint32_t)(uintptr_t)&s_pc_hist;   /* a key of this thread */
+#endif
+    return &g_pc_hist[i];
+}
+
+/* SPU_INTERP_PC_HIST_WRITE=<seconds>: write the tables when the period passed. */
+static void spu_pc_hist_periodic(void)
+{
+    static int period_ms = -1;
+#ifdef _WIN32
+    uint32_t now = (uint32_t)GetTickCount64();
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint32_t now = (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+#endif
+    if (period_ms < 0) { const char* e = getenv("SPU_INTERP_PC_HIST_WRITE"); period_ms = e ? atoi(e) * 1000 : 0; }
+    uint32_t last = g_pc_hist_written_ms;
+    if (period_ms && (int32_t)(now - last) >= period_ms &&
+        __atomic_exchange_n(&g_pc_hist_written_ms, now, __ATOMIC_RELAXED) == last)
+        spu_interp_pc_hist_write("period");
+}
+
+const spu_pc_hist* spu_interp_pc_hist_table(void)
+{
+    return s_pc_hist ? s_pc_hist : spu_pc_hist_claim();
+}
+
+
 static uint32_t spu_interp_run_until_scoped_body(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa, uint64_t budget, int native_call) {
     native_freeze();
     ctx->pc = start_lsa & 0x3FFFC;
+    if (!s_pc_hist) s_pc_hist = spu_pc_hist_claim();
+    if (s_pc_hist) spu_pc_hist_enter(s_pc_hist, ctx->pc);
+    if (s_pc_hist) spu_pc_hist_periodic();
     ctx->status = SPU_STATUS_RUNNING;
     uint64_t steps = 0;
     PS3_SPU_EXECUTION(PS3_SPU_INTERPRETER_INVOKE, ctx, 0, ctx->pc, 0,
@@ -583,6 +664,10 @@ static uint32_t spu_interp_run_until_scoped_body(spu_context* ctx, uint32_t star
         }
         if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
         steps++;
+        if (s_pc_hist) {
+            spu_pc_hist_step(s_pc_hist, ctx->pc);
+            if (!(steps & 0xFFFFF)) spu_pc_hist_periodic();
+        }
         /* SPU_STEPCAP=N: a task that never halts (infinite work/wait loop) never
          * dumps its ring. Force a one-shot dump after N steps to see where it loops. */
         if (_tr>0 && _cap && steps == _cap) {

@@ -61,6 +61,13 @@ int main(int argc,char** argv) {
     _set_error_mode(_OUT_TO_STDERR);_set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
 #endif
     PM_CHECK(argc==2);const char* mode=argv[1];
+    /* The runtime reads the local store options at its first local store
+     * access (spu_ls_gate_init). This fixture writes the local store bytes
+     * directly, so it makes that read here: the admission word of the owned
+     * gate can then be taken as in the runtime. */
+#if SPU_LS_PROBES
+    if (g_spu_ls_gate < 0) spu_ls_gate_init();
+#endif
     /* Authored guest memory: the pristine service text at EA 0x10000. */
     ppu_vm_size=0x20000;vm_base=calloc(1,ppu_vm_size);PM_CHECK(vm_base);
     for (int i=0;i<4;++i) {

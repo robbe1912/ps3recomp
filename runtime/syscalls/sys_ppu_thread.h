@@ -92,6 +92,7 @@ uint64_t ppu_thread_register_main(void);
 /* Cached gate for ppu_prof_stamp (RD_PROBE_THREADSTATES, PS3_LWMUTEX_TRACE) */
 extern int g_ppu_thread_probe;
 void ppu_thread_probe_init(void);
+void* ppu_thread_host_handle(unsigned tid);   /* NULL: free slot, or no host thread */
 int64_t sys_ppu_thread_exit(ppu_context* ctx);
 int64_t sys_ppu_thread_join(ppu_context* ctx);
 int64_t sys_ppu_thread_detach(ppu_context* ctx);

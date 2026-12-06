@@ -309,6 +309,17 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
     return 1;
 }
 
+/* Host thread handle of guest thread `tid`. NULL when the slot is free or the
+ * thread has no host thread (the main guest thread). The dump of the sampling
+ * profiler (ppu_loader.cpp) reads the host thread id of the handle. */
+void* ppu_thread_host_handle(unsigned tid)
+{
+    if (tid == 0 || tid > PPU_THREAD_MAX) return NULL;
+    ppu_thread_info* t = &g_ppu_threads[tid - 1];
+    return (t->state != PPU_THREAD_STATE_FREE && t->host_thread)
+             ? (void*)(uintptr_t)t->host_thread : NULL;
+}
+
 /* Cached gate for ppu_prof_stamp. The stamps are read only by
  * RD_PROBE_THREADSTATES (threadstate_probe.c) and PS3_LWMUTEX_TRACE
  * (ppu_sysprx.cpp). Initialized once per process on boot. */

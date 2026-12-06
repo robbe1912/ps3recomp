@@ -352,10 +352,14 @@ static void sc_trace(uint64_t num, ppu_context* ctx, uint64_t a3, uint64_t a4,
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
-#include <tlhelp32.h>
+#include "ppu_sampler.h"                 /* engine of the PS3_SAMPLE profiler */
 
 /* ---------------------------------------------------------------------------
  * PS3_SAMPLE=<ms>: a sampling profiler over GUEST code.
+ *
+ * ppu_sampler.h holds the engine: one sample round per period on a fixed grid
+ * of the clock. PS3_SAMPLE_DUMP=<path> adds one text line per sample to a
+ * file. docs/OPERATIONS.md has the format.
  *
  * Everything else here reports where a thread BLOCKS -- [BLOCK] times blocked
  * syscalls, [WAIT] names waits, ch-wait names SPU stalls. None of them can say
@@ -764,78 +768,140 @@ static void samp_stack_scan(const CONTEXT* c, uint32_t* key, uint32_t* ct, int c
     for (int j = 0; j < nseen; j++) samp_count(key, ct, cap, seen[j]);
 }
 
+/* Guest thread id of each host thread, for the dump. The thread table of
+ * sys_ppu_thread.c holds the host handle of each guest thread, and a handle
+ * gives its host thread id. Windows reuses the value of a closed handle, so
+ * the sampler thread reads the id of each live handle again at each round.
+ * Only the sampler thread reads and writes this table. */
+#define SAMP_GT 64                              /* PPU_THREAD_MAX in sys_ppu_thread.c */
+static struct { DWORD host; unsigned guest; } s_samp_gt[SAMP_GT];
+extern "C" void* ppu_thread_host_handle(unsigned tid);   /* NULL: the guest thread does not run */
+static ps3_sampler_config s_samp_cfg;          /* the switches, set before the thread starts */
+
+static void samp_guest_map(void)
+{
+    for (unsigned i = 0; i < SAMP_GT; i++) {
+        void* handle = ppu_thread_host_handle(i + 1);
+        s_samp_gt[i].host  = handle ? GetThreadId((HANDLE)handle) : 0;
+        s_samp_gt[i].guest = i + 1;
+    }
+    /* The main guest thread has no host handle in the thread table: it is
+     * the thread that started the profiler. */
+    s_samp_gt[0].host = s_samp_boot_tid;
+}
+
+static uint64_t samp_guest_tid(void* user, uint32_t tid)
+{
+    (void)user;
+    for (unsigned i = 0; i < SAMP_GT; i++)
+        if (s_samp_gt[i].host == tid) return s_samp_gt[i].guest;
+    return 0;
+}
+
+/* ppu_sampler.h holds the engine of the profiler thread. The hooks below add
+ * what this file owns: the map, the thread filter, the stack scan, the report
+ * tables and the report times. */
+static void samp_begin(void* user)
+{
+    (void)user;
+    if (s_samp_cfg.dump_path[0]) samp_guest_map();
+}
+
+static int samp_select(void* user, uint32_t tid)
+{
+    (void)user;
+    return !(s_samp_main > 0 && tid != s_samp_boot_tid);
+}
+
+static void samp_suspended(void* user, uint32_t tid, const CONTEXT* c)
+{
+    (void)user;
+    int k = samp_tid_slot(tid);
+    /* Under suspension only a copy of the stack, and only for a thread that
+     * has run in this report window: a thread-pool thread that never runs
+     * needs no callers. Module lookups run after the resume. */
+    if (!s_samp_main && k >= 0 && (s_t2_guest[k] || s_t2_other[k]))
+        samp_stack_scan(c, s_tst_key[k], s_tst_ct[k], SAMP_TST);
+}
+
+static void samp_record(void* user, uint32_t tid, const CONTEXT* c)
+{
+    (void)user;
+    int k = samp_tid_slot(tid);
+    s_samp_total++;
+    uint32_t g = samp_lookup((uintptr_t)c->Rip);
+    if (!g && s_samp_main > 0) g = samp_stack_guest(NULL, c);
+    /* Guest code is in this module too, so every running sample lands in a
+     * code bucket for offline symbols. */
+    uintptr_t mb = 0;
+    int nt = g ? 0 : samp_mod_hit((uintptr_t)c->Rip, &mb);
+    uint32_t rk = nt ? 0 : samp_rva_key_of((uintptr_t)c->Rip);
+    if (g) { s_samp_guest++; samp_hit(g); samp_tid_hit(tid); }
+    if (rk) samp_rva_hit(rk);
+    if (k >= 0) {
+        if (g) s_t2_guest[k]++; else if (nt) s_t2_ntdll[k]++; else s_t2_other[k]++;
+        if (g) samp_count(s_tfn_key[k], s_tfn_ct[k], SAMP_TFN, g);
+        if (rk) samp_count(s_trva_key[k], s_trva_ct[k], SAMP_TRVA, rk);
+        if (nt) samp_count(s_tnt_key[k], s_tnt_ct[k], SAMP_TNT,
+                           (uint32_t)(((uintptr_t)c->Rip - mb) >> 4) + 1);
+    }
+}
+
+static int samp_guest(void* user, uint32_t tid, uint64_t pc, char* name, size_t cap)
+{
+    (void)user; (void)tid;
+    uint32_t g = samp_lookup((uintptr_t)pc);
+    if (!g) return 0;
+    samp_fmt(name, cap, g);
+    return 1;
+}
+
+/* Report early and often at first, then settle. Every profile so far was
+ * taken in the steady state -- long after the R3000 stopped dispatching --
+ * so it only ever showed the aftermath. The interesting window is the first
+ * second, while the interpreter is still running. */
+struct SampWhen { unsigned long long t0, next; unsigned early; };
+static const unsigned s_samp_early[] = { 500, 1000, 2000, 4000, 8000 };
+
+static int samp_report_due(void* user)
+{
+    struct SampWhen* when = (struct SampWhen*)user;
+    return GetTickCount64() >= when->next;
+}
+
+static void samp_report_at(void* user)
+{
+    struct SampWhen* when = (struct SampWhen*)user;
+    fprintf(stderr, "[samp] --- report at t=%llums ---\n",
+            (unsigned long long)(GetTickCount64() - when->t0));
+    samp_build_map();
+    samp_report();
+    if (when->early + 1 < sizeof s_samp_early / sizeof s_samp_early[0])
+        when->next = when->t0 + s_samp_early[++when->early];
+    else
+        when->next = GetTickCount64() + 10000;
+}
+
 static DWORD WINAPI samp_thread(LPVOID p)
 {
-    unsigned period = (unsigned)(uintptr_t)p;
-    DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
-    /* Report early and often at first, then settle. Every profile so far was
-     * taken in the steady state -- long after the R3000 stopped dispatching --
-     * so it only ever showed the aftermath. The interesting window is the
-     * first second, while the interpreter is still running. */
-    const unsigned long long t0 = GetTickCount64();
-    static const unsigned early[] = { 500, 1000, 2000, 4000, 8000 };
-    unsigned ei = 0;
-    unsigned long long next_report = t0 + early[0];
-    samp_build_map();
-    for (;;) {
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap != INVALID_HANDLE_VALUE) {
-            THREADENTRY32 te; te.dwSize = sizeof te;
-            if (Thread32First(snap, &te)) do {
-                if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
-                if (s_samp_main > 0 && te.th32ThreadID != s_samp_boot_tid) continue;
-                HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT,
-                                      FALSE, te.th32ThreadID);
-                if (!h) continue;
-                int k = samp_tid_slot(te.th32ThreadID);
-                CONTEXT c; c.ContextFlags = CONTEXT_CONTROL;
-                int got = 0;
-                if (SuspendThread(h) != (DWORD)-1) {
-                    if (GetThreadContext(h, &c)) {
-                        got = 1;
-                        /* Under suspension only a copy of the stack, and only
-                         * for a thread that has run in this report window: a
-                         * thread-pool thread that never runs needs no callers.
-                         * Module lookups run after the resume. */
-                        if (!s_samp_main && k >= 0 && (s_t2_guest[k] || s_t2_other[k]))
-                            samp_stack_scan(&c, s_tst_key[k], s_tst_ct[k], SAMP_TST);
-                    }
-                    ResumeThread(h);
-                }
-                CloseHandle(h);
-                if (!got) continue;
-                {
-                    s_samp_total++;
-                    uint32_t g = samp_lookup((uintptr_t)c.Rip);
-                    if (!g && s_samp_main > 0) g = samp_stack_guest(NULL, &c);
-                    /* Guest code is in this module too, so every running
-                     * sample lands in a code bucket for offline symbols. */
-                    uintptr_t mb = 0;
-                    int nt = g ? 0 : samp_mod_hit((uintptr_t)c.Rip, &mb);
-                    uint32_t rk = nt ? 0 : samp_rva_key_of((uintptr_t)c.Rip);
-                    if (g) { s_samp_guest++; samp_hit(g); samp_tid_hit(te.th32ThreadID); }
-                    if (rk) samp_rva_hit(rk);
-                    if (k >= 0) {
-                        if (g) s_t2_guest[k]++; else if (nt) s_t2_ntdll[k]++; else s_t2_other[k]++;
-                        if (g) samp_count(s_tfn_key[k], s_tfn_ct[k], SAMP_TFN, g);
-                        if (rk) samp_count(s_trva_key[k], s_trva_ct[k], SAMP_TRVA, rk);
-                        if (nt) samp_count(s_tnt_key[k], s_tnt_ct[k], SAMP_TNT,
-                                           (uint32_t)(((uintptr_t)c.Rip - mb) >> 4) + 1);
-                    }
-                }
-            } while (Thread32Next(snap, &te));
-            CloseHandle(snap);
-        }
-        Sleep(period);
-        if (GetTickCount64() >= next_report) {
-            fprintf(stderr, "[samp] --- report at t=%llums ---\n",
-                    (unsigned long long)(GetTickCount64() - t0));
-            samp_build_map();
-            samp_report();
-            if (ei + 1 < sizeof early / sizeof early[0]) { ei++; next_report = t0 + early[ei]; }
-            else next_report = GetTickCount64() + 10000;
-        }
-    }
+    const ps3_sampler_config* config = (const ps3_sampler_config*)p;
+    struct SampWhen when;
+    ps3_sampler_hooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.user       = &when;
+    hooks.begin      = samp_begin;
+    hooks.select     = samp_select;
+    hooks.suspended  = samp_suspended;
+    hooks.count      = samp_record;
+    hooks.report_due = samp_report_due;
+    hooks.report     = samp_report_at;
+    hooks.guest_tid  = samp_guest_tid;
+    hooks.guest      = samp_guest;
+    when.t0 = GetTickCount64();
+    when.next = when.t0 + s_samp_early[0];
+    when.early = 0;
+    samp_build_map();                   /* again at each report: the tables grow after boot */
+    ps3_sampler_run(config, &hooks);
     return 0;
 }
 
@@ -884,11 +950,9 @@ static void ppu_poke_start(void)
 void ps3_sampler_start(void)
 {
     ppu_poke_start();                     /* independent of PS3_SAMPLE */
-    const char* e = getenv("PS3_SAMPLE");
-    if (!e) return;
-    unsigned ms = (unsigned)atoi(e); if (!ms) ms = 5;
+    if (!ps3_sampler_config_load(&s_samp_cfg)) return;
     s_samp_boot_tid = GetCurrentThreadId();
-    s_samp_main = getenv("PS3_SAMPLE_MAIN") ? 1 : 0;
+    s_samp_main = s_samp_cfg.main_only;
     /* Self-check: does .pdata actually describe the lifted bodies? If not, the
      * exact attribution mode misses ALL guest code by construction and its "0
      * guest samples" means nothing. Print it rather than assume either way. */
@@ -902,8 +966,8 @@ void ps3_sampler_start(void)
                       ? "resolves, start MATCHES" : "resolves, start differs")
                    : "NO .pdata entry -- exact mode cannot see guest code");
     }
-    CreateThread(NULL, 0, samp_thread, (LPVOID)(uintptr_t)ms, 0, NULL);
-    fprintf(stderr, "[samp] sampling every %u ms\n", ms);
+    CreateThread(NULL, 0, samp_thread, &s_samp_cfg, 0, NULL);
+    fprintf(stderr, "[samp] sampling every %u ms\n", s_samp_cfg.period_us / 1000u);
 }
 #else
 void ps3_sampler_start(void) {}
