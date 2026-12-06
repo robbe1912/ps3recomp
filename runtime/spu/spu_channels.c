@@ -1667,7 +1667,7 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
         const int img = ctx->resident_code[slot].image_id;
         if (img && lsa >= ctx->resident_code[slot].lsa &&
             lsa - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
-            const uint32_t target = lsa - ctx->resident_code[slot].rel;
+            const uint32_t target = lsa;   /* the fork keys the tables by lsa (no rel offset) */
             if (__builtin_expect(mode == 1, 1)) {
                 spu_fn fn = spu_flat_get(img, target);
                 if (__builtin_expect(fn != NULL, 1))
@@ -1678,8 +1678,8 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
             spu_lifted_fn full = spu_lifted_lookup_full(ctx, lsa);
             if (flat != NULL && (spu_lifted_fn)flat != full) {
                 if (__atomic_fetch_add(&s_flat_shadow_bad, 1, __ATOMIC_RELAXED) < 16)
-                    fprintf(stderr, "[spu-flat] shadow mismatch rc[%u] img=%d lsa=0x%05X rel=0x%05X flat=%p full=%p\n",
-                            slot, img, lsa, ctx->resident_code[slot].rel,
+                    fprintf(stderr, "[spu-flat] shadow mismatch rc[%u] img=%d lsa=0x%05X flat=%p full=%p\n",
+                            slot, img, lsa,
                             (void*)(uintptr_t)flat, (void*)(uintptr_t)full);
             }
             return full;
