@@ -2,7 +2,6 @@
 #include <stddef.h>
 #include <string.h>
 volatile unsigned char vm_read_sync_pages[1u << 20];
-volatile uint32_t vm_read_sync_any;
 static vm_read_sync_handler s_handler;
 static void *s_opaque;
 void vm_read_sync_set_handler(vm_read_sync_handler handler, void *opaque) {
