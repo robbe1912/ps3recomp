@@ -212,19 +212,23 @@ void spu_stop(spu_context* ctx)
 
 /* Run a lifted SPU entry with a halt landing pad. Returns 1 if the job halted
  * (via spu_halt), 0 if it returned normally. */
-/* The three option readers of spu_native_owned.h. Each runs one time on a
- * host thread: it reads the option and fills the thread-local word that the
- * inline readers use. */
+/* The three option readers of spu_native_owned.h. Each reads the process
+ * environment once, stores the value plus one into its process-wide global
+ * word with an atomic exchange, and returns the cached value on later calls. */
 int spu_native_owned_enabled(void) {
+    int word = spu_owned_word_load(&g_spu_native_owned_mode);
+    if (word) return word - 1;
     const char* value=getenv("SPU_NATIVE_OWNED_JOBS");
     int mode;
     if (!value || !strcmp(value,"0")) mode=0;
     else if (!strcmp(value,"1")) mode=1;
     else { fprintf(stderr,"invalid SPU_NATIVE_OWNED_JOBS: expected 0 or 1\n"); abort(); }
-    g_spu_native_owned_mode=mode+1;
+    spu_owned_word_store(&g_spu_native_owned_mode, mode + 1);
     return mode;
 }
 int spu_native_owned_observed(void) {
+    int word = spu_owned_word_load(&g_spu_native_owned_observed);
+    if (word) return word - 1;
     int observed;
 #if PS3_EXECUTION_OBSERVATION || PS3_ATOMIC_OBSERVATION
     observed=1; /* retain the original interpreter observation granularity */
@@ -236,10 +240,12 @@ int spu_native_owned_observed(void) {
     for (unsigned i=0;i<sizeof(options)/sizeof(options[0]);++i)
         observed |= getenv(options[i])!=NULL;
 #endif
-    g_spu_native_owned_observed=observed+1;
+    spu_owned_word_store(&g_spu_native_owned_observed, observed + 1);
     return observed;
 }
 int spu_native_owned_image(void) {
+    int word = spu_owned_word_load(&g_spu_native_owned_image);
+    if (word) return word - 1;
     const char* value = getenv("SPU_NATIVE_OWNED_IMAGE");
     int image = 0;
     if (value) {
@@ -251,7 +257,7 @@ int spu_native_owned_image(void) {
         }
         image = (int)id;
     }
-    g_spu_native_owned_image=image+1;
+    spu_owned_word_store(&g_spu_native_owned_image, image + 1);
     return image;
 }
 void spu_native_owned_interpret(spu_context* ctx) {

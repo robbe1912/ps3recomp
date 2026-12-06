@@ -13,27 +13,42 @@ extern "C" {
 int spu_native_owned_enabled(void);
 int spu_native_owned_image(void); /* zero means unrestricted */
 int spu_native_owned_observed(void);
-/* The option readers run one time on each host thread. They fill the three
- * thread-local words below and return the option value. */
-/* The option values of one host thread as plain thread-local words: the hot
- * paths read them with one load and no call. A word is 0 until the thread
- * reads its option the first time; then it holds the option value plus one,
- * so that a value of 0 is not mistaken for "not read". One merged definition
- * per program, like the gate words in spu_context.h: a target links the
- * readers or it does not, and the words exist in both cases. */
-SPU_GATE SPU_THREAD_LOCAL int g_spu_native_owned_mode;     /* SPU_NATIVE_OWNED_JOBS */
-SPU_GATE SPU_THREAD_LOCAL int g_spu_native_owned_observed; /* an observation option is on */
-SPU_GATE SPU_THREAD_LOCAL int g_spu_native_owned_image;    /* SPU_NATIVE_OWNED_IMAGE */
+/* The option readers run once per process. They store the option value plus
+ * one with an atomic exchange into the three process-wide words below, and
+ * return the option value. */
+/* Process-wide option values as plain globals: the hot paths read them with
+ * one load and no TLS indirection or call. A word is 0 until the option is
+ * read the first time; then it holds the option value plus one, so that 0 is
+ * not mistaken for "not read". One merged definition per program, like the
+ * gate words in spu_context.h: a target links the readers or it does not,
+ * and the words exist in both cases. */
+SPU_GATE int g_spu_native_owned_mode = 0;     /* SPU_NATIVE_OWNED_JOBS */
+SPU_GATE int g_spu_native_owned_observed = 0; /* an observation option is on */
+SPU_GATE int g_spu_native_owned_image = 0;    /* SPU_NATIVE_OWNED_IMAGE */
+static inline int spu_owned_word_load(const int* word) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return *(const volatile int*)word;
+#else
+    return __atomic_load_n(word, __ATOMIC_RELAXED);
+#endif
+}
+static inline void spu_owned_word_store(int* word, int value) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedExchange((volatile long*)word, (long)value);
+#else
+    __atomic_exchange_n(word, value, __ATOMIC_RELAXED);
+#endif
+}
 static inline int spu_owned_jobs(void) {
-    int word = g_spu_native_owned_mode;
+    int word = spu_owned_word_load(&g_spu_native_owned_mode);
     return word ? word - 1 : spu_native_owned_enabled();
 }
 static inline int spu_owned_observed(void) {
-    int word = g_spu_native_owned_observed;
+    int word = spu_owned_word_load(&g_spu_native_owned_observed);
     return word ? word - 1 : spu_native_owned_observed();
 }
 static inline int spu_owned_image(void) {
-    int word = g_spu_native_owned_image;
+    int word = spu_owned_word_load(&g_spu_native_owned_image);
     return word ? word - 1 : spu_native_owned_image();
 }
 void spu_native_owned_interpret(spu_context* ctx);

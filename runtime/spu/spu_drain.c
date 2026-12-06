@@ -37,6 +37,7 @@ uint32_t          g_pm_flow_buf[8192];
 volatile unsigned g_pm_flow_n = 0;
 void* volatile    g_pm_flow_ctx = 0;
 
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -73,10 +74,60 @@ unsigned spu_recent_pcs(uint32_t* out, unsigned max)
     for (unsigned i = 0; i < k; i++) out[i] = t_recent[(t_recent_n - k + i) & 31];
     return k;
 }
+/* Cached process-wide flags for spu_task_launch_check. Set once on first use:
+ *   0 = uninitialized;
+ *   SPU_LAUNCH_INIT       = initialized, trace options off;
+ *   SPU_LAUNCH_EXITTRACE  = SPU_EXITTRACE selects a nonnegative image ID;
+ *   SPU_LAUNCH_NO_LS0_END = SPU_NO_LS0_END suppresses LS-0 job completion. */
+enum {
+    SPU_LAUNCH_INIT       = 1,
+    SPU_LAUNCH_EXITTRACE  = 2,
+    SPU_LAUNCH_NO_LS0_END = 4
+};
+static int s_launch_flags = 0;
+static int s_et = -1;
+static uint32_t s_ring[64];
+static uint32_t s_ri;
+static __attribute__((noinline, cold)) int spu_launch_flags_init(void)
+{
+    const char* e = getenv("SPU_EXITTRACE");
+    long et = e ? strtol(e, 0, 0) : -1;
+    int flags = SPU_LAUNCH_INIT;
+    if (et >= 0 && et <= INT_MAX) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        _InterlockedExchange((volatile long*)&s_et, (long)et);
+#else
+        __atomic_store_n(&s_et, (int)et, __ATOMIC_RELAXED);
+#endif
+        flags |= SPU_LAUNCH_EXITTRACE;
+    }
+    if (getenv("SPU_NO_LS0_END"))
+        flags |= SPU_LAUNCH_NO_LS0_END;
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedExchange((volatile long*)&s_launch_flags, (long)flags);
+#else
+    __atomic_store_n(&s_launch_flags, flags, __ATOMIC_RELEASE);
+#endif
+    return flags;
+}
+static inline int spu_launch_flags(void)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    int flags = *(const volatile int*)&s_launch_flags;
+#else
+    int flags = __atomic_load_n(&s_launch_flags, __ATOMIC_ACQUIRE);
+#endif
+    return __builtin_expect(flags != 0, 1) ? flags : spu_launch_flags_init();
+}
 
 static void spu_task_launch_slow(spu_context* ctx, void* fn)
 {
-    t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
+    const int flags = spu_launch_flags();
+    if (__builtin_expect(flags & SPU_LAUNCH_EXITTRACE, 0)) {
+        t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
+        if (ctx->image_id == spu_owned_word_load(&s_et))
+            s_ring[s_ri++ & 63] = (uint32_t)ctx->pc & SPU_LS_MASK;
+    }
     extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
     spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
     /* A SPURS job returning to LS 0 is finished -- its crt tail-jumps to the
@@ -85,26 +136,13 @@ static void spu_task_launch_slow(spu_context* ctx, void* fn)
      * via `bi $r0`, but some branch to 0 DIRECTLY, which the lifter turns into
      * a plain trampoline that never reaches spu_indirect_branch. The drain sees
      * every step, so catch it here too. Step 0 is the real entry. */
-    static int s_no_ls0 = -1;
-    if (s_no_ls0 < 0) s_no_ls0 = getenv("SPU_NO_LS0_END") ? 1 : 0;
-    /* SPU_EXITTRACE=<img>: remember the last PCs this image executed and dump
-     * them when the job ends. "Why did it exit here" is a question about the
-     * path taken, and a forward trace from the entry never reaches far enough
-     * to show it. */
-    static int64_t s_et = -2;
-    if (s_et == -2) { const char* e = getenv("SPU_EXITTRACE");
-                      s_et = e ? strtol(e, 0, 0) : -1; }
-    static uint32_t s_ring[64]; static uint32_t s_ri;
-    if (s_et >= 0 && ctx->image_id == s_et)
-        s_ring[s_ri++ & 63] = (uint32_t)ctx->pc & SPU_LS_MASK;
-
-    if (!s_no_ls0 && ctx->steps++ && (ctx->pc & SPU_LS_MASK) == 0 &&
+    if (!(flags & SPU_LAUNCH_NO_LS0_END) && ctx->steps++ && (ctx->pc & SPU_LS_MASK) == 0 &&
         !ctx->policy_mode && ctx->image_id > 0) {
         static int _n = 0;
         if (_n++ < 8)
             fprintf(stderr, "[spurs-job] img=%d branched to LS 0 -- job complete\n",
                     ctx->image_id);
-        if (s_et >= 0 && ctx->image_id == s_et) {
+        if ((flags & SPU_LAUNCH_EXITTRACE) && ctx->image_id == spu_owned_word_load(&s_et)) {
             fprintf(stderr, "[spu-exit] img=%d last PCs:", ctx->image_id);
             for (int i = 32; i >= 1; i--)
                 fprintf(stderr, " %05X", s_ring[(s_ri - i) & 63]);
