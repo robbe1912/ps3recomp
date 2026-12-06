@@ -17,6 +17,8 @@ uint32_t prx_resolve_export(uint32_t) { return 0; }
 void ps3_indirect_call(ppu_context*) { std::abort(); }
 uint64_t ppu_guest_call(uint32_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) { std::abort(); }
 void ppu_prof_stamp(void*,unsigned) {}
+int g_ppu_thread_probe=0;
+void ppu_thread_probe_init() {}
 void ppu_gcm_pump() {}
 uint32_t ppu_prof_resolve_host(void*) { return 0; }
 void ps3_msf(const char*,...) {}
@@ -28,12 +30,12 @@ void ppu_resv_break_store(uint64_t) {}
 void ps3_ww_report_inline(uint32_t,uint64_t,int) {}
 uint32_t vm_read32(uint64_t a) { uint32_t x;std::memcpy(&x,vm_base+a,4);return __builtin_bswap32(x); }
 void vm_write32(uint64_t a,uint32_t x) { x=__builtin_bswap32(x);std::memcpy(vm_base+a,&x,4); }
-uint64_t vm_read64(uint64_t a) { uint64_t x;std::memcpy(&x,vm_base+a,8);return __builtin_bswap64(x); }
 void ppu_dump_guest_stack(ppu_context*,const char*) {}
 void ppu_dump_bctrl_ring(uint32_t,const char*) {}
 void ppu_guest_callstack(const char*) {}
 uint32_t g_ydkj_real_spurs_ea=0,g_ydkj_real_taskset_ea=0;
 }
+uint64_t vm_read64(uint64_t a) { uint64_t x;std::memcpy(&x,vm_base+a,8);return __builtin_bswap64(x); }
 void vm_write64(uint64_t a,uint64_t x) { x=__builtin_bswap64(x);std::memcpy(vm_base+a,&x,8); }
 #define CHECK(x) do { if(!(x)) { std::fprintf(stderr,"FAIL: %s\n",#x);return 1; } } while(0)
 int main() {
