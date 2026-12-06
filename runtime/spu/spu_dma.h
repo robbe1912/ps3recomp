@@ -16,6 +16,7 @@
 #define SPU_DMA_H
 
 #include "spu_context.h"
+#include "spu_job_dump.h"
 #include "spu_policy_counters.h"
 #include "spu_coherency.h"
 #include "spu_inplace_merge.h"
@@ -593,6 +594,9 @@ static inline int mfc_do_transfer_mode(spu_context* spu, uint32_t lsa, uint64_t 
             return 0;
         }
     }
+    if (g_spu_job_dump >= 0)
+        spu_job_dump_dma(spu, lsa, (uint32_t)ea, size, cmd, mfc_is_get(cmd),
+                         mfc_is_get(cmd) ? ea_ptr : ls_ptr);
     if (mfc_is_get(cmd)) {
         /* LBP overlay-load diagnosis: a GET of the FMOD overlay descriptor
          * (32B from ~0x94Fxxx) then a large GET from a NULL source = the
@@ -762,22 +766,32 @@ static inline int mfc_do_transfer_mode(spu_context* spu, uint32_t lsa, uint64_t 
                           lp[8],lp[9],lp[10],lp[11],lp[12],lp[13],lp[14],lp[15]);
               }
           } }
-        /* POISON-DMA detector: does an SPU PUT write the singleton object region
-         * (0x40003000-0x40005000) or carry the 0xC708C708 poison? This host-side
-         * memcpy bypasses vm_write32/AWATCH, so it's the prime suspect for the
-         * garbage fn-ptr fields that cause the 0xC708C708 vcall crash. */
-        { uint32_t e = (uint32_t)ea;
-          int hitregion = (e < 0x40005000u && e + size > 0x40003000u);
-          int haspoison = 0;
-          for (uint32_t o = 0; o + 4 <= size; o += 4) {
-              uint32_t w; memcpy(&w, (const char*)ls_ptr + o, 4);
-              if (w == 0x08C708C7u) { haspoison = 1; break; } /* 0xC708C708 BE in LS bytes */
+        /* POISON-DMA detector: opt-in via SPU_DMA_POISON_SCAN=1 (default off).
+         * Scans PUT payloads for the 0xC708C708 poison pattern or writes into
+         * the 0x40003000-0x40005000 singleton region without reading payload
+         * bytes on ordinary runs. */
+        { static SPU_THREAD_LOCAL int s_poison_scan = -1;
+          if (s_poison_scan < 0) {
+              const char* v = getenv("SPU_DMA_POISON_SCAN");
+              s_poison_scan = (v && strcmp(v, "1") == 0) ? 1 : 0;
           }
-          if (hitregion || haspoison) {
-              static int _n = 0;
-              if (_n++ < 12)
-                  fprintf(stderr, "[POISON-DMA] img%u PUT ea=0x%08X size=0x%X lsa=0x%X hitregion=%d haspoison=%d\n",
-                          spu->image_id, e, size, lsa, hitregion, haspoison);
+          if (s_poison_scan) {
+              uint32_t e = (uint32_t)ea;
+              int hitregion = (e < 0x40005000u && e + size > 0x40003000u);
+              int haspoison = 0;
+              for (uint32_t o = 0; o + 4 <= size; o += 4) {
+                  uint32_t w; memcpy(&w, (const char*)ls_ptr + o, 4);
+                  if (w == 0x08C708C7u) { haspoison = 1; break; } /* 0xC708C708 BE in LS bytes */
+              }
+              if (hitregion || haspoison) {
+                  static volatile long s_poison_n = 0;
+                  if (__atomic_load_n(&s_poison_n, __ATOMIC_RELAXED) < 12) {
+                      long prev = __atomic_fetch_add(&s_poison_n, 1, __ATOMIC_RELAXED);
+                      if (prev < 12)
+                          fprintf(stderr, "[POISON-DMA] img%u PUT ea=0x%08X size=0x%X lsa=0x%X hitregion=%d haspoison=%d\n",
+                                  spu->image_id, e, size, lsa, hitregion, haspoison);
+                  }
+              }
           } }
     }
 
@@ -1275,24 +1289,35 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
     /* Bound repeated command issues on this context's MFC engine. The
      * counter covers rejected commands too and does not track guest progress. */
     { static SPU_THREAD_LOCAL uint32_t limit;
+      static SPU_THREAD_LOCAL int limit_explicit;
       static SPU_THREAD_LOCAL int limit_initialized;
       if (!limit_initialized) {
           const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
-          limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u;
+          limit_explicit = (e && *e) ? 1 : 0;
+          limit = limit_explicit ? (uint32_t)strtoul(e, 0, 0) : 256u;
           limit_initialized = 1;
       }
       if (mfc->has_last_command && ea == mfc->last_ea && lsa == mfc->last_lsa &&
           size == mfc->last_size && cmd == mfc->last_cmd) {
-          if (++mfc->repeats >= limit) {
+          /* A GET that polls a committed page makes progress. With the default
+           * limit it may repeat 256 times the limit, and it yields every 256. */
+          const int valid_get_poll = !limit_explicit && mfc_is_get(cmd)
+              && (uint32_t)ea >= 0x10000u && mfc_ea_range_committed(ea, size);
+          const uint32_t halt_limit = valid_get_poll ? (limit * 256u) : limit;
+          if (++mfc->repeats >= halt_limit) {
               mfc->repeats = 0;
               extern void spu_halt(spu_context*);
               fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: %u identical "
                       "transfers to ea=0x%016llX lsa=0x%05X size=0x%X "
                       "cmd=0x%08X -- halting the SPU\n",
-                      spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, limit,
+                      spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, halt_limit,
                       (unsigned long long)ea, lsa, size, cmd);
               fflush(stderr);
               spu_halt(spu);
+          } else if (valid_get_poll && (mfc->repeats & 0xFFu) == 0u) {
+#ifdef _WIN32
+              SwitchToThread();
+#endif
           }
       } else {
           mfc->has_last_command = 1;
@@ -1466,10 +1491,11 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
         }
     }
 
-    /* Policy-module observation trace: every SPURS PM run's first transfers,
-     * always on (policy runs are rare and their DMA pattern is the primary
-     * bring-up signal: joblist fetch, job-module loads, output stores). */
-    if (spu->policy_mode) {
+    /* Policy-module observation trace: every SPURS PM run's first transfers.
+     * Prints only with SPU_LANE_TRACE=1 (policy runs are rare and their DMA
+     * pattern is the primary bring-up signal: joblist fetch, job-module loads,
+     * output stores). The counter and the [m11] dumps need the trace too. */
+    if (spu->policy_mode && spu_lane_trace()) {
         static int _pn = 0;
         /* Cap the boot-time flood, but reopen the trace once the PPU is at the
          * job barrier (g_barrier_sync_watch armed): the post-ticket DMA

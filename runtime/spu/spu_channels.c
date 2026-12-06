@@ -12,6 +12,8 @@
  * embed one), in a small lazily-populated registry.
  */
 
+/* This unit holds the job dump (spu_job_dump.inc): no off fallback from spu_job_dump.h. */
+#define SPU_JOB_DUMP_IMPL 1
 #include "spu_native_owned.h"
 #include "spu_dma.h"
 #include "ps3emu/native_atomic_observer.h"
@@ -25,6 +27,7 @@ void spu_halt(spu_context*); /* Policy trampolines can precede its definition. *
 #include <stdio.h>
 #include <stdlib.h>
 #include <setjmp.h>
+#include <limits.h>
 #ifndef _WIN32
 #include <sched.h>   /* sched_yield */
 #endif
@@ -34,6 +37,10 @@ void spu_halt(spu_context*); /* Policy trampolines can precede its definition. *
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Opt-in SPU job dump. The definitions are in this file; every other unit
+ * takes the off fallbacks of spu_job_dump.h, so the hooks add no link
+ * dependency to the headers. */
+#include "spu_job_dump.inc"
 
 /* The SPU decrementer ticks at the PS3 timebase, 79.8 MHz -- the same clock
  * sys_time_get_timebase_frequency reports to the PPU. Titles calibrate real
@@ -205,48 +212,46 @@ void spu_stop(spu_context* ctx)
 
 /* Run a lifted SPU entry with a halt landing pad. Returns 1 if the job halted
  * (via spu_halt), 0 if it returned normally. */
+/* The three option readers of spu_native_owned.h. Each runs one time on a
+ * host thread: it reads the option and fills the thread-local word that the
+ * inline readers use. */
 int spu_native_owned_enabled(void) {
-    static SPU_THREAD_LOCAL int mode=-1;
-    if (mode<0) {
-        const char* value=getenv("SPU_NATIVE_OWNED_JOBS");
-        if (!value || !strcmp(value,"0")) mode=0;
-        else if (!strcmp(value,"1")) mode=1;
-        else { fprintf(stderr,"invalid SPU_NATIVE_OWNED_JOBS: expected 0 or 1\n"); abort(); }
-    }
+    const char* value=getenv("SPU_NATIVE_OWNED_JOBS");
+    int mode;
+    if (!value || !strcmp(value,"0")) mode=0;
+    else if (!strcmp(value,"1")) mode=1;
+    else { fprintf(stderr,"invalid SPU_NATIVE_OWNED_JOBS: expected 0 or 1\n"); abort(); }
+    g_spu_native_owned_mode=mode+1;
     return mode;
 }
 int spu_native_owned_observed(void) {
+    int observed;
 #if PS3_EXECUTION_OBSERVATION || PS3_ATOMIC_OBSERVATION
-    return 1; /* retain the original interpreter observation granularity */
+    observed=1; /* retain the original interpreter observation granularity */
 #else
-    static SPU_THREAD_LOCAL int observed=-1;
-    if (observed<0) {
-        static const char* const options[]={"SPU_TRACE_CALLS","SPU_BOUNDARY_DIR",
-            "SPU_CALLTRACE","SPU_PCHIST","SPU_LS_LOWREAD","SPU_LS_WATCH",
-            "SPU_SMC_WATCH","SPU_STEPCAP","SPU_TRACE","YDKJ_SPU_TRACE","YDKJ_CRI_GATE1TRACE"};
-        observed=0;
-        for (unsigned i=0;i<sizeof(options)/sizeof(options[0]);++i)
-            observed |= getenv(options[i])!=NULL;
-    }
-    return observed;
+    static const char* const options[]={"SPU_TRACE_CALLS","SPU_BOUNDARY_DIR",
+        "SPU_CALLTRACE","SPU_PCHIST","SPU_LS_LOWREAD","SPU_LS_WATCH",
+        "SPU_SMC_WATCH","SPU_STEPCAP","SPU_TRACE","YDKJ_SPU_TRACE","YDKJ_CRI_GATE1TRACE"};
+    observed=0;
+    for (unsigned i=0;i<sizeof(options)/sizeof(options[0]);++i)
+        observed |= getenv(options[i])!=NULL;
 #endif
+    g_spu_native_owned_observed=observed+1;
+    return observed;
 }
 int spu_native_owned_image(void) {
-    static SPU_THREAD_LOCAL int image = -1;
-    if (image < 0) {
-        const char* value = getenv("SPU_NATIVE_OWNED_IMAGE");
-        if (!value) {
-            image = 0;
-        } else {
-            unsigned long id = strtoul(value, NULL, 10);
-            if (!id || id > INT_MAX ||
-                value[strspn(value, "0123456789")] != '\0') {
-                fprintf(stderr, "invalid SPU_NATIVE_OWNED_IMAGE: expected a positive decimal image ID\n");
-                abort();
-            }
-            image = (int)id;
+    const char* value = getenv("SPU_NATIVE_OWNED_IMAGE");
+    int image = 0;
+    if (value) {
+        unsigned long id = strtoul(value, NULL, 10);
+        if (!id || id > INT_MAX ||
+            value[strspn(value, "0123456789")] != '\0') {
+            fprintf(stderr, "invalid SPU_NATIVE_OWNED_IMAGE: expected a positive decimal image ID\n");
+            abort();
         }
+        image = (int)id;
     }
+    g_spu_native_owned_image=image+1;
     return image;
 }
 void spu_native_owned_interpret(spu_context* ctx) {
@@ -1389,6 +1394,12 @@ int spu_registry_entry(uint32_t i, void** host, uint32_t* ls_addr)
     return 1;
 }
 
+/* Image id of a registry entry (0 when out of range); for the profiler. */
+uint32_t spu_registry_image(uint32_t i)
+{
+    return i < s_registry_count ? (uint32_t)s_registry[i].image_id : 0u;
+}
+
 /* Hash index over the registry. spu_lookup runs on EVERY guest indirect
  * branch -- with the Bink decoder live that is millions of dispatches per
  * second, and the old linear scan (~950 binkspu entries walked per branch)
@@ -1556,17 +1567,96 @@ typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; ui
 /* 6 FMOD codec/DSP overlays + up to 89 WWS job-code modules (all stream into
  * the same job code buffer at LS 0x4000, dispatched by content signature). */
 #define SPU_OVL_SRC_MAX 128
+#define SPU_OVL_HASH_CAP 512u
+#define SPU_OVL_HASH_MASK (SPU_OVL_HASH_CAP - 1u)
 static spu_ovl_src s_ovl_src[SPU_OVL_SRC_MAX];
 static int s_ovl_src_count = 0;
+static uint16_t s_ovl_ea_idx[SPU_OVL_HASH_CAP];
+static uint16_t s_ovl_sig_idx[SPU_OVL_HASH_CAP];
+
+static inline uint32_t spu_ovl_hash_ea(uint32_t ea)
+{
+    uint32_t h = ea;
+    h ^= h >> 16;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15;
+    h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return h;
+}
+
+static inline uint32_t spu_ovl_hash_sig(const uint8_t sig[16])
+{
+    uint64_t a, b;
+    memcpy(&a, sig, 8);
+    memcpy(&b, sig + 8, 8);
+    uint64_t h = (a ^ 0x9E3779B97F4A7C15ULL) * 0xBF58476D1CE4E5B9ULL;
+    h ^= b + 0x94D049BB133111EBULL + (h << 6) + (h >> 2);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    return (uint32_t)h;
+}
+
+static void spu_ovl_append_entry(uint32_t content_ea, uint32_t span,
+                                 const uint8_t* sig, int has_sig, int image_id)
+{
+    if (s_ovl_src_count >= SPU_OVL_SRC_MAX) return;
+    int ord = s_ovl_src_count;
+    spu_ovl_src* e = &s_ovl_src[ord];
+    e->src_ea = content_ea;
+    e->image_id = image_id;
+    e->has_sig = has_sig;
+    e->span = span;
+    if (has_sig) memcpy(e->sig, sig, 16);
+    else memset(e->sig, 0, 16);
+    s_ovl_src_count = ord + 1;
+    if (has_sig) {
+        uint32_t slot = spu_ovl_hash_sig(e->sig) & SPU_OVL_HASH_MASK;
+        for (uint32_t probe = 0; probe < SPU_OVL_HASH_CAP; ++probe) {
+            uint16_t cur = s_ovl_sig_idx[slot];
+            if (!cur) { s_ovl_sig_idx[slot] = (uint16_t)(ord + 1); break; }
+            if (memcmp(s_ovl_src[cur - 1].sig, e->sig, 16) == 0) break; /* earliest ordinal wins */
+            slot = (slot + 1u) & SPU_OVL_HASH_MASK;
+        }
+    } else {
+        uint32_t slot = spu_ovl_hash_ea(content_ea) & SPU_OVL_HASH_MASK;
+        for (uint32_t probe = 0; probe < SPU_OVL_HASH_CAP; ++probe) {
+            uint16_t cur = s_ovl_ea_idx[slot];
+            if (!cur) { s_ovl_ea_idx[slot] = (uint16_t)(ord + 1); break; }
+            if (s_ovl_src[cur - 1].src_ea == content_ea) break; /* earliest ordinal wins */
+            slot = (slot + 1u) & SPU_OVL_HASH_MASK;
+        }
+    }
+}
+
+static inline int spu_ovl_find_ea(uint32_t ea)
+{
+    if (!s_ovl_src_count) return -1;
+    uint32_t slot = spu_ovl_hash_ea(ea) & SPU_OVL_HASH_MASK;
+    for (;;) {
+        uint16_t cur = s_ovl_ea_idx[slot];
+        if (!cur) return -1;
+        if (s_ovl_src[cur - 1].src_ea == ea) return (int)(cur - 1);
+        slot = (slot + 1u) & SPU_OVL_HASH_MASK;
+    }
+}
+
+static inline int spu_ovl_find_sig(const uint8_t sig[16])
+{
+    if (!s_ovl_src_count) return -1;
+    uint32_t slot = spu_ovl_hash_sig(sig) & SPU_OVL_HASH_MASK;
+    for (;;) {
+        uint16_t cur = s_ovl_sig_idx[slot];
+        if (!cur) return -1;
+        if (memcmp(s_ovl_src[cur - 1].sig, sig, 16) == 0) return (int)(cur - 1);
+        slot = (slot + 1u) & SPU_OVL_HASH_MASK;
+    }
+}
 
 void spu_overlay_register_source(uint32_t content_ea, int image_id)
 {
-    if (s_ovl_src_count < SPU_OVL_SRC_MAX) {
-        s_ovl_src[s_ovl_src_count].src_ea = content_ea;
-        s_ovl_src[s_ovl_src_count].image_id = image_id;
-        s_ovl_src[s_ovl_src_count].has_sig = 0;
-        s_ovl_src_count++;
-    }
+    spu_ovl_append_entry(content_ea, 0, NULL, 0, image_id);
 }
 
 /* Register a bounded code image that may coexist with other streamed images.
@@ -1574,8 +1664,7 @@ void spu_overlay_register_source(uint32_t content_ea, int image_id)
 void spu_overlay_register_region(uint32_t content_ea, uint32_t span, int image_id)
 {
     if (!span || span > SPU_LS_SIZE || s_ovl_src_count >= SPU_OVL_SRC_MAX) return;
-    spu_overlay_register_source(content_ea, image_id);
-    s_ovl_src[s_ovl_src_count - 1].span = span;
+    spu_ovl_append_entry(content_ea, span, NULL, 0, image_id);
 }
 
 /* Register one-way runtime entries that replace the guest call stack.
@@ -1662,18 +1751,13 @@ static int spu_taskset_resident_image(const spu_context* ctx)
  * time -- match the first 16 bytes of the streamed content instead. */
 void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
 {
-    if (s_ovl_src_count < SPU_OVL_SRC_MAX) {
-        s_ovl_src[s_ovl_src_count].src_ea = 0;
-        s_ovl_src[s_ovl_src_count].image_id = image_id;
-        memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
-        s_ovl_src[s_ovl_src_count].has_sig = 1;
-        s_ovl_src_count++;
-    }
+    spu_ovl_append_entry(0, 0, sig, 1, image_id);
 }
 
 /* Called from the MFC GET path after the copy: ls points at the JUST-COPIED
- * bytes. EA match first (exact, cheap), then content signature for sizeable
- * chunks (overlay bodies are >= 0x500 bytes). */
+ * bytes. Matches exact EA and (>=512-byte) 16-byte content signature via
+ * registration-time open-address tables, keeping first-registration ordinal
+ * precedence when both match. */
 /* SPU_DUMP_OVL=<dir>[,<lsa>]: write out every distinct code body streamed into
  * LS <lsa> (default 0x5000, the job code buffer), so job bodies the title
  * keeps in its own data can be lifted. A body larger than one DMA arrives as
@@ -1737,11 +1821,12 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
             (lsa < base || ea != ctx->resident_code[slot].source_ea + (lsa - base)))
             ctx->resident_code[slot].image_id = 0;
     }
-    for (int i = 0; i < s_ovl_src_count; i++) {
-        const spu_ovl_src* o = &s_ovl_src[i];
-        int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
-                             : (o->src_ea == ea);
-        if (hit) {
+    {
+        int a = spu_ovl_find_ea(ea);
+        int b = (size >= 512) ? spu_ovl_find_sig(ls) : -1;
+        int i = (a < 0) ? b : (b < 0 || a < b) ? a : b;
+        if (i >= 0) {
+            const spu_ovl_src* o = &s_ovl_src[i];
             if (o->span) {
                 if (lsa + o->span > SPU_LS_SIZE) return;
                 for (unsigned slot = 0; slot < 4; ++slot) {
@@ -1776,12 +1861,8 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
  * chunk), so resident_ovl is set at branch-in time by matching the buffer head. */
 int spu_overlay_match_sig(const uint8_t hdr[16])
 {
-    for (int i = 0; i < s_ovl_src_count; i++) {
-        const spu_ovl_src* o = &s_ovl_src[i];
-        if (o->has_sig && memcmp(hdr, o->sig, 16) == 0)
-            return o->image_id;
-    }
-    return 0;
+    int i = spu_ovl_find_sig(hdr);
+    return i >= 0 ? s_ovl_src[i].image_id : 0;
 }
 
 /* HLE of the taskset Policy Module's task-syscall entry (LS 0xA70). A SPURS task
@@ -2537,7 +2618,7 @@ void spu_indirect_branch(spu_context* ctx)
             /* cellSpursModulePoll: report "no contention — keep running".
              * (The host scheduler admits bounded workers; this service does not preempt.) */
             unsigned n = ++g_spurs_pm_polls;
-            if (n <= 4 || (n % 4096) == 0)
+            if (spu_lane_trace() && (n <= 4 || (n % 4096) == 0))
                 fprintf(stderr, "[spurs-pm] poll #%u (r3=0x%08X) -> continue\n",
                         n, ctx->gpr[3]._u32[0]);
             ctx->gpr[3] = spu_make_preferred_u32(0);
@@ -2957,6 +3038,7 @@ void spu_indirect_branch(spu_context* ctx)
     }
     if (g_spu_pm_svc_on && spu_native_owned_policy(ctx) && pm_svc_branch(ctx)) return;
     if (spu_native_owned_policy(ctx) && !spu_native_owned_can_run(ctx,ctx->pc)) {
+        spu_miss_hit(ctx, spu_native_owned_stop_reason(ctx,ctx->pc));
         spu_native_owned_interpret(ctx); return;
     }
     if (fn) {

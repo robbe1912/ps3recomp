@@ -48,14 +48,55 @@ typedef void (*hle_ctx_fn)(ppu_context*);
 #define HLE_CTX_CAP 256
 static struct { uint32_t nid; hle_ctx_fn fn; const char* name; } g_ctx[HLE_CTX_CAP];
 static uint32_t g_ctx_count = 0;
+static uint16_t g_ctx_index[512];
+
+static inline uint32_t hle_ctx_slot(uint32_t nid)
+{
+    uint32_t slot = (nid * 0x9E3779B1u) >> 23;
+    while (g_ctx_index[slot] != 0 &&
+           g_ctx[g_ctx_index[slot] - 1].nid != nid)
+        slot = (slot + 1) & 511u;
+    return slot;
+}
+
+static inline uint16_t hle_ctx_index(uint32_t nid)
+{
+    return g_ctx_index[hle_ctx_slot(nid)];
+}
+
+/* Ported from sp00nznet/ps3recomp master e85647a3: per-thread 1024-slot
+ * NID -> handler cache validated against current table counts. */
+struct HleSlot { uint32_t nid, ctx_n, tab_n; int32_t ctx_i, tab_i; };
+static thread_local HleSlot t_hle_slot[1024];
+static const HleSlot* hle_slot_find(uint32_t nid)
+{
+    HleSlot* s = &t_hle_slot[(nid * 2654435761u) >> 22];
+    const uint32_t ctx_n = g_ctx_count;
+    const uint32_t tab_n = g_hle_inited ? g_hle_nids.count : 0;
+    if (s->nid != nid || s->ctx_n != ctx_n || s->tab_n != tab_n || (!s->ctx_n && !s->tab_n)) {
+        s->ctx_i = s->tab_i = -1;
+        const uint16_t ci = hle_ctx_index(nid);
+        if (ci != 0) {
+            s->ctx_i = (int32_t)(ci - 1u);
+        } else if (tab_n) {
+            const ps3_nid_entry* e = ps3_nid_table_find(&g_hle_nids, nid);
+            if (e) s->tab_i = (int32_t)(e - g_hle_nids.entries);
+        }
+        s->nid = nid; s->ctx_n = ctx_n; s->tab_n = tab_n;
+    }
+    return s;
+}
 
 extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, hle_ctx_fn fn)
 {
-    if (g_ctx_count < HLE_CTX_CAP) {
-        g_ctx[g_ctx_count].nid = nid; g_ctx[g_ctx_count].fn = fn;
-        g_ctx[g_ctx_count].name = name ? name : "?";   /* named in the milestone log */
-        g_ctx_count++;
-    }
+    const uint32_t slot = hle_ctx_slot(nid);
+    if (g_ctx_index[slot] != 0 || g_ctx_count == HLE_CTX_CAP)
+        return;
+    const uint32_t row = g_ctx_count++;
+    g_ctx[row].nid = nid;
+    g_ctx[row].fn = fn;
+    g_ctx[row].name = name ? name : "?";   /* named in the milestone log */
+    g_ctx_index[slot] = (uint16_t)(row + 1);
 }
 
 /* Is this NID implemented here? Lets a host boot harness that owns its own
@@ -64,8 +105,7 @@ extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, hle_ctx_fn 
  * "unresolved NID" error it cannot distinguish from a real failure. */
 extern "C" int ps3_hle_has(uint32_t nid)
 {
-    for (uint32_t i = 0; i < g_ctx_count; i++)
-        if (g_ctx[i].nid == nid) return 1;
+    if (hle_ctx_index(nid) != 0) return 1;
     if (!g_hle_inited) return 0;
     ps3_nid_entry* e = ps3_nid_table_find(&g_hle_nids, nid);
     return (e && e->handler) ? 1 : 0;
@@ -620,8 +660,9 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         }
     }
 
-    for (uint32_t i = 0; i < g_ctx_count; i++)
-        if (g_ctx[i].nid == nid) {
+    const HleSlot* slot = hle_slot_find(nid);
+    if (slot->ctx_i >= 0) {
+        const uint32_t i = (uint32_t)slot->ctx_i;
             ps3_msf("hle:%s", g_ctx[i].name);
             /* Record the name here too. This loop dispatches every
              * ps3_hle_register_ctx handler -- which is the whole sysPrxForUser
@@ -645,7 +686,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
             return;
         }
 
-    ps3_nid_entry* e = g_hle_inited ? ps3_nid_table_find(&g_hle_nids, nid) : nullptr;
+    ps3_nid_entry* e = (slot->tab_i >= 0 && g_hle_inited) ? &g_hle_nids.entries[slot->tab_i] : nullptr;
     if (!e || !e->handler) {
         /* Recorded before the diagnostic paths below, several of which return
          * early. An import moving between resolved and unresolved is exactly the
