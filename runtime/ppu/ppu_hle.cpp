@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include "ppu_pad_trace.h"
 #include <stdlib.h>       /* getenv, atoi (boot trace) */
+#include "../memory/vm.h"   /* vm_base: the pad trace reads it */
 
 /* Single flat NID -> handler table (all modules share it; resolution is by
  * NID which is globally unique). Sized for the firmware import surface. */
@@ -761,7 +762,6 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
               if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = g_ctx[i].name; }
             const uint32_t pad_port=(uint32_t)ctx->gpr[3], pad_address=(uint32_t)ctx->gpr[4];
             g_ctx[i].fn(ctx);
-            extern "C" uint8_t* vm_base;   /* vm.h declares vm_base with C linkage */
             ppu_pad_trace(g_ctx[i].name,ctx->thread_id,(uint32_t)ctx->lr,pad_port,pad_address,ctx->gpr[3],vm_base,ctx->gpr[2],ctx->gpr[30]);
             { unsigned t = (unsigned)ctx->thread_id;
               if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
@@ -788,7 +788,6 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
     hle_generic fn = (hle_generic)e->handler;
     uint64_t r = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
                     ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
-    extern "C" uint8_t* vm_base;   /* vm.h declares vm_base with C linkage */
     ppu_pad_trace(e->name,ctx->thread_id,(uint32_t)ctx->lr,pad_trace_port,pad_trace_address,r,vm_base,ctx->gpr[2],ctx->gpr[30]);
     ctx->gpr[3] = r;   /* PPC return value */
     /* PS3_HLE_PTRCHECK: the guest stores HLE return values as guest pointers, so
