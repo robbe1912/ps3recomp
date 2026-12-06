@@ -70,7 +70,7 @@ if a.mutants:
                 '        else { page_off[s->slot] = off_; page_ea[s->slot] = cellGcmResolveLocated(s->location, off_); page_ok[s->slot] = 1; p = vm_base + page_ea[s->slot]; }')
     mutants=[('narrow-type','s->type = a->type;','s->type = (u8)a->type;','next draw refreshed declarations/constants'),('historical-all-slots',loop,'    for (u32 i = 0; i < 16; ++i)\n        rsx_fetch_attrib(batch->state, (int)i, vi, out[i].v);\n    return;\n'+loop,'constant-only slots fetched individually'),
         ('cached-translation',resolve,page_cache,'per-element address resolution changed'),
-        ('lost-defaults','memcpy(out, batch->constants, sizeof(batch->constants));','memset(out, 0, sizeof(batch->constants));','initial defaults and arrays'),
+        ('lost-defaults','memcpy(&out[i], &batch->constants[i], sizeof out[i]);','memset(&out[i], 0, sizeof out[i]);','initial defaults and arrays'),
         ('cached-live-data',signature,signature+'\n    static rsx_vertex_value saved[16]; static int valid;\n    if(valid) { memcpy(out,saved,sizeof saved);return; }', 'live vertex edits lost')]
     for name,before,after,why in mutants:
         assert text.count(before)==1,(name,before)
