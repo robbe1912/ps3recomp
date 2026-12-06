@@ -15,8 +15,8 @@
  * per-function wrapper -- the generic path passes the raw value through.
  *
  * Compiled as C++ (matches the lifted output). Game-agnostic.
-#define PPU_NO_INLINE_LOADS   /* declares its own out-of-line vm_read* below */
  */
+#define PPU_NO_INLINE_LOADS   /* declares its own out-of-line vm_read* below */
 #include "ppu_recomp.h"   /* ppu_context */
 #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
@@ -766,7 +766,6 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
             { unsigned t = (unsigned)ctx->thread_id;
               if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
             return;
-        }
         }
 
     ps3_nid_entry* e = (slot->tab_i >= 0 && g_hle_inited) ? &g_hle_nids.entries[slot->tab_i] : nullptr;
