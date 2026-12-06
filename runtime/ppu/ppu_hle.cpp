@@ -15,8 +15,8 @@
  * per-function wrapper -- the generic path passes the raw value through.
  *
  * Compiled as C++ (matches the lifted output). Game-agnostic.
- */
 #define PPU_NO_INLINE_LOADS   /* declares its own out-of-line vm_read* below */
+ */
 #include "ppu_recomp.h"   /* ppu_context */
 #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
@@ -133,7 +133,6 @@ extern "C" const char* g_last_hle_name = "";
  * set on entry, cleared on every exit path by the guard below. */
 #define PS3_HLE_INFLIGHT_MAX 64
 extern "C" const char* g_hle_inflight[PS3_HLE_INFLIGHT_MAX] = { nullptr };
-
 /* Real-PRX bridge: a loaded system PRX (libsre = cellSpurs/cellSync) may export
  * this NID. If so, dispatch into the REAL recompiled Sony code (its OPD -> our
  * indirect dispatcher -> the registered lifted libsre function) instead of the
@@ -220,118 +219,37 @@ static void ps3_hle_unresolved(uint32_t nid, ppu_context* ctx)
 }
 
 extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
+extern "C" int g_ppu_thread_probe;
+extern "C" void ppu_thread_probe_init(void);
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
-extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+extern "C" void ppu_dump_guest_stack(ppu_context*, const char*);
+extern "C" void ppu_dump_bctrl_ring(uint32_t, const char*);
+extern "C" void ppu_guest_callstack(const char*);
+extern "C" uint32_t g_ydkj_real_spurs_ea;
+extern "C" uint32_t g_ydkj_real_taskset_ea;
+__attribute__((noinline, cold))
+static void ps3_hle_bt_every_dump(uint32_t nid, ppu_context* ctx, int every)
 {
-    /* HLE_BT_EVERY=<n>: dump the calling thread's guest stack every nth HLE
-     * call it makes. WAITBT_EVERY only samples threads that are blocking on an
-     * event queue, which misses a thread that stops looping while it is BUSY --
-     * and "the title ran for a while and then quietly stopped advancing" is
-     * exactly that shape. Every guest frame goes through HLE calls, so the last
-     * dump in the log names the frame the loop was in when it stopped. */
-    { static int every = -1;
-      if (every < 0) { const char* e = getenv("HLE_BT_EVERY"); every = e ? atoi(e) : 0; }
-      if (every > 0 && ctx) {
-          static unsigned n[8] = {0};
-          unsigned t = (unsigned)ctx->thread_id & 7;
-          if ((n[t]++ % (unsigned)every) == 0) {
-              extern void ppu_dump_guest_stack(ppu_context*, const char*);
-              char tag[64];
-              /* Print the REAL thread id, not the ring index: tid&7 collides
-               * (1, 9 and 17 all land on slot 1) and a stack from a CRI worker
-               * reads exactly like one from the main thread. That collision
-               * cost a round. */
-              snprintf(tag, sizeof tag, "hle#%u tid=%llu nid=0x%08X", n[t] - 1u,
-                       (unsigned long long)ctx->thread_id, nid);
-              ppu_dump_guest_stack(ctx, tag);
-              { extern void ppu_dump_bctrl_ring(uint32_t, const char*);
-                ppu_dump_bctrl_ring((uint32_t)ctx->thread_id, tag); }
-          }
-      } }
-
-    /* Preserve the caller TOC (r2) across the HLE call. ELFv1 makes r2 caller-saved
-     * across a cross-module call: the glink stub does `std r2,40(r1)` before jumping and
-     * the caller does `ld r2,40(r1)` after. Our HLE import stubs (`ps3_hle_call(nid);
-     * return;`) skip that, AND some handlers (cellSpurs* -> 0xAA6269A8 etc.) dispatch
-     * into lifted libsre_ns code that returns with r2 = libsre's TOC (0x30039AB0) AND
-     * clobbers the caller's reserved TOC slot at 0x28(r1) to 0. The caller's post-call
-     * `ld r2,0x28(r1)` then loads 0 -> r2=0 -> every later TOC-relative load reads a null
-     * base (e.g. func_002B03AC's `*(r2-0x4B34)` FMOD list head -> null -> infinite walk
-     * -> no draws). Snapshot the caller r2+sp now and restore BOTH the live r2 and the
-     * ABI slot on every exit path (offset 40 = 0x28 is the reserved TOC doubleword). */
-    struct _TocGuard { ppu_context* c; uint64_t toc, sp;
-        ~_TocGuard(){ c->gpr[2] = toc; vm_write64(sp + 0x28, toc);
-                      unsigned t = (unsigned)c->thread_id;
-                      if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
-    } _tg{ ctx, ctx->gpr[2], ctx->gpr[1] };
-    /* Deliver any pending vblank/flip tick on THIS (guest) thread, serialized with
-     * guest execution -- the vblank ticker only marks ticks pending; the handlers
-     * run here so guest code never executes concurrently on the ticker thread. */
-    if (ppu_gcm_pump) ppu_gcm_pump();
-
-    /* YDKJ_TUNERFIX (at the top so it wins over any registered handler): the
-     * profiler-presence query sysPrxForUser 0xE0998DBF, called by libsre
-     * _cellSpursIsLaunchedFromTuner (0x3000D318), must return 0x8001112E ("profiler not
-     * loaded") on a normal run. Anything else trips the usertrace.c:123 assert AND makes
-     * the fn report "launched from tuner", so the caller runs tuner/trace setup that fails
-     * with CELL_SPURS_CORE_ERROR_STAT -> the SPURS task workload never attaches. */
-    if (nid == 0xE0998DBFu && getenv("YDKJ_TUNERFIX")) {
-        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001112E;
-        static int _tn = 0; if (_tn++ < 3)
-            fprintf(stderr, "[TUNERFIX] sysPrxForUser 0xE0998DBF -> 0x8001112E (profiler not loaded)\n");
-        return;
+    static unsigned n[8] = {0};
+    unsigned t = (unsigned)ctx->thread_id & 7;
+    if ((n[t]++ % (unsigned)every) == 0) {
+        extern void ppu_dump_guest_stack(ppu_context*, const char*);
+        char tag[64];
+        /* Print the REAL thread id, not the ring index: tid&7 collides
+         * (1, 9 and 17 all land on slot 1) and a stack from a CRI worker
+         * reads exactly like one from the main thread. That collision
+         * cost a round. */
+        snprintf(tag, sizeof tag, "hle#%u tid=%llu nid=0x%08X", n[t] - 1u,
+                 (unsigned long long)ctx->thread_id, nid);
+        ppu_dump_guest_stack(ctx, tag);
+        { extern void ppu_dump_bctrl_ring(uint32_t, const char*);
+          ppu_dump_bctrl_ring((uint32_t)ctx->thread_id, tag); }
     }
-    /* Guest-PC breadcrumb for the sampling profiler (see lv2_syscall). */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
-    g_last_hle_nid = nid;
-    /* Stamp the NAME here too, not only where a handler is found below.
-     *
-     * These are read as a pair -- the watchdog prints "last HLE call = <nid>
-     * (<name>)" -- but they were written at different points: the nid on every
-     * dispatch, the name only when a handler resolved. So an UNIMPLEMENTED nid
-     * advanced the number and left the previous implemented call's name behind,
-     * and the pair printed as one confident fact.
-     *
-     * Guitar Hero III wedges on sys_spinlock_unlock (0x5267CB35) and the
-     * watchdog reported it as "cellPadInit" -- which for a game that needs a
-     * guitar controller is an extremely convincing wrong answer. Placeholder
-     * now, overwritten with the real name once the handler is known. */
-    g_last_hle_name = "(unimplemented)";
+}
 
-    /* Boot trace: log the first N HLE calls (PS3_HLE_TRACE=N). Invaluable for
-     * new-SDK bring-up (e.g. PSL1GHT) where the failure is "nothing happens". */
-    static int s_trace = -2;
-    if (s_trace == -2) { const char* e = getenv("PS3_HLE_TRACE"); s_trace = e ? atoi(e) : 0; }
-    if (s_trace > 0) {
-        s_trace--;
-        fprintf(stderr, "[HLETRACE] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X lr=0x%08X\n",
-                nid, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4],
-                (uint32_t)ctx->gpr[5], (uint32_t)ctx->lr);
-    }
-    /* PS3_HLE_ARGS=<nid-hex>: dump the full PPC64 argument register set (r3-r10)
-     * for one import. PS3_HLE_TRACE only shows r3-r5, which is not enough to tell
-     * a MISDECLARED HLE prototype from a guest passing bad values -- the two look
-     * identical from the callee side, and getting it wrong silently shifts every
-     * argument after the mistake. */
-    { static long s_ha = -1;
-      if (s_ha < 0) { const char* e = getenv("PS3_HLE_ARGS");
-                      s_ha = e ? (long)strtoul(e, 0, 16) : 0; }
-      if (s_ha && nid == (uint32_t)s_ha) {
-        static int _n = 0;
-        if (_n++ < 6)
-          fprintf(stderr, "[hle-args] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X "
-                          "r7=0x%08X r8=0x%08X r9=0x%08X r10=0x%08X lr=0x%08X\n",
-                  nid, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5],
-                  (uint32_t)ctx->gpr[6], (uint32_t)ctx->gpr[7], (uint32_t)ctx->gpr[8],
-                  (uint32_t)ctx->gpr[9], (uint32_t)ctx->gpr[10], (uint32_t)ctx->lr);
-      } }
-
-    /* sys_process_exit (abort path): dump the guest back-chain so we see WHO aborted.
-     * Always-on for a NONZERO exit code (error/abort) -- the rare loader-thread
-     * abort is usually a race that will not reproduce on demand, so capture it
-     * whenever it fires. Clean code=0 exits (normal shutdown) stay quiet;
-     * PS3_EXIT_CHAIN=1 dumps those too. */
-    if (nid == 0xE6F2C1E7u && ((uint32_t)ctx->gpr[3] != 0 || getenv("PS3_EXIT_CHAIN"))) {
+__attribute__((noinline, cold))
+static void ps3_hle_exit_chain(ppu_context* ctx)
+{
         uint32_t sp = (uint32_t)ctx->gpr[1];
         fprintf(stderr, "[exit-chain] code=0x%X lr=0x%08X sp=0x%08X\n", (uint32_t)ctx->gpr[3], (uint32_t)ctx->lr, sp);
         /* Scan the guest stack for words in the lifted code range — saved return
@@ -348,31 +266,13 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
           for(int i=0;i<fr;i++) p+=snprintf(line+p,sizeof(line)-p," %llX",(unsigned long long)((char*)bt[i]-mb));
           fprintf(stderr,"%s\n",line); }
 #endif
-    }
-    /* PPC64 ELFv1 cross-module ABI: the caller restores its TOC right after the
-     * call with `ld r2, 0x28(r1)`, expecting the import stub to have saved the
-     * caller's r2 into that slot. The real .lib.stub trampoline did this; the
-     * lifted --hle-stubs body (ps3_hle_call) doesn't, so without this every
-     * import call leaves the caller with a garbage r2 -> all later TOC-relative
-     * loads (the C++ ctor list, globals, ...) read garbage -> boot corruption. */
-    /* FLOW_NOSPILL: with the lifted code using a constant main TOC (--main-toc/TOCFIX),
-     * the caller no longer reads [r1+0x28] to restore r2, so this ABI TOC-spill is
-     * unnecessary — and in the frameless-cascade it can clobber a caller frame slot
-     * (e.g. the deserializer's this-pointer). Skip it to test that theory. */
-    { static int _ns=-1; if(_ns<0)_ns=getenv("FLOW_NOSPILL")?1:0;
-      if(!_ns) vm_write64(ctx->gpr[1] + 0x28, ctx->gpr[2]); }
+}
 
-    /* Real libsre (loaded PRX) takes priority over the HLE stub -- EXCEPT for NIDs
-     * listed in YDKJ_FORCE_HLE (comma-separated hex). Some LLE entry points fail
-     * against our partially-modelled SPURS state and the CALLER ASSERTS on it:
-     * YDKJ's CRI calls _cellSpursEventFlagInitialize (0x5EF96465), libsre returns
-     * 0x80410910 (CELL_SPURS_TASK_ERROR_STAT), and CRI's own
-     * "CellSpursTaskset.cc:423: ret == CELL_OK -- assertion failed" kills its
-     * taskset init => the movie decode task is never created. Forcing the HLE
-     * (which succeeds) lets the caller proceed. */
+__attribute__((noinline, cold))
+static void ps3_hle_prx_call(uint32_t nid, ppu_context* ctx, uint32_t opd, int* handled)
+{
+    *handled = 1;
     {
-        uint32_t opd = prx_resolve_export(nid);
-        if (opd) {
             static const char* s_force = (const char*)1;
             if (s_force == (const char*)1) s_force = getenv("YDKJ_FORCE_HLE");
             if (s_force && *s_force) {
@@ -657,40 +557,13 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
                     flow_spurs_kernel_spawn_postinit();
             }
             return;
-        }
     }
+    *handled = 0;
+}
 
-    const HleSlot* slot = hle_slot_find(nid);
-    if (slot->ctx_i >= 0) {
-        const uint32_t i = (uint32_t)slot->ctx_i;
-            ps3_msf("hle:%s", g_ctx[i].name);
-            /* Record the name here too. This loop dispatches every
-             * ps3_hle_register_ctx handler -- which is the whole sysPrxForUser
-             * and CRT surface: spinlocks, lwmutex, thread and fs ops -- and it
-             * returned without touching g_last_hle_name or the in-flight slot.
-             * So for a title wedged anywhere in that surface the watchdog named
-             * whichever TABLE handler ran last instead, with total confidence.
-             *
-             * Guitar Hero III wedges in sys_spinlock_unlock and was reported as
-             * "cellPadInit", which for a game that needs a guitar controller is
-             * a very convincing wrong answer to chase. */
-            g_last_hle_name = g_ctx[i].name;
-            { unsigned t = (unsigned)ctx->thread_id;
-              if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = g_ctx[i].name; }
-            const uint32_t pad_port=(uint32_t)ctx->gpr[3], pad_address=(uint32_t)ctx->gpr[4];
-            g_ctx[i].fn(ctx);
-            extern uint8_t* vm_base;
-            ppu_pad_trace(g_ctx[i].name,ctx->thread_id,(uint32_t)ctx->lr,pad_port,pad_address,ctx->gpr[3],vm_base,ctx->gpr[2],ctx->gpr[30]);
-            { unsigned t = (unsigned)ctx->thread_id;
-              if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
-            return;
-        }
-
-    ps3_nid_entry* e = (slot->tab_i >= 0 && g_hle_inited) ? &g_hle_nids.entries[slot->tab_i] : nullptr;
-    if (!e || !e->handler) {
-        /* Recorded before the diagnostic paths below, several of which return
-         * early. An import moving between resolved and unresolved is exactly the
-         * kind of change the gate exists to catch. */
+__attribute__((noinline, cold))
+static void ps3_hle_handle_unresolved(uint32_t nid, ppu_context* ctx)
+{
         ps3_msf("hle:unresolved:0x%08X", nid);
         /* YDKJ_TUNERFIX: sysPrxForUser 0xE0998DBF is the profiler-presence query called
          * by libsre _cellSpursIsLaunchedFromTuner (0x3000D318). On a normal (non-tuner)
@@ -754,6 +627,152 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
           } } }
         ctx->gpr[3] = 0;   /* CELL_OK-ish so the game keeps going */
         return;
+}
+
+extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+{
+    /* HLE_BT_EVERY=<n>: dump the calling thread's guest stack every nth HLE
+     * call it makes. WAITBT_EVERY only samples threads that are blocking on an
+     * event queue, which misses a thread that stops looping while it is BUSY --
+     * and "the title ran for a while and then quietly stopped advancing" is
+     * exactly that shape. Every guest frame goes through HLE calls, so the last
+     * dump in the log names the frame the loop was in when it stopped. */
+    { static int every = -1;
+      if (every < 0) { const char* e = getenv("HLE_BT_EVERY"); every = e ? atoi(e) : 0; }
+      if (every > 0 && ctx) ps3_hle_bt_every_dump(nid, ctx, every); }
+
+    /* Preserve the caller TOC (r2) across the HLE call. ELFv1 makes r2 caller-saved
+     * across a cross-module call: the glink stub does `std r2,40(r1)` before jumping and
+     * the caller does `ld r2,40(r1)` after. Our HLE import stubs (`ps3_hle_call(nid);
+     * return;`) skip that, AND some handlers (cellSpurs* -> 0xAA6269A8 etc.) dispatch
+     * into lifted libsre_ns code that returns with r2 = libsre's TOC (0x30039AB0) AND
+     * clobbers the caller's reserved TOC slot at 0x28(r1) to 0. The caller's post-call
+     * `ld r2,0x28(r1)` then loads 0 -> r2=0 -> every later TOC-relative load reads a null
+     * base (e.g. func_002B03AC's `*(r2-0x4B34)` FMOD list head -> null -> infinite walk
+     * -> no draws). Snapshot the caller r2+sp now and restore BOTH the live r2 and the
+     * ABI slot on every exit path (offset 40 = 0x28 is the reserved TOC doubleword). */
+    struct _TocGuard { ppu_context* c; uint64_t toc, sp;
+        ~_TocGuard(){ c->gpr[2] = toc; vm_write64(sp + 0x28, toc);
+                      unsigned t = (unsigned)c->thread_id;
+                      if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
+    } _tg{ ctx, ctx->gpr[2], ctx->gpr[1] };
+    /* Deliver any pending vblank/flip tick on THIS (guest) thread, serialized with
+     * guest execution -- the vblank ticker only marks ticks pending; the handlers
+     * run here so guest code never executes concurrently on the ticker thread. */
+    if (ppu_gcm_pump) ppu_gcm_pump();
+
+    /* YDKJ_TUNERFIX (at the top so it wins over any registered handler): the
+     * profiler-presence query sysPrxForUser 0xE0998DBF, called by libsre
+     * _cellSpursIsLaunchedFromTuner (0x3000D318), must return 0x8001112E ("profiler not
+     * loaded") on a normal run. Anything else trips the usertrace.c:123 assert AND makes
+     * the fn report "launched from tuner", so the caller runs tuner/trace setup that fails
+     * with CELL_SPURS_CORE_ERROR_STAT -> the SPURS task workload never attaches. */
+    if (nid == 0xE0998DBFu && getenv("YDKJ_TUNERFIX")) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001112E;
+        static int _tn = 0; if (_tn++ < 3)
+            fprintf(stderr, "[TUNERFIX] sysPrxForUser 0xE0998DBF -> 0x8001112E (profiler not loaded)\n");
+        return;
+    }
+    /* Guest-PC breadcrumb for the sampling profiler (see lv2_syscall). */
+    if (g_ppu_thread_probe) ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    g_last_hle_nid = nid;
+    /* Stamp the NAME here too, not only where a handler is found below.
+     *
+     * These are read as a pair -- the watchdog prints "last HLE call = <nid>
+     * (<name>)" -- but they were written at different points: the nid on every
+     * dispatch, the name only when a handler resolved. So an UNIMPLEMENTED nid
+     * advanced the number and left the previous implemented call's name behind,
+     * and the pair printed as one confident fact.
+     *
+     * Guitar Hero III wedges on sys_spinlock_unlock (0x5267CB35) and the
+     * watchdog reported it as "cellPadInit" -- which for a game that needs a
+     * guitar controller is an extremely convincing wrong answer. Placeholder
+     * now, overwritten with the real name once the handler is known. */
+    g_last_hle_name = "(unimplemented)";
+
+    /* Boot trace: log the first N HLE calls (PS3_HLE_TRACE=N). Invaluable for
+     * new-SDK bring-up (e.g. PSL1GHT) where the failure is "nothing happens". */
+    static int s_trace = -2;
+    if (s_trace == -2) { const char* e = getenv("PS3_HLE_TRACE"); s_trace = e ? atoi(e) : 0; }
+    if (s_trace > 0) {
+        s_trace--;
+        fprintf(stderr, "[HLETRACE] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X lr=0x%08X\n",
+                nid, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4],
+                (uint32_t)ctx->gpr[5], (uint32_t)ctx->lr);
+    }
+    /* PS3_HLE_ARGS=<nid-hex>: dump the full PPC64 argument register set (r3-r10)
+     * for one import. PS3_HLE_TRACE only shows r3-r5, which is not enough to tell
+     * a MISDECLARED HLE prototype from a guest passing bad values -- the two look
+     * identical from the callee side, and getting it wrong silently shifts every
+     * argument after the mistake. */
+    { static long s_ha = -1;
+      if (s_ha < 0) { const char* e = getenv("PS3_HLE_ARGS");
+                      s_ha = e ? (long)strtoul(e, 0, 16) : 0; }
+      if (s_ha && nid == (uint32_t)s_ha) {
+        static int _n = 0;
+        if (_n++ < 6)
+          fprintf(stderr, "[hle-args] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X "
+                          "r7=0x%08X r8=0x%08X r9=0x%08X r10=0x%08X lr=0x%08X\n",
+                  nid, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5],
+                  (uint32_t)ctx->gpr[6], (uint32_t)ctx->gpr[7], (uint32_t)ctx->gpr[8],
+                  (uint32_t)ctx->gpr[9], (uint32_t)ctx->gpr[10], (uint32_t)ctx->lr);
+      } }
+
+    /* sys_process_exit (abort path): dump the guest back-chain so we see WHO aborted.
+     * Always-on for a NONZERO exit code (error/abort) -- the rare loader-thread
+     * abort is usually a race that will not reproduce on demand, so capture it
+     * whenever it fires. Clean code=0 exits (normal shutdown) stay quiet;
+     * PS3_EXIT_CHAIN=1 dumps those too. */
+    if (nid == 0xE6F2C1E7u && ((uint32_t)ctx->gpr[3] != 0 || getenv("PS3_EXIT_CHAIN")))
+        ps3_hle_exit_chain(ctx);
+    /* Real libsre (loaded PRX) takes priority over the HLE stub -- EXCEPT for NIDs
+     * listed in YDKJ_FORCE_HLE (comma-separated hex). Some LLE entry points fail
+     * against our partially-modelled SPURS state and the CALLER ASSERTS on it:
+     * YDKJ's CRI calls _cellSpursEventFlagInitialize (0x5EF96465), libsre returns
+     * 0x80410910 (CELL_SPURS_TASK_ERROR_STAT), and CRI's own
+     * "CellSpursTaskset.cc:423: ret == CELL_OK -- assertion failed" kills its
+     * taskset init => the movie decode task is never created. Forcing the HLE
+     * (which succeeds) lets the caller proceed. */
+    {
+        uint32_t opd = prx_resolve_export(nid);
+        if (opd) {
+            int handled = 0;
+            ps3_hle_prx_call(nid, ctx, opd, &handled);
+            if (handled) return;
+        }
+    }
+
+    const HleSlot* slot = hle_slot_find(nid);
+    if (slot->ctx_i >= 0) {
+        const uint32_t i = (uint32_t)slot->ctx_i;
+            ps3_msf("hle:%s", g_ctx[i].name);
+            /* Record the name here too. This loop dispatches every
+             * ps3_hle_register_ctx handler -- which is the whole sysPrxForUser
+             * and CRT surface: spinlocks, lwmutex, thread and fs ops -- and it
+             * returned without touching g_last_hle_name or the in-flight slot.
+             * So for a title wedged anywhere in that surface the watchdog named
+             * whichever TABLE handler ran last instead, with total confidence.
+             *
+             * Guitar Hero III wedges in sys_spinlock_unlock and was reported as
+             * "cellPadInit", which for a game that needs a guitar controller is
+             * a very convincing wrong answer to chase. */
+            g_last_hle_name = g_ctx[i].name;
+            { unsigned t = (unsigned)ctx->thread_id;
+              if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = g_ctx[i].name; }
+            const uint32_t pad_port=(uint32_t)ctx->gpr[3], pad_address=(uint32_t)ctx->gpr[4];
+            g_ctx[i].fn(ctx);
+            extern uint8_t* vm_base;
+            ppu_pad_trace(g_ctx[i].name,ctx->thread_id,(uint32_t)ctx->lr,pad_port,pad_address,ctx->gpr[3],vm_base,ctx->gpr[2],ctx->gpr[30]);
+            { unsigned t = (unsigned)ctx->thread_id;
+              if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
+            return;
+        }
+        }
+
+    ps3_nid_entry* e = (slot->tab_i >= 0 && g_hle_inited) ? &g_hle_nids.entries[slot->tab_i] : nullptr;
+    if (!e || !e->handler) {
+        ps3_hle_handle_unresolved(nid, ctx);
+        return;
     }
     g_last_hle_name = e->name;
     ps3_msf("hle:%s", e->name);
@@ -793,6 +812,7 @@ extern "C" void ppu_hle_register_all(void) {}
 extern "C" void ppu_hle_init(void)
 {
     ppu_hle_register_all();
+    ppu_thread_probe_init();
 
     /* The generated registration unit is per-game and easy to leave out: the
      * weak stub above means a build without it links and starts, then fails

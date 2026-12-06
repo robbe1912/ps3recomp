@@ -3248,126 +3248,11 @@ extern "C" void ppu_unlifted_stub(uint64_t addr, ppu_context* ctx)
 /* The real lv2 syscall table (runtime/syscalls/lv2_register.c). */
 extern "C" int lv2_try_syscall(ppu_context* ctx);
 
-/* lv2 syscall dispatch: r11 = syscall number, args in r3.. (PPC ABI).
- * A few syscalls the CRT needs at boot are handled inline (boot-tuned); the
- * rest are dispatched to the real lv2 table, and only genuinely-unregistered
- * numbers fall through to the return-CELL_OK stub. */
-extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
-/* In-flight lv2 syscall per guest thread; 0 = not in a syscall. See the guard
- * in lv2_syscall() below. */
-#define PS3_SC_INFLIGHT_MAX 64
-extern "C" uint32_t g_sc_inflight[PS3_SC_INFLIGHT_MAX] = { 0 };
-
-extern "C" void lv2_syscall(ppu_context* ctx)
+__attribute__((noinline, cold))
+static void lv2_syscall_tty_write(ppu_context* ctx)
 {
-    /* One-shot: PPU_GUARD_EA=<hex> arms the page guard on that address without
-     * waiting for a store watch to fire. Armed here because lv2_syscall runs
-     * early and unconditionally; used to measure how far a guest block clear
-     * actually runs by guarding the page past its expected end. */
-    { static int _ge = 0;
-      if (!_ge) { _ge = 1;
-          const char* e = getenv("PPU_GUARD_EA");
-          if (e && *e) ppu_guard_page((uint32_t)strtoul(e, 0, 16)); } }
-    uint64_t num = ctx->gpr[11];
-    /* Milestone: which lv2 calls this title makes, in first-occurrence order.
-     * Formatting the key each time is noise next to the profiler stamp below,
-     * which resolves a host return address to a guest function. */
-    ps3_msf("sys:%u", (unsigned)num);
-
-    /* Which lv2 syscall each guest thread is currently INSIDE, by thread_id.
-     * A thread blocked in a syscall shows no in-flight HLE (syscalls do not go
-     * through ps3_hle_call) and a stale CTR, so without this a wedged thread is
-     * just "somewhere in ntdll". Cleared on every exit path by the guard. */
-    struct _ScGuard {
-        ppu_context* c;
-        ~_ScGuard() { unsigned t = (unsigned)c->thread_id;
-                      if (t < PS3_SC_INFLIGHT_MAX) g_sc_inflight[t] = 0; }
-    } _sg{ ctx };
-    { unsigned t = (unsigned)ctx->thread_id;
-      if (t < PS3_SC_INFLIGHT_MAX) g_sc_inflight[t] = (uint32_t)num; }
-    /* Guest-PC breadcrumb for the sampling profiler: record the syscall
-     * callsite (lr) in the runtime-side thread info. cia itself is the thread
-     * entry OPD (load-bearing for the entry trampoline) -- do not touch it. */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
-    /* PS3_SCTRACE_TID: trace every lv2 syscall made by the loader/worker thread
-     * (tid=1) so we can see what it does AFTER receiving its q=1 event and why
-     * it never registers handlers / loads assets. */
-    { static int64_t ws=-2; if(ws==-2){ws=getenv("PS3_SCTRACE_TID")?1:0;}
-      if(ws && ctx->thread_id==1){ static int _n=0; if(_n++<60)
-        fprintf(stderr,"[WORKERSC tid1 #%d] syscall %llu r3=%08X r4=%08X r5=%08X r6=%08X\n",
-          _n,(unsigned long long)num,(uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]); } }
-    /* One-shot: resolve the guest function that makes the flag=100 spin syscall
-     * (num=141 r3=0x64), so we can inspect its lifted arg setup (is mode=garbage a
-     * lift bug or a real uninit-object field?). */
-    if (num==141 && (uint32_t)ctx->gpr[3]==0x64) { static int _s=0; if(_s++<3){
-        void* ra=__builtin_return_address(0); char* mb=(char*)GetModuleHandleA(0);
-        uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
-        for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
-        fprintf(stderr,"[sc-caller] flag=100 syscall from func_%08X+0x%llX (r5/mode=0x%08X r7/timeout=0x%08X lr=0x%08X)\n",
-                bg,(unsigned long long)(tgt-bh),(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[7],(uint32_t)ctx->lr); } }
-    /* Trace the port_send(port=1) sender (the cri kick): who sends it + the data
-     * (data=0 seen -> is the decode-job payload null? a real uninit field?). */
-    if (num==138 && (uint32_t)ctx->gpr[3]==1) { static int _s=0; if(_s++<4){
-        void* ra=__builtin_return_address(0); char* mb=(char*)GetModuleHandleA(0);
-        uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
-        for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
-        fprintf(stderr,"[sc-caller] port_send(port=1) from func_%08X+0x%llX data=0x%08X/0x%08X/0x%08X\n",
-                bg,(unsigned long long)(tgt-bh),(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]); } }
-    switch (num) {
-    case 352: {   /* sys_memory_get_user_memory_size(sys_memory_info_t* info)
-                   * info = { u32 total_user_memory; u32 available_user_memory } */
-        uint32_t info = (uint32_t)ctx->gpr[3];
-        if (info) { vm_write32(info + 0, 0x10000000u);   /* 256 MB total */
-                    vm_write32(info + 4, 0x0C000000u); } /* 192 MB available */
-        ctx->gpr[3] = 0;
-        return;
-    }
-    case 330: {   /* sys_mmapper_allocate_address(u64 size, u64 flags,
-                   * u64 alignment, u32* alloc_addr) -> reserve guest VA range */
-        static uint32_t s_next_va = 0x11000000u;   /* just past the loaded image */
-        uint32_t size  = (uint32_t)ctx->gpr[3];
-        uint32_t align = (uint32_t)ctx->gpr[5];
-        uint32_t out   = (uint32_t)ctx->gpr[6];
-        if (align < 0x100000u) align = 0x100000u;   /* 1 MB min */
-        s_next_va = (s_next_va + align - 1) & ~(align - 1);
-        uint32_t va = s_next_va;
-        s_next_va += (size + 0xFFFFFu) & ~0xFFFFFu;
-        if (out) vm_write32(out, va);
-        ctx->gpr[3] = 0;
-        return;
-    }
-    case 337: {   /* sys_mmapper_search_and_map(u32 start_addr, u32 mem_id,
-                   * u64 flags, u32* alloc_addr). Flat VM: just hand out
-                   * non-overlapping VAs inside the reserved region, sized from
-                   * the allocate_memory bookkeeping (PSL1GHT maps its heap
-                   * blocks this way; the old stub returned OK without writing
-                   * alloc_addr -> the guest used a garbage pointer). */
-        extern uint32_t ps3_mmapper_block_size(uint32_t mem_id);
-        uint32_t start  = (uint32_t)ctx->gpr[3];
-        uint32_t mem_id = (uint32_t)ctx->gpr[4];
-        uint32_t outp   = (uint32_t)ctx->gpr[6];
-        static uint32_t s_map_next = 0;
-        if (!s_map_next) s_map_next = start ? start : 0x11000000u;
-        uint32_t size = ps3_mmapper_block_size(mem_id);
-        if (!size) size = 0x100000u;
-        uint32_t va = s_map_next;
-        s_map_next = (s_map_next + size + 0xFFFFFu) & ~0xFFFFFu;
-        /* MAP the block, don't just name it. This handed back an address into
-         * MEM_RESERVE, so the page only ever came into existence if the PPU
-         * happened to touch it first (the boot harness commits on fault; a
-         * port with its own main() does not even do that). An SPU-written
-         * output buffer is the case that breaks: the SPU is the FIRST writer,
-         * its DMA guard sees an uncommitted EA and skips the transfer, and the
-         * job's results are silently dropped. */
-        vm_commit(va, size);
-        if (outp) vm_write32(outp, va);
-        ctx->gpr[3] = 0;
-        return;
-    }
-    case 988:     /* sys_tty_write — canonical LV2 number (psdevwiki); some CRTs
-                   * use this instead of 403. Same ABI. */
-    case 403: {   /* sys_tty_write(s32 ch, cptr buf, u32 len, ptr pwritelen) */
         uint32_t ch   = (uint32_t)ctx->gpr[3];
+        (void)ch;
         uint32_t buf  = (uint32_t)ctx->gpr[4];
         uint32_t len  = (uint32_t)ctx->gpr[5];
         uint32_t pwl  = (uint32_t)ctx->gpr[6];
@@ -3489,7 +3374,130 @@ extern "C" void lv2_syscall(ppu_context* ctx)
         if (pwl) vm_write32(pwl, len);
         ctx->gpr[3] = 0;
         return;
+}
+
+/* lv2 syscall dispatch: r11 = syscall number, args in r3.. (PPC ABI).
+ * A few syscalls the CRT needs at boot are handled inline (boot-tuned); the
+ * rest are dispatched to the real lv2 table, and only genuinely-unregistered
+ * numbers fall through to the return-CELL_OK stub. */
+extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
+extern "C" int g_ppu_thread_probe;
+/* In-flight lv2 syscall per guest thread; 0 = not in a syscall. See the guard
+ * in lv2_syscall() below. */
+#define PS3_SC_INFLIGHT_MAX 64
+extern "C" uint32_t g_sc_inflight[PS3_SC_INFLIGHT_MAX] = { 0 };
+
+extern "C" void lv2_syscall(ppu_context* ctx)
+{
+    /* One-shot: PPU_GUARD_EA=<hex> arms the page guard on that address without
+     * waiting for a store watch to fire. Armed here because lv2_syscall runs
+     * early and unconditionally; used to measure how far a guest block clear
+     * actually runs by guarding the page past its expected end. */
+    { static int _ge = 0;
+      if (!_ge) { _ge = 1;
+          const char* e = getenv("PPU_GUARD_EA");
+          if (e && *e) ppu_guard_page((uint32_t)strtoul(e, 0, 16)); } }
+    uint64_t num = ctx->gpr[11];
+    /* Milestone: which lv2 calls this title makes, in first-occurrence order.
+     * Formatting the key each time is noise next to the profiler stamp below,
+     * which resolves a host return address to a guest function. */
+    ps3_msf("sys:%u", (unsigned)num);
+
+    /* Which lv2 syscall each guest thread is currently INSIDE, by thread_id.
+     * A thread blocked in a syscall shows no in-flight HLE (syscalls do not go
+     * through ps3_hle_call) and a stale CTR, so without this a wedged thread is
+     * just "somewhere in ntdll". Cleared on every exit path by the guard. */
+    struct _ScGuard {
+        ppu_context* c;
+        ~_ScGuard() { unsigned t = (unsigned)c->thread_id;
+                      if (t < PS3_SC_INFLIGHT_MAX) g_sc_inflight[t] = 0; }
+    } _sg{ ctx };
+    { unsigned t = (unsigned)ctx->thread_id;
+      if (t < PS3_SC_INFLIGHT_MAX) g_sc_inflight[t] = (uint32_t)num; }
+    /* Guest-PC breadcrumb for the sampling profiler: record the syscall
+     * callsite (lr) in the runtime-side thread info. cia itself is the thread
+     * entry OPD (load-bearing for the entry trampoline) -- do not touch it. */
+    if (g_ppu_thread_probe) ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    /* PS3_SCTRACE_TID: trace every lv2 syscall made by the loader/worker thread
+     * (tid=1) so we can see what it does AFTER receiving its q=1 event and why
+     * it never registers handlers / loads assets. */
+    { static int64_t ws=-2; if(ws==-2){ws=getenv("PS3_SCTRACE_TID")?1:0;}
+      if(ws && ctx->thread_id==1){ static int _n=0; if(_n++<60)
+        fprintf(stderr,"[WORKERSC tid1 #%d] syscall %llu r3=%08X r4=%08X r5=%08X r6=%08X\n",
+          _n,(unsigned long long)num,(uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]); } }
+    /* One-shot: resolve the guest function that makes the flag=100 spin syscall
+     * (num=141 r3=0x64), so we can inspect its lifted arg setup (is mode=garbage a
+     * lift bug or a real uninit-object field?). */
+    if (num==141 && (uint32_t)ctx->gpr[3]==0x64) { static int _s=0; if(_s++<3){
+        void* ra=__builtin_return_address(0); char* mb=(char*)GetModuleHandleA(0);
+        uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
+        for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
+        fprintf(stderr,"[sc-caller] flag=100 syscall from func_%08X+0x%llX (r5/mode=0x%08X r7/timeout=0x%08X lr=0x%08X)\n",
+                bg,(unsigned long long)(tgt-bh),(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[7],(uint32_t)ctx->lr); } }
+    /* Trace the port_send(port=1) sender (the cri kick): who sends it + the data
+     * (data=0 seen -> is the decode-job payload null? a real uninit field?). */
+    if (num==138 && (uint32_t)ctx->gpr[3]==1) { static int _s=0; if(_s++<4){
+        void* ra=__builtin_return_address(0); char* mb=(char*)GetModuleHandleA(0);
+        uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
+        for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
+        fprintf(stderr,"[sc-caller] port_send(port=1) from func_%08X+0x%llX data=0x%08X/0x%08X/0x%08X\n",
+                bg,(unsigned long long)(tgt-bh),(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]); } }
+    switch (num) {
+    case 352: {   /* sys_memory_get_user_memory_size(sys_memory_info_t* info)
+                   * info = { u32 total_user_memory; u32 available_user_memory } */
+        uint32_t info = (uint32_t)ctx->gpr[3];
+        if (info) { vm_write32(info + 0, 0x10000000u);   /* 256 MB total */
+                    vm_write32(info + 4, 0x0C000000u); } /* 192 MB available */
+        ctx->gpr[3] = 0;
+        return;
     }
+    case 330: {   /* sys_mmapper_allocate_address(u64 size, u64 flags,
+                   * u64 alignment, u32* alloc_addr) -> reserve guest VA range */
+        static uint32_t s_next_va = 0x11000000u;   /* just past the loaded image */
+        uint32_t size  = (uint32_t)ctx->gpr[3];
+        uint32_t align = (uint32_t)ctx->gpr[5];
+        uint32_t out   = (uint32_t)ctx->gpr[6];
+        if (align < 0x100000u) align = 0x100000u;   /* 1 MB min */
+        s_next_va = (s_next_va + align - 1) & ~(align - 1);
+        uint32_t va = s_next_va;
+        s_next_va += (size + 0xFFFFFu) & ~0xFFFFFu;
+        if (out) vm_write32(out, va);
+        ctx->gpr[3] = 0;
+        return;
+    }
+    case 337: {   /* sys_mmapper_search_and_map(u32 start_addr, u32 mem_id,
+                   * u64 flags, u32* alloc_addr). Flat VM: just hand out
+                   * non-overlapping VAs inside the reserved region, sized from
+                   * the allocate_memory bookkeeping (PSL1GHT maps its heap
+                   * blocks this way; the old stub returned OK without writing
+                   * alloc_addr -> the guest used a garbage pointer). */
+        extern uint32_t ps3_mmapper_block_size(uint32_t mem_id);
+        uint32_t start  = (uint32_t)ctx->gpr[3];
+        uint32_t mem_id = (uint32_t)ctx->gpr[4];
+        uint32_t outp   = (uint32_t)ctx->gpr[6];
+        static uint32_t s_map_next = 0;
+        if (!s_map_next) s_map_next = start ? start : 0x11000000u;
+        uint32_t size = ps3_mmapper_block_size(mem_id);
+        if (!size) size = 0x100000u;
+        uint32_t va = s_map_next;
+        s_map_next = (s_map_next + size + 0xFFFFFu) & ~0xFFFFFu;
+        /* MAP the block, don't just name it. This handed back an address into
+         * MEM_RESERVE, so the page only ever came into existence if the PPU
+         * happened to touch it first (the boot harness commits on fault; a
+         * port with its own main() does not even do that). An SPU-written
+         * output buffer is the case that breaks: the SPU is the FIRST writer,
+         * its DMA guard sees an uncommitted EA and skips the transfer, and the
+         * job's results are silently dropped. */
+        vm_commit(va, size);
+        if (outp) vm_write32(outp, va);
+        ctx->gpr[3] = 0;
+        return;
+    }
+    case 988:     /* sys_tty_write — canonical LV2 number (psdevwiki); some CRTs
+                   * use this instead of 403. Same ABI. */
+    case 403:     /* sys_tty_write(s32 ch, cptr buf, u32 len, ptr pwritelen) */
+        lv2_syscall_tty_write(ctx);
+        return;
     default: {
         /* Consult the real lv2 syscall table (semaphore / mutex / cond /
          * rwlock / event / timer / memory / vm / fs / spu). Initialised by
