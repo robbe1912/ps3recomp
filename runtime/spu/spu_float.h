@@ -10,7 +10,13 @@
 #endif
 
 static inline unsigned spu_sf_top(uint64_t m) {
-#ifdef _MSC_VER
+#if defined(__clang__) || defined(__GNUC__)
+    return 63u-(unsigned)__builtin_clzll(m);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long index;
+    _BitScanReverse64(&index, m);
+    return (unsigned)index;
+#elif defined(_MSC_VER)
     unsigned long index;
     uint32_t high=(uint32_t)(m >> 32);
     _BitScanReverse(&index, high ? high : (uint32_t)m);
@@ -78,10 +84,18 @@ static inline uint32_t spu_sf_madd(uint32_t a,uint32_t b,uint32_t c,uint32_t neg
                       spu_sf_mantissa(c),(int)((c>>23)&255)-150,c & UINT32_C(0x80000000));
 }
 
-/* FI packed base/step equation (ISA p.219), in exact units of 2^-32. */
+/* FI packed base/step equation (ISA p.219), in exact units of 2^-32.
+ * (2^13 | base) * 2^19 - step * y lies in (2^32 - 2^29, 2^33), so its leading
+ * bit is bit 32 when b19 >= sy and bit 31 otherwise. */
 static inline uint32_t spu_sf_interpolate(uint32_t a,uint32_t b) {
-    uint64_t base=(uint64_t)(UINT32_C(0x800000)+(b & UINT32_C(0x7ffc00))) << 9;
-    uint64_t correction=(uint64_t)(b & UINT32_C(0x3ff))*(a & UINT32_C(0x7ffff));
-    return spu_sf_pack(base-correction,(int)((b>>23)&255)-159,b & UINT32_C(0x80000000));
+    uint32_t exp=(b>>23)&255u;
+    uint32_t b19=(b & UINT32_C(0x7ffc00)) << 9;
+    uint32_t sy=(b & UINT32_C(0x3ff))*(a & UINT32_C(0x7ffff));
+    uint32_t small=b19 < sy;
+    uint32_t d=b19-sy;
+    uint32_t e2=exp-small;
+    if (!exp || !e2) return 0;
+    uint32_t frac=(small ? (d >> 8) : (d >> 9)) & UINT32_C(0x7fffff);
+    return (b & UINT32_C(0x80000000)) | (e2 << 23) | frac;
 }
 #endif

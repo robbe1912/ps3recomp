@@ -3,7 +3,11 @@
 #ifndef PS3RECOMP_SPU_FLOAT_SIMD_H
 #define PS3RECOMP_SPU_FLOAT_SIMD_H
 #include <stdint.h>
-#if defined(_MSC_VER)
+#if !defined(__cplusplus) && (defined(__clang__) || defined(__GNUC__)) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define SPU_SF_TLS _Thread_local
+#elif defined(__clang__) || defined(__GNUC__)
+#define SPU_SF_TLS __thread
+#elif defined(_MSC_VER)
 #define SPU_SF_TLS __declspec(thread)
 #else
 #define SPU_SF_TLS __thread
@@ -93,26 +97,21 @@ static inline int spu_sf_simd_binary(uint32_t *out,const uint32_t *a,
 typedef union { uint32_t u[4]; __m128i v; } spu_sf_vec4;
 /* The tables of the probe are volatile: the compiler executes the probe for
  * every call and does not move a probe operation out of its branch.
- * Lanes of the input: 2^30, -2^30, 1.5*2^-126, 0. */
+ * Step A (addps): RTZ on both signs (lanes 0 and 1) and FTZ on an exact
+ * subnormal result (lane 2), with no denormal operands so an unheld caller with
+ * FTZ=0 does not get its denormal sticky flag raised.
+ * Step B (mulps): DAZ on denormal operands (all lanes). */
 static const volatile spu_sf_vec4 spu_sf_probe_input = { { 0x4e800000u, 0xce800000u, 0x00c00000u, 0x00000000u } };
-/* Step A adds this. Lanes 0 and 1: half an ulp of 2^30 and more, and the
- * negative of it. The sums stay at the input only with rounding toward zero.
- * Lane 2: -2^-126. The sum is the tiny 2^-127: zero only with FTZ. */
 static const volatile spu_sf_vec4 spu_sf_probe_add = { { 0x42800001u, 0xc2800001u, 0x80800000u, 0x00000000u } };
 static const volatile spu_sf_vec4 spu_sf_probe_sum = { { 0x4e800000u, 0xce800000u, 0x00000000u, 0x00000000u } };
-/* Step B multiplies by this. The product is all +0 only with DAZ. Without DAZ a
- * denormal operand also raises the denormal flag, so step B comes after the
- * branch of step A. Lanes: the smallest denormal, its negative, the smallest
- * denormal, 1. */
 static const volatile spu_sf_vec4 spu_sf_probe_mul = { { 0x00000001u, 0x80000001u, 0x00000001u, 0x3f800000u } };
-/* 1 when the host mode is the mode of a scope. The compares are integer
- * compares: a float compare of a denormal raises the denormal flag. Call it
- * only inside a scope: step B raises the denormal flag without DAZ. */
+/* 1 when the host mode is the mode of a scope. Call it only inside a scope:
+ * step B raises the denormal flag without DAZ. */
 static __attribute__((always_inline)) inline int spu_sf_probe(void) {
-    const __m128i input = spu_sf_probe_input.v;
-    const __m128i sum = _mm_castps_si128(_mm_add_ps(_mm_castsi128_ps(input), _mm_castsi128_ps(spu_sf_probe_add.v)));
+    const __m128 input = _mm_castsi128_ps(spu_sf_probe_input.v);
+    const __m128i sum = _mm_castps_si128(_mm_add_ps(input, _mm_castsi128_ps(spu_sf_probe_add.v)));
     if (_mm_movemask_epi8(_mm_cmpeq_epi32(sum, spu_sf_probe_sum.v)) != 0xffff) return 0;
-    const __m128i product = _mm_castps_si128(_mm_mul_ps(_mm_castsi128_ps(input), _mm_castsi128_ps(spu_sf_probe_mul.v)));
+    const __m128i product = _mm_castps_si128(_mm_mul_ps(input, _mm_castsi128_ps(spu_sf_probe_mul.v)));
     return _mm_movemask_epi8(_mm_cmpeq_epi32(product, _mm_setzero_si128())) == 0xffff;
 }
 /* The operation, then "+ (+0)". Inline assembly: the compiler cannot fold a call
@@ -145,19 +144,22 @@ static __attribute__((always_inline)) inline __m128i spu_sf_fast_fnma(__m128i a,
 static __attribute__((always_inline)) inline __m128i spu_sf_fast_bad(__m128i result) {
     return _mm_cmpgt_epi32(_mm_and_si128(result, _mm_set1_epi32(0x7fffffff)), _mm_set1_epi32(0x7effffff));
 }
-/* operation: 0 add, 1 subtract, 2 multiply. Returns 1 and stores the result when
- * the fast form applies. */
+/* operation: 0 add, 1 subtract, 2 multiply. Returns 1 when all four lanes are
+ * exact in out, 0 when scope or host mode disallows the fast form, or -bad_mask
+ * (-1..-15) when valid lanes are stored in out and set bits mark lanes that
+ * need scalar SPU recomputation. */
 static __attribute__((always_inline)) inline int spu_sf_fast_binary(uint32_t *out, const uint32_t *a,
                                                                    const uint32_t *b, int operation) {
     if (!g_spu_sf_simd_scope || !spu_sf_probe()) return 0;
     __m128i av = _mm_loadu_si128((const __m128i *)a), bv = _mm_loadu_si128((const __m128i *)b);
     av = operation == 2 ? spu_sf_fast_mul(av, bv) : operation == 1 ? spu_sf_fast_sub(av, bv) : spu_sf_fast_add(av, bv);
-    if (_mm_movemask_epi8(spu_sf_fast_bad(av))) return 0;
     _mm_storeu_si128((__m128i *)out, av);
+    const int bad = _mm_movemask_ps(_mm_castsi128_ps(spu_sf_fast_bad(av)));
+    if (bad) return -bad;
     return 1;
 }
-/* (+-a*b) + (+-c) with one rounding. Returns 1 and stores the result when the
- * fast form applies. The caller admitted FMA3 (scope == 2). */
+/* (+-a*b) + (+-c) with one rounding. Same return convention as
+ * spu_sf_fast_binary. The caller admitted FMA3 (scope == 2). */
 static __attribute__((always_inline)) inline int spu_sf_fast_fused(uint32_t *out, const uint32_t *a,
                                                                   const uint32_t *b, const uint32_t *c,
                                                                   uint32_t negate_product, uint32_t negate_c) {
@@ -166,9 +168,13 @@ static __attribute__((always_inline)) inline int spu_sf_fast_fused(uint32_t *out
             cv = _mm_loadu_si128((const __m128i *)c);
     if (negate_c) cv = _mm_xor_si128(cv, _mm_set1_epi32((int)0x80000000u));
     const __m128i r = negate_product ? spu_sf_fast_fnma(av, bv, cv) : spu_sf_fast_fma(av, bv, cv);
-    if (_mm_movemask_epi8(spu_sf_fast_bad(r))) return 0;
     _mm_storeu_si128((__m128i *)out, r);
+    const int bad = _mm_movemask_ps(_mm_castsi128_ps(spu_sf_fast_bad(r)));
+    if (bad) return -bad;
     return 1;
+}
+static __attribute__((always_inline)) inline int spu_sf_in_held_spu_mode(void) {
+    return g_spu_sf_simd_scope && spu_sf_probe();
 }
 #else
 static inline int spu_sf_fast_binary(uint32_t *out, const uint32_t *a, const uint32_t *b, int operation) {
@@ -177,6 +183,9 @@ static inline int spu_sf_fast_binary(uint32_t *out, const uint32_t *a, const uin
 static inline int spu_sf_fast_fused(uint32_t *out, const uint32_t *a, const uint32_t *b, const uint32_t *c,
                                     uint32_t negate_product, uint32_t negate_c) {
     (void)out; (void)a; (void)b; (void)c; (void)negate_product; (void)negate_c; return 0;
+}
+static inline int spu_sf_in_held_spu_mode(void) {
+    return g_spu_sf_simd_scope && spu_sf_csr_is_spu(_mm_getcsr());
 }
 #endif
 #else
@@ -189,6 +198,7 @@ static inline int spu_sf_fast_fused(uint32_t *out,const uint32_t *a,const uint32
                                     const uint32_t *c,uint32_t negate_product,uint32_t negate_c) {
     (void)out;(void)a;(void)b;(void)c;(void)negate_product;(void)negate_c;return 0;
 }
+static inline int spu_sf_in_held_spu_mode(void) { return 0; }
 static inline int spu_sf_simd_binary(uint32_t *out,const uint32_t *a,
                                      const uint32_t *b,int operation) {
     (void)out;(void)a;(void)b;(void)operation;return 0;
