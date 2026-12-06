@@ -2522,32 +2522,23 @@ void spu_pm_svc_drain_done(spu_context* ctx, uint32_t return_pc)
     if (g_spu_svc_scope.ctx == ctx && g_spu_svc_scope.ret == (return_pc & SPU_LS_MASK) && ctx->host_depth == g_spu_svc_scope.depth)
         g_spu_svc_scope.ctx = NULL;
 }
-/* Is this indirect branch a compiled job's call into a registered entry, with
- * the code ranges in LS equal to the pristine text? */
+/* The instruction at an aligned local store address is a call (bisl). */
+static int pm_svc_is_call(const spu_context* ctx, uint32_t lsa)
+{
+    const uint8_t* bytes = ctx->ls + lsa;
+    uint32_t instruction = (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 |
+                           (uint32_t)bytes[2] << 8 | (uint32_t)bytes[3];
+    return (instruction & 0xffe0007fu) == 0x35200000u;
+}
+/* Is this indirect branch a call into a registered entry, from a compiled job
+ * or from the registered text, with the code ranges in LS equal to the
+ * pristine text? */
 static int pm_svc_call_ok(spu_context* ctx, uint32_t pc)
 {
     if (ctx->image_id != s_svc.image_id || ctx->host_depth <= 0) return 0;
     int entry = 0;
     for (int i = 0; i < s_svc.nentries; ++i) entry |= s_svc.entries[i] == pc;
     if (!entry || !pm_svc_ready()) return 0;
-    uint32_t ret = ctx->drain_ret_pc & SPU_LS_MASK;
-    int job_call = 0;
-    if (ret >= 4 && (ctx->gpr[0]._u32[0] & SPU_LS_MASK) == ret) {
-        uint32_t call = ret - 4;
-        for (unsigned i = 0; i < sizeof(ctx->resident_code) / sizeof(ctx->resident_code[0]); ++i) {
-            uint32_t base = ctx->resident_code[i].lsa, size = ctx->resident_code[i].size;
-            int image = ctx->resident_code[i].image_id;
-            if (!image || call < base || call - base >= size) continue;
-            if (image > 0 && size <= SPU_LS_SIZE - base && ret - base < size) {
-                const uint8_t* bytes = ctx->ls + call;
-                uint32_t instruction = (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 |
-                                       (uint32_t)bytes[2] << 8 | (uint32_t)bytes[3];
-                job_call = (instruction & 0xffe0007fu) == 0x35200000u;
-            }
-            break;
-        }
-    }
-    if (!job_call) { InterlockedIncrement(&s_svc_not_job_call); return 0; }
     for (int i = 0; i < s_svc.ncode; ++i) {
         uint32_t lo = s_svc.code[i][0], n = s_svc.code[i][1] - lo;
         if (memcmp(ctx->ls + lo, s_svc.text + (lo - s_svc.ls_base), n) != 0) {
@@ -2558,6 +2549,28 @@ static int pm_svc_call_ok(spu_context* ctx, uint32_t pc)
             return 0;
         }
     }
+    uint32_t ret = ctx->drain_ret_pc & SPU_LS_MASK;
+    int job_call = 0;
+    if (ret >= 4 && (ctx->gpr[0]._u32[0] & SPU_LS_MASK) == ret) {
+        uint32_t call = ret - 4;
+        for (unsigned i = 0; i < sizeof(ctx->resident_code) / sizeof(ctx->resident_code[0]); ++i) {
+            uint32_t base = ctx->resident_code[i].lsa, size = ctx->resident_code[i].size;
+            int image = ctx->resident_code[i].image_id;
+            if (!image || call < base || call - base >= size) continue;
+            if (image > 0 && size <= SPU_LS_SIZE - base && ret - base < size) job_call = pm_svc_is_call(ctx, call);
+            break;
+        }
+    }
+    /* A call from the registered text: a compiled service calls a second
+     * entry. Only compiled service code starts a drain at a call inside the
+     * text (the link is the drain return); it runs inside a scope. The range
+     * holds the call, and the compare above holds the range. */
+    if (!job_call) {
+        uint32_t link = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+        for (int i = 0; i < s_svc.ncode && link >= 4; ++i)
+            if (link - 4 >= s_svc.code[i][0] && link - 4 < s_svc.code[i][1]) job_call = pm_svc_is_call(ctx, link - 4);
+    }
+    if (!job_call) { InterlockedIncrement(&s_svc_not_job_call); return 0; }
     return 1;
 }
 
@@ -2619,6 +2632,16 @@ static sv_op* sv_replay(spu_context* sh, int kind, uint32_t ch)
         memcpy(sh->ls + L->run[r].lsa, L->bytes + L->run[r].off, L->run[r].n);
     return o;
 }
+/* One summary line each 5 seconds of the verifier: a short or a quiet run
+ * shows its totals too. */
+static void pm_svc_verify_report(void)
+{
+    static volatile LONG64 s_report_ns;
+    LONG64 now = (LONG64)spu_host_ns(), due = InterlockedCompareExchange64(&s_report_ns, 0, 0);
+    if (now >= due && InterlockedCompareExchange64(&s_report_ns, now + 5000000000ll, due) == due)
+        fprintf(stderr, "[pm-svc] verify ok=%ld bad=%ld incomplete=%ld overflow=%ld native=%ld\n", (long)s_svc_vok,
+                (long)s_svc_vbad, (long)s_svc_vincomplete, (long)s_svc_voverflow, (long)s_svc_native);
+}
 static void pm_svc_verify_call(spu_context* ctx, uint32_t pc)
 {
     static SPU_THREAD_LOCAL sv_log* L;
@@ -2643,9 +2666,10 @@ static void pm_svc_verify_call(spu_context* ctx, uint32_t pc)
     if ((ctx->pc & SPU_LS_MASK) != stop || g_spu_trampoline_fn ||
         (ctx->status & (SPU_STATUS_STOPPED_BY_STOP | SPU_STATUS_STOPPED_BY_HALT))) {
         InterlockedIncrement(&s_svc_vincomplete);
+        pm_svc_verify_report();
         return;
     }
-    if (L->overflow) { InterlockedIncrement(&s_svc_voverflow); return; }
+    if (L->overflow) { InterlockedIncrement(&s_svc_voverflow); pm_svc_verify_report(); return; }
     void (*saved_tf)(spu_context*) = g_spu_trampoline_fn;
     svc_scope saved_scope = g_spu_svc_scope;
     sh->ls = sls;
@@ -2671,9 +2695,7 @@ static void pm_svc_verify_call(spu_context* ctx, uint32_t pc)
     else if (InterlockedIncrement(&s_svc_vbad) <= 16)
         fprintf(stderr, "[pm-svc] VERIFY MISMATCH entry=0x%05X flags=0x%X ops=%u/%u first_reg=%d ls=0x%05X pc=0x%05X/0x%05X\n",
                 pc, bad, t_rp_i, L->nop, reg, lsd, sh->pc & SPU_LS_MASK, ctx->pc & SPU_LS_MASK);
-    if (((s_svc_vok + s_svc_vbad) & 0xFFFF) == 0)
-        fprintf(stderr, "[pm-svc] verify ok=%ld bad=%ld incomplete=%ld overflow=%ld\n", (long)s_svc_vok,
-                (long)s_svc_vbad, (long)s_svc_vincomplete, (long)s_svc_voverflow);
+    pm_svc_verify_report();
 }
 /* spu_indirect_branch: 1 = the call was run here. */
 static int pm_svc_branch(spu_context* ctx)
@@ -2683,9 +2705,17 @@ static int pm_svc_branch(spu_context* ctx)
     spu_lifted_fn fn = spu_lifted_lookup(ctx, pc);
     if (!fn) return 0;
     svc_scope saved = g_spu_svc_scope;
-    g_spu_svc_scope.ctx = ctx; g_spu_svc_scope.ret = ctx->drain_ret_pc & SPU_LS_MASK; g_spu_svc_scope.depth = ctx->host_depth;
+    /* A call from inside a native service call of this context keeps the scope
+     * of that call: it ends inside it. */
+    if (saved.ctx != ctx) {
+        g_spu_svc_scope.ctx = ctx; g_spu_svc_scope.ret = ctx->drain_ret_pc & SPU_LS_MASK; g_spu_svc_scope.depth = ctx->host_depth;
+    }
     if (!spu_native_owned_can_run(ctx, pc)) { g_spu_svc_scope = saved; return 0; }   /* IRQ, watches, observers */
-    if (s_svc_verify) { g_spu_svc_scope = saved; pm_svc_verify_call(ctx, pc); return 1; }
+    /* The verifier records one call. A registered entry that this call
+     * reaches, by the recorded interpreter or by the replay, runs compiled
+     * here as without the verifier. A nested verifier call would restart the
+     * record and nest a drain on the host stack of the lane. */
+    if (s_svc_verify && !t_rec && !t_rp) { g_spu_svc_scope = saved; pm_svc_verify_call(ctx, pc); return 1; }
     InterlockedIncrement(&s_svc_native);
     ctx->pc = pc;
     fn(ctx);

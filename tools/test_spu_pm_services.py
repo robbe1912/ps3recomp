@@ -33,11 +33,14 @@ MODES = {
     'off': (None, None), 'native': ('1', None), 'verify': ('1', '1'), 'verify-mismatch': ('1', '1'),
     'text-differs': ('1', None), 'fp-mismatch': ('1', None), 'tail-jump': ('1', None), 'short-span': ('1', None),
     'scope': ('1', None), 'wrong-call-opcode': ('1', None),
-    'gate': ('1', None), 'scoped-job': ('1', None),
+    'gate': ('1', None), 'scoped-job': ('1', None), 'nested': ('1', None), 'nested-verify': ('1', '1'),
+    'nested-tail': ('1', None), 'nested-short-code': ('1', None),
 }
 # Each mutant must make at least one mode fail.
 MUTANTS = {
-    'unchecked-call-opcode': [('job_call = (instruction & 0xffe0007fu) == 0x35200000u;', 'job_call = (instruction != 0);')],
+    'unchecked-call-opcode': [('return (instruction & 0xffe0007fu) == 0x35200000u;', 'return instruction != 0;')],
+    'nested-site-unbounded': [('if (link - 4 >= s_svc.code[i][0] && link - 4 < s_svc.code[i][1]) job_call = pm_svc_is_call(ctx, link - 4);',
+                              'if (link >= 4) job_call = pm_svc_is_call(ctx, link - 4);')],
     'no-text-compare': [('if (memcmp(ctx->ls + lo, s_svc.text + (lo - s_svc.ls_base), n) != 0) {', 'if (0) {')],
     'no-fingerprint': [('ok = h == s_svc.text_fnv;', 'ok = 1;')],
     'no-job-call-check': [('if (!job_call) { InterlockedIncrement(&s_svc_not_job_call); return 0; }', '')],
@@ -50,6 +53,7 @@ MUTANTS = {
     'service-ignores-image-scope': [('    if (image) return 0;\n    /* spu_pm_svc_can_run returns 0',
                                      '    /* spu_pm_svc_can_run returns 0')],
     'service-switch-dropped': [('if (g_spu_pm_svc_on) admission |= SPU_ADM_SVC;', 'if (0) admission |= SPU_ADM_SVC;')],
+    'verify-nested': [('if (s_svc_verify && !t_rec && !t_rp) {', 'if (s_svc_verify) {')],
 }
 
 
@@ -64,6 +68,11 @@ def lifted_header(target):
              '#define PM_JOB_TAIL ' + tr(0x35000100, 0x4004, 0x4000, 0x4008, 'job')]
     for pc, word in [(0x300, 0x21A00B03), (0x304, 0x01A00605), (0x308, 0x1C01C183), (0x30C, 0x35000000)]:
         lines.append('#define PM_SVC_%X ' % pc + tr(word, pc, 0x300, 0x310, 'service'))
+    for pc, word in [(0x300, 0x1C100107), (0x304, 0x21A00B03), (0x308, 0x1C000009), (0x30C, 0x35200380),
+                     (0x310, 0x1C01C183), (0x314, 0x1C000480), (0x318, 0x35000000)]:
+        lines.append('#define PM_NESTED_%X ' % pc + tr(word, pc, 0x300, 0x31C, 'nested_service'))
+    for pc, word in [(0x340, 0x1C004306), (0x344, 0x35000000)]:
+        lines.append('#define PM_SVC_%X ' % pc + tr(word, pc, 0x340, 0x348, 'second_service'))
     text = '\n'.join(lines) + '\n'
     (target / 'spu_pm_services_call.h').write_text(text, encoding='utf-8')
     return text
