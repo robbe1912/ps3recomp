@@ -2280,9 +2280,12 @@ static uint32_t g_fn_count = 0;
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
     uint32_t a = (uint32_t)addr;
+    uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
     /* Bounded probe: never loop past the whole table. A full table (function
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
+        if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return; }
+        if (g_addr[i] == a) { g_fn[i] = fn; return; } /* overwrite */
         i = (i + 1) & PPU_HASH_MASK;
     }
     static int warned = 0;
@@ -2298,6 +2301,7 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
  * Built lazily on first use (registration is boot-time-only). */
 static struct { void* host; uint32_t guest; } g_inv[PPU_HASH_SIZE];
 static uint32_t g_inv_n = 0;
+static uint32_t ppu_prof_resolve_host_slow(void* ra)
 {
     if (!g_inv_n) {
         for (uint32_t i = 0; i < PPU_HASH_SIZE; i++)
@@ -2331,6 +2335,7 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
 
 static ppu_fn ppu_lookup(uint32_t a)
 {
+    uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
         if (g_fn[i] == nullptr) return nullptr;
         if (g_addr[i] == a) return g_fn[i];
@@ -2722,6 +2727,8 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
     if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
     { static int hg = -1; if (hg < 0) hg = getenv("PS3_ICALL_GATE") ? 1 : 0;
       if (hg) { const uint32_t tgt = (uint32_t)ctx->ctr; icall_hist(ctx, tgt, 0);
+                ps3_indirect_call_impl(ctx); icall_hist(ctx, tgt, 1); return; } }
+    if (!on) { ps3_indirect_call_impl(ctx); return; }
     uint64_t save[19]; uint32_t tgt = (uint32_t)ctx->ctr;
     save[0] = ctx->gpr[1];
     for (int r = 14; r < 32; r++) save[r - 13] = ctx->gpr[r];
@@ -2993,6 +3000,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
         }
     }
 
+    ppu_fn fn = ppu_lookup(addr);
     if (!fn) {
         /* OPD-swap clobber fixup: a malformed memcpy (game func_0036FA74) writes
          * some handler/vtable OPDs as {TOC, func} (code & toc SWAPPED), so lifted
@@ -3018,8 +3026,10 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
         if (s_depth > 4000) {
             static int warned = 0;
             if (warned++ < 8)
+                fprintf(stderr, "[ppu] recursion cap @0x%08X depth=%d -- skipping\n", addr, s_depth);
             return;
         }
+        s_depth++;
         /* PPU_TOCFIX: the dispatched function's TOC (r2) is the OPD toc we were
          * called with. Tail-call trampoline links (`b target`) are intra-module, so
          * they must all run with THIS same r2. A link that does a cross-module call
@@ -3028,12 +3038,14 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          * deserializer ran with a wrong TOC -> garbage globals -> abort. Re-pin r2
          * to the dispatched toc before each link so the chain stays consistent. */
         uint32_t _toc0 = (uint32_t)ctx->gpr[2];
+        static int _tf=-1; if(_tf<0)_tf=getenv("PPU_TOCFIX")?1:0;
         if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
         g_vcall_sp++;
         fn(ctx);
         while (g_trampoline_fn) {
             void (*tf)(void*) = g_trampoline_fn;
             g_trampoline_fn = 0;
+            if (_tf) ctx->gpr[2] = _toc0;
             tf(ctx);
         }
         if (g_vcall_sp > 0) g_vcall_sp--;
@@ -3051,6 +3063,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
             fprintf(stderr,"%s\n",ln);
 #endif
           } } }
+        s_depth--;
         return;
     }
     /* Garbage virtual-call guard: a call target that resolves to no registered
