@@ -118,25 +118,37 @@ print(r.stdout,end='')
 notify_mutants=[]
 if args.mutants:
     start=production.index('            ULONGLONG now = GetTickCount64();')
-    end=production.index('            si->kicks = 0;',start)
-    changed=production[:start]+"""            if (!si->kicks && !si->stopping)
+    end=production.index('            __atomic_exchange_n(&si->kicks, 0, __ATOMIC_ACQ_REL);',start)
+    changed=production[:start]+"""            if (!__atomic_load_n(&si->kicks, __ATOMIC_ACQUIRE) && !si->stopping)
                 SleepConditionVariableSRW(&si->kick, &si->lock, SPURS_KERNEL_POLL_MS, 0);
-            timed = !si->kicks;
+            timed = !__atomic_load_n(&si->kicks, __ATOMIC_ACQUIRE);
 """+production[end:]
+    # #380 also admits never-backed-off work by the inline self-pick. Close that
+    # path too, so only the timed coordinator pass can admit the fallback workload.
+    changed=changed.replace("(mode == SPURS_PICK_SELF && si->idle[wid]) ||","(mode == SPURS_PICK_SELF) ||")
+    assert changed.count("(mode == SPURS_PICK_SELF) ||")==1
     assert changed != production
     r=notify_run(notify_build(out/'notify-starved-fallback',changed), 'fairness')
     assert r is not None and r.returncode!=0 and 'elapsed fallback starved' in r.stdout+r.stderr
     notify_mutants.append('starved-fallback')
     print('PASS notification-starved fallback mutant rejected')
 if args.mutants:
+    # Each mutant is a tuple of (before, after) pairs. Since #380 a returned lane
+    # admits work by the inline self-pick before it kicks the coordinator, so the
+    # returned-lane mutant closes both paths.
     for name,before,after,failure in [
-        ('no-publication-kick','    if (value) spurs_kick(si);\n    {   static int _n = 0;','    {   static int _n = 0;','ReadyCountStore notification'),
-        ('no-returned-lane-kick','        spurs_kick(si);   /* a lane is free: admit kicked demand now */\n','','returned-lane notification'),
-        ('untimed-admits-idle','if (!kicked && (!timed || (si->pass_no','if (!kicked && ((si->pass_no','untimed pass admitted unkicked work'),
-        ('stop-without-kick','si->stopping = 1; WakeAllConditionVariable(&si->wake); WakeAllConditionVariable(&si->kick);\n    ReleaseSRWLockExclusive(&si->lock);\n    if (si->coordinator)',
-                              'si->stopping = 1; WakeAllConditionVariable(&si->wake);\n    ReleaseSRWLockExclusive(&si->lock);\n    if (si->coordinator)',None)]:
-        assert production.count(before)==1, name
-        r=notify_run(notify_build(out/('notify-'+name),production.replace(before,after)))
+        ('no-publication-kick',(('    const int do_kick = value ? spurs_kick_mark(si) : 0;\n    spurs_api_unlock(si);\n    if (do_kick) spurs_kick_wake(si);\n    {   static unsigned long _n = 0;',
+                                 '    spurs_api_unlock(si);\n    {   static unsigned long _n = 0;'),),None,'ReadyCountStore notification'),
+        ('no-returned-lane-kick',(('            do_kick = spurs_kick_mark(si);   /* a lane is free: wake coordinator */','            do_kick = 0;'),
+                                  ('            if (spurs_self_pick_on()) {','            if (spurs_self_pick_on() && 0) {')),None,'returned-lane notification'),
+        ('untimed-admits-idle',(('if (!kicked && (mode == SPURS_PICK_KICK ||\n                        (mode == SPURS_PICK_SELF && si->idle[wid]) ||','if (!kicked && ((mode == SPURS_PICK_SELF && si->idle[wid]) ||'),),None,'untimed pass admitted unkicked work'),
+        ('stop-without-kick',(('si->stopping = 1; WakeAllConditionVariable(&si->wake); WakeAllConditionVariable(&si->kick);\n    ReleaseSRWLockExclusive(&si->lock);\n    spurs_wake_all_workers(si);\n    spurs_kick_wake(si);\n    if (si->coordinator)',
+                              'si->stopping = 1; WakeAllConditionVariable(&si->wake);\n    ReleaseSRWLockExclusive(&si->lock);\n    spurs_wake_all_workers(si);\n    if (si->coordinator)'),),None,None)]:
+        changed=production
+        for b,a in before:
+            assert changed.count(b)==1, name
+            changed=changed.replace(b,a)
+        r=notify_run(notify_build(out/('notify-'+name),changed))
         if failure is None:
             assert r is None, 'Mutant escaped: '+name
         else:
