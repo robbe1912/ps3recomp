@@ -24,6 +24,31 @@ sys_event_queue_info g_sys_event_queues[SYS_EVENT_QUEUE_MAX];
 sys_event_port_info  g_sys_event_ports[SYS_EVENT_PORT_MAX];
 sys_event_flag_info  g_sys_event_flags[SYS_EVENT_FLAG_MAX];
 
+static int evt_env_flag(int* cache, const char* name)
+{
+    int v = __atomic_load_n(cache, __ATOMIC_RELAXED);
+    if (v < 0) {
+        v = getenv(name) != NULL ? 1 : 0;
+        __atomic_store_n(cache, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+static int evt_lenient(void)      { static int c = -1; return evt_env_flag(&c, "YDKJ_EVT_LENIENT"); }
+static int evt_q23stack(void)     { static int c = -1; return evt_env_flag(&c, "YDKJ_Q23STACK"); }
+static int evt_recv_trace(void)   { static int c = -1; return evt_env_flag(&c, "PS3_EVT_RECV_TRACE"); }
+static int evt_no_portroute(void) { static int c = -1; return evt_env_flag(&c, "YDKJ_NO_PORTROUTE"); }
+static uint64_t evt_rdy_d2(void)
+{
+    static int init = 0;
+    static uint64_t cached = 1ULL;
+    if (!__atomic_load_n(&init, __ATOMIC_ACQUIRE)) {
+        const char* s = getenv("YDKJ_RDY_D2");
+        cached = s ? (uint64_t)strtoull(s, 0, 0) : 1ULL;
+        __atomic_store_n(&init, 1, __ATOMIC_RELEASE);
+    }
+    return cached;
+}
+
 /* Table lock for allocation */
 #ifdef _WIN32
 static CRITICAL_SECTION s_evt_table_lock;
@@ -214,14 +239,14 @@ int64_t sys_event_queue_destroy(ppu_context* ctx)
     uint32_t queue_id = LV2_ARG_U32(ctx, 0);
 
     if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX)
-        return getenv("YDKJ_EVT_LENIENT") ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;  /* idempotent teardown */
+        return evt_lenient() ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;  /* idempotent teardown */
 
     evt_table_lock();
 
     sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
     if (!q->active) {
         evt_table_unlock();
-        return getenv("YDKJ_EVT_LENIENT") ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;  /* idempotent teardown */
+        return evt_lenient() ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;  /* idempotent teardown */
     }
 
 #ifdef _WIN32
@@ -397,8 +422,7 @@ static int64_t sys_event_queue_receive_impl(ppu_context* ctx)
                 /* Match the observed real port_send(port=4) shape: data1=0, data2=1,
                  * data3=0. source is the port name; use a SPURS-ish tag. Env
                  * YDKJ_RDY_D2 overrides data2 for quick format experiments. */
-                const char* d2s = getenv("YDKJ_RDY_D2");
-                uint64_t d2 = d2s ? (uint64_t)strtoull(d2s, 0, 0) : 1ULL;
+                uint64_t d2 = evt_rdy_d2();
                 out[0] = bswap64(0x0000000000000000ULL); /* source/name */
                 out[1] = 0; out[2] = bswap64(d2); out[3] = 0;
             }
@@ -436,7 +460,7 @@ static int64_t sys_event_queue_receive_impl(ppu_context* ctx)
     /* Diagnostic: main-thread per-frame poll on q=2/q=3 (timeout ~30us) never
      * advances to content. Dump its guest call chain to identify the frame-loop
      * function + the value it waits on. Fires a few times. YDKJ_Q23STACK. */
-    if ((queue_id == 2 || queue_id == 3) && getenv("YDKJ_Q23STACK")) {
+    if ((queue_id == 2 || queue_id == 3) && evt_q23stack()) {
 #ifdef _WIN32
         static int _gs23 = 0; if (_gs23++ < 4) {
             void* fr[48]; unsigned short n=RtlCaptureStackBackTrace(0,48,fr,0);
@@ -570,7 +594,7 @@ static int64_t sys_event_queue_receive_impl(ppu_context* ctx)
     ctx->gpr[5] = evt.data1;
     ctx->gpr[6] = evt.data2;
     ctx->gpr[7] = evt.data3;
-    { static int _r=0; if (getenv("PS3_EVT_RECV_TRACE") && _r++<60) fprintf(stderr,
+    { static int _r=0; if (evt_recv_trace() && _r++<60) fprintf(stderr,
         "[RECV] q=%u source=0x%llX data1=0x%llX data2=0x%llX\n", queue_id,
         (unsigned long long)evt.source, (unsigned long long)evt.data1,
         (unsigned long long)evt.data2); }
@@ -810,14 +834,14 @@ int64_t sys_event_port_destroy(ppu_context* ctx)
     uint32_t port_id = LV2_ARG_U32(ctx, 0);
 
     if (port_id == 0 || port_id > SYS_EVENT_PORT_MAX)
-        return getenv("YDKJ_EVT_LENIENT") ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;  /* idempotent teardown */
+        return evt_lenient() ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;  /* idempotent teardown */
 
     evt_table_lock();
 
     sys_event_port_info* p = &g_sys_event_ports[port_id - 1];
     if (!p->active) {
         evt_table_unlock();
-        return getenv("YDKJ_EVT_LENIENT") ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;  /* idempotent teardown */
+        return evt_lenient() ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;  /* idempotent teardown */
     }
 
     p->active = 0;
@@ -870,7 +894,7 @@ int64_t sys_event_port_disconnect(ppu_context* ctx)
     uint32_t port_id = LV2_ARG_U32(ctx, 0);
 
     if (port_id == 0 || port_id > SYS_EVENT_PORT_MAX)
-        return getenv("YDKJ_EVT_LENIENT") ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;  /* idempotent teardown */
+        return evt_lenient() ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;  /* idempotent teardown */
 
     evt_table_lock();
 
@@ -882,12 +906,12 @@ int64_t sys_event_port_disconnect(ppu_context* ctx)
          * inactive slot) -> lv2 ESRCH -> "SPURS is aborted" assertion in
          * event_helper.c. Idempotent teardown (return OK when already gone)
          * removes the spurious abort without fabricating anything game-visible. */
-        return getenv("YDKJ_EVT_LENIENT") ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;
+        return evt_lenient() ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;
     }
 
     if (p->connected_queue == 0) {
         evt_table_unlock();
-        return getenv("YDKJ_EVT_LENIENT") ? CELL_OK : (int64_t)(int32_t)CELL_ENOTCONN;
+        return evt_lenient() ? CELL_OK : (int64_t)(int32_t)CELL_ENOTCONN;
     }
 
     p->connected_queue = 0;
@@ -952,7 +976,7 @@ int64_t sys_event_port_send(ppu_context* ctx)
          * sends; we only fix the port->queue routing our HLE lost. Env YDKJ_PORTROUTE
          * (default ON) can be disabled for A/B. */
         if (port_id <= SYS_EVENT_QUEUE_MAX && g_sys_event_queues[port_id - 1].active
-                && (!getenv("YDKJ_NO_PORTROUTE"))) {
+                && (!evt_no_portroute())) {
             sys_event_queue_info* rq = &g_sys_event_queues[port_id - 1];
             sys_event_t revt; revt.source = 0; revt.data1 = data1; revt.data2 = data2; revt.data3 = data3;
             int rc = event_queue_push(rq, &revt);
