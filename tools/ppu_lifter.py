@@ -991,6 +991,10 @@ class PPULifter:
 
             c_line = self._translate(insn, func)
             if c_line:
+                # The comment is optional: tests build instructions as SimpleNamespace objects.
+                comment = getattr(insn, "comment", None)
+                if comment and comment.startswith("patch "):
+                    func.body_lines.append(f"    /* {comment} */")
                 func.body_lines.append(f"    {c_line}")
 
         # An in-range branch target with no decoded instruction at its address
@@ -4872,6 +4876,80 @@ def _parallel_lift(lifter, func_bounds, segs, big_endian, jobs):
                 body_lines=body, calls=calls, fallthrough_to=ft))
 
 
+def _load_patches(path: str) -> list[dict]:
+    """Read a patch list: [{"address", "expect", "word", "name"}, ...].
+
+    The three numbers accept the int(x, 0) forms ("0x131C0" or "78272")."""
+    with open(path) as f:
+        raw = json.load(f)
+    if not isinstance(raw, list):
+        raise SystemExit(f"--patches: {path} must hold a JSON list")
+    patches: list[dict] = []
+    seen: set[int] = set()
+    for index, entry in enumerate(raw):
+        try:
+            address = int(str(entry["address"]), 0)
+            expect = int(str(entry["expect"]), 0)
+            word = int(str(entry["word"]), 0)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SystemExit(f"--patches: entry {index} needs address, expect and word "
+                             f"as integers: {exc}")
+        if address & 3:
+            raise SystemExit(f"--patches: entry {index}: address 0x{address:08X} is not 4-byte aligned")
+        if not (0 <= expect <= 0xFFFFFFFF and 0 <= word <= 0xFFFFFFFF):
+            raise SystemExit(f"--patches: entry {index}: expect and word must be 32-bit")
+        if address in seen:
+            raise SystemExit(f"--patches: two entries for address 0x{address:08X}")
+        seen.add(address)
+        name = str(entry.get("name", "") or "")
+        patches.append({"address": address, "expect": expect, "word": word,
+                        "name": name or f"0x{address:08X}"})
+    if not patches:
+        raise SystemExit(f"--patches: {path} holds no entry")
+    return patches
+
+
+def apply_patches(patches: list[dict], all_insns: list["Instruction"],
+                  seg_blobs: list[tuple[int, bytes]],
+                  big_endian: bool) -> list[tuple[int, bytes]]:
+    """Replace instruction words in the executable blobs and in the decoded instructions.
+
+    A patch applies only when the input holds the expected word at its address. A list
+    made for another build of the ELF stops the lift. Returns the new blob list; the
+    decoded list changes in place. A patched instruction carries the comment
+    "patch <name>: was 0x........" and the lifter prints it before its statement."""
+    endian = "big" if big_endian else "little"
+    blobs = [[vaddr, bytearray(data)] for vaddr, data in seg_blobs]
+    words: dict[int, "Instruction"] = {}
+    for patch in patches:
+        address, name = patch["address"], patch["name"]
+        for blob in blobs:
+            offset = address - blob[0]
+            if 0 <= offset <= len(blob[1]) - 4:
+                break
+        else:
+            raise SystemExit(f"--patches: 0x{address:08X} ({name}) is outside the executable image")
+        found = int.from_bytes(blob[1][offset:offset + 4], endian)
+        if found != patch["expect"]:
+            raise SystemExit(f"--patches: 0x{address:08X} ({name}) holds 0x{found:08X}, "
+                             f"the list expects 0x{patch['expect']:08X}: wrong ELF build")
+        blob[1][offset:offset + 4] = patch["word"].to_bytes(4, endian)
+        insn = disassemble_bytes(patch["word"].to_bytes(4, endian), address, big_endian)[0]
+        insn.comment = f"patch {name}: was 0x{patch['expect']:08X}"
+        words[address] = insn
+    replaced: set[int] = set()
+    for index, insn in enumerate(all_insns):
+        new = words.get(insn.addr)
+        if new is not None and insn.addr not in replaced:
+            all_insns[index] = new
+            replaced.add(insn.addr)
+    missing = sorted(set(words) - replaced)
+    if missing:
+        raise SystemExit("--patches: no decoded instruction at "
+                         + ", ".join(f"0x{a:08X}" for a in missing))
+    return [(vaddr, bytes(data)) for vaddr, data in blobs]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="PPU to C lifter for PS3 recompilation")
     parser.add_argument("input", help="Input ELF or raw binary")
@@ -4935,6 +5013,11 @@ def main() -> None:
                              "instead of its literal .lib.stub trampoline, and "
                              "split out as its own 0x20-byte function so direct "
                              "calls to it dispatch to the HLE handler.")
+    parser.add_argument("--patches", metavar="FILE", default=None,
+                        help="JSON list of instruction patches: "
+                             "[{address, expect, word, name}, ...]. Each word replaces "
+                             "the instruction at address after a check of the original "
+                             "word (expect). The lift sees the patched code.")
     args = parser.parse_args()
     if args.cpp_nonlocal_jumps and not args.source_name.endswith((".cpp", ".cc", ".cxx")):
         parser.error("--cpp-nonlocal-jumps requires C++ output")
@@ -4986,6 +5069,12 @@ def main() -> None:
             code_ranges = []
             all_insns = disassemble_bytes(file_data, base_addr, big_endian)
             seg_blobs = [(base_addr, file_data)]
+
+    if args.patches:
+        _patches = _load_patches(args.patches)
+        seg_blobs = apply_patches(_patches, all_insns, seg_blobs, big_endian)
+        print(f"  patches: {len(_patches)} instruction word(s) replaced from "
+              f"{os.path.basename(args.patches)}")
 
     # Get function boundaries
     if args.functions:
