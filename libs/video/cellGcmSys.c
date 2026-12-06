@@ -16,6 +16,7 @@
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 (translate + byte-swap, OOB-safe) */
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
 #include "rsx_commands.h"                    /* rsx_state, rsx_process_command_buffer */
+#include "rsx_env_once.h"                   /* read-once debug switches on hot paths */
 #include "gcm_draw_trace.h"
 #include "../../include/ps3emu/guest_call.h" /* g_ps3_guest_caller for direct handler dispatch */
 
@@ -1677,6 +1678,27 @@ static void gcm_rsx_process_fifo_unlocked(void)
           fflush(stderr);
       } }
 
+    static int s_fifo_flags = -1;
+    static int s_tconst_fifo = 0, s_subch7_dbg = 0, s_obj_dbg = 0, s_subch1_2d = 0;
+    static int s_live_draw = 0, s_draw_eng = 0, s_feed_dbg = 0, s_any_dbg = 0;
+    static const char* s_subch_gate = NULL;
+    static u32 s_val_watch = 0;
+    if (s_fifo_flags < 0) {
+        const char* e;
+        e = rsx_env_once("TCONST_FIFO");    s_tconst_fifo = e ? atoi(e) : 0;
+        s_subch7_dbg = rsx_env_once("GCM_SUBCH7") ? 1 : 0;
+        s_obj_dbg    = rsx_env_once("GCM_OBJDBG") ? 1 : 0;
+        e = rsx_env_once("GCM_SUBCH1_2D");  s_subch1_2d = e ? atoi(e) : 0;
+        s_subch_gate = rsx_env_once("GCM_SUBCH_GATE");
+        e = rsx_env_once("GCM_VAL_WATCH");  s_val_watch = e ? (u32)strtoul(e, 0, 16) : 0;
+        s_live_draw  = rsx_live_draw_enabled();
+        s_draw_eng   = rsx_draw_engine_enabled();
+        s_feed_dbg   = rsx_env_once("RSX_LIVE_FEED_DBG") ? 1 : 0;
+        s_any_dbg    = s_subch7_dbg | s_obj_dbg | (s_subch_gate != NULL) |
+                       (s_val_watch != 0) | s_live_draw | s_draw_eng | s_feed_dbg;
+        s_fifo_flags = 1;
+    }
+
     int budget = 0x100000;                    /* words per tick cap */
     /* GCM_DRAINDBG also reports WHY each pass stopped. A drain that ends far
      * short of `put` every tick is the signature of a FIFO that can never
@@ -1830,20 +1852,18 @@ static void gcm_rsx_process_fifo_unlocked(void)
              * arrives NON-INCREMENTING then every dword carries the same method
              * and any handler that derives the constant slot from the method
              * offset writes them all on top of each other. */
-            { static int tf = -1;
-              if (tf < 0) { const char* e = getenv("TCONST_FIFO"); tf = e ? atoi(e) : 0; }
-              if (tf && subch == 0) {
-                  static u32 hist[2048]; static u32 tot[2048]; static int dumped = 0;
-                  u32 mi = (method >> 2) & 2047;
-                  hist[mi]++; tot[mi] += count;
-                  static u64 seen = 0;
-                  if (++seen == 200000ull && !dumped) { dumped = 1;
-                      fprintf(stderr, "[TCFIFO] method histogram (blocks, dwords):%c", 10);
-                      for (u32 k = 0; k < 2048; k++) if (hist[k])
-                          fprintf(stderr, "[TCFIFO]   0x%04X  %8u blocks %10u dwords%c",
-                                  k << 2, hist[k], tot[k], 10);
-                  }
-              } }
+            if (s_tconst_fifo && subch == 0) {
+                static u32 hist[2048]; static u32 tot[2048]; static int dumped = 0;
+                u32 mi = (method >> 2) & 2047;
+                hist[mi]++; tot[mi] += count;
+                static u64 seen = 0;
+                if (++seen == 200000ull && !dumped) { dumped = 1;
+                    fprintf(stderr, "[TCFIFO] method histogram (blocks, dwords):%c", 10);
+                    for (u32 k = 0; k < 2048; k++) if (hist[k])
+                        fprintf(stderr, "[TCFIFO]   0x%04X  %8u blocks %10u dwords%c",
+                                k << 2, hist[k], tot[k], 10);
+                }
+            }
             /* NV406E semaphore: OFFSET(0x64) / ACQUIRE(0x68) / RELEASE(0x6C).
              *
              * These were falling through to rsx_process_method as "unknown method" --
@@ -1882,24 +1902,54 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_fifo_getoff += 4 + count * 4;
                 continue;
             }
+            if (subch == 0 && !s_any_dbg && count > 0) {
+                u32 first_io = s_fifo_getoff + 4u;
+                u32 last_io  = first_io + (count - 1u) * 4u;
+                u32 base_ea  = 0;
+                if (last_io >= first_io) {
+                    if ((s_fifo_getoff >> 20) == (last_io >> 20) && first_io > s_fifo_getoff)
+                        base_ea = ea + 4u;
+                    else if ((first_io >> 20) == (last_io >> 20))
+                        base_ea = gcm_io2ea(first_io);
+                }
+                if (base_ea) {
+                    if (type == 0) {
+                        u32 end_m = method + (count - 1u) * 4u;
+                        if (!((method <= 0x50u && end_m >= 0x50u) ||
+                              (method <= 0x1800u && end_m >= 0x1800u))) {
+                            u32 m = method;
+                            for (u32 i = 0; i < count; i++, m += 4u)
+                                rsx_process_method(&s_state, m, vm_read32(base_ea + i * 4u));
+                            s_fifo_getoff += 4u + count * 4u;
+                            continue;
+                        }
+                    } else if (method != 0x50u && method != 0x1800u) {
+                        for (u32 i = 0; i < count; i++)
+                            rsx_process_method(&s_state, method, vm_read32(base_ea + i * 4u));
+                        s_fifo_getoff += 4u + count * 4u;
+                        continue;
+                    }
+                }
+            }
             for (u32 i = 0; i < count; i++) {
                 u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                 if (!dea) break;
                 u32 m = (type == 0) ? method + i * 4 : method;
+                u32 dval = vm_read32(dea);
                 /* GCM_SET_USER_COMMAND is method 0xEB00, which this decode
                  * splits into subchannel 7 / method 0x0B00 -- so it was landing
                  * in the 2D engine path and being dropped as unrecognised. It
                  * is not a 2D method at all: it tells the RSX to raise a
                  * USER_CMD interrupt, which is what ps1_netemu's flip path
                  * blocks on. */
-                { static int sd = -1; static unsigned long s7 = 0;
-                  if (sd < 0) sd = getenv("GCM_SUBCH7") ? 1 : 0;
-                  if (sd && subch == 7 && (s7++ < 16))
-                      fprintf(stderr, "[subch7] method=0x%04X data=0x%08X\n",
-                              m, vm_read32(dea)); }
+                if (s_subch7_dbg && subch == 7) {
+                    static unsigned long s7 = 0;
+                    if (s7++ < 16)
+                        fprintf(stderr, "[subch7] method=0x%04X data=0x%08X\n", m, dval);
+                }
                 if (subch == 7 && m == 0x0B00u) {
                     extern void rsx_raise_user_cmd(u32 arg);
-                    rsx_raise_user_cmd(vm_read32(dea));
+                    rsx_raise_user_cmd(dval);
                     /* A title that registered its handler with the HLE
                      * cellGcmSetUserHandler has no lv2 interrupt thread
                      * reading that event; its handler runs from the pump.
@@ -1908,95 +1958,45 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     if (s_user_handler_opd) cellGcmQueueUserCommand(vm_read32(dea));
                     continue;
                 }
-                /* GCM_SUBCH1_3D=1: treat subchannel 1 as the 3D object too.
-                 * The title issues NV4097 methods on it -- 0x1A80..0x1AC0 is
-                 * SET_TEXTURE_OFFSET for units 4-6 -- and the 2D path silently
-                 * discards whatever it does not recognise, so that state never
-                 * reaches the renderer. SET_OBJECT binds are not tracked, which
-                 * is what makes the subchannel-to-engine mapping a guess. */
-                /* GCM_OBJDBG=1: log every SET_OBJECT (method 0). The handle a
-                 * title binds to a subchannel is what says which engine that
-                 * subchannel drives; comparing subchannel 1 against subchannel 0
-                 * turns the routing below from a guess into a reading. */
-                { static int od = -1;
-                  if (od < 0) { const char* e = getenv("GCM_OBJDBG"); od = e ? 1 : 0; }
-                  if (od && m == 0) {
-                      static unsigned seen[8]; static int have[8];
-                      const unsigned h = vm_read32(dea);
-                      if (subch < 8 && (!have[subch] || seen[subch] != h)) {
-                          have[subch] = 1; seen[subch] = h;
-                          printf("[GCM-OBJ] subch=%u SET_OBJECT handle=0x%08X%c",
-                                 subch, h, 10); fflush(stdout);
-                      } } }
-                /* The subchannel is a binding slot, not an engine selector: a
-                 * title may bind NV4097 to something other than subchannel 0.
-                 * Twisted Metal uses subchannel 1, and caner (canersaka) hit
-                 * the same thing in Yakuza Dead Souls, where SPU-built command
-                 * lists bind NV4097 elsewhere -- his rsx_live_draw.c masks the
-                 * subchannel out of the method for exactly this reason.
-                 *
-                 * gcm_2d_method only ever handles subchannels 2..7 (NV3062,
-                 * NV308A/NV309E, NV3089), so anything arriving on 1 was being
-                 * dropped on the floor -- for this title that included
-                 * SET_SHADER_PROGRAM, leaving one stale fragment program bound
-                 * for every draw in the game. Treat the subchannels the 2D path
-                 * does not claim as 3D. GCM_SUBCH1_2D=1 restores the old split.
-                 */
-                static int s1_2d = -1;
-                if (s1_2d < 0) { const char* e = getenv("GCM_SUBCH1_2D"); s1_2d = e ? atoi(e) : 0; }
-                /* GCM_SUBCH_GATE=<file>: while <file> exists, log every method on a
-                 * non-zero subchannel -- what each binding slot actually carries. */
-                { static const char* sg = (const char*)-1; static unsigned poll; static int open_g;
-                  if (sg == (const char*)-1) sg = getenv("GCM_SUBCH_GATE");
-                  const u32 cm3 = m & 0x1FFCu;
-                  /* GCM_VAL_WATCH=<hex>: every FIFO word carrying that value, any method. */
-                  { static u32 vw = 1;
-                    if (vw == 1) { const char* e = getenv("GCM_VAL_WATCH"); vw = e ? (u32)strtoul(e, 0, 16) : 0; }
-                    if (vw && vm_read32(dea) == vw) {
+                if (s_any_dbg) {
+                    if (s_obj_dbg && m == 0) {
+                        static unsigned seen[8]; static int have[8];
+                        if (subch < 8 && (!have[subch] || seen[subch] != dval)) {
+                            have[subch] = 1; seen[subch] = dval;
+                            printf("[GCM-OBJ] subch=%u SET_OBJECT handle=0x%08X%c",
+                                   subch, dval, 10); fflush(stdout);
+                        }
+                    }
+                    if (s_val_watch && dval == s_val_watch) {
                         static int vn; if (vn++ < 64)
-                            printf("[valwatch] subch=%u method=0x%04X = 0x%08X get=0x%X%c", subch, m, vw, s_fifo_getoff, 10);
-                    } }
-                  /* ...and surface offsets (colour 0x210/0x218/0x288/0x28C, zeta 0x214) and texture 1 offset */
-                  if (sg && !subch && (cm3 == 0x210 || cm3 == 0x214 || cm3 == 0x218 || cm3 == 0x288 || cm3 == 0x28C ||
+                            printf("[valwatch] subch=%u method=0x%04X = 0x%08X get=0x%X%c", subch, m, s_val_watch, s_fifo_getoff, 10);
+                    }
+                    if (s_subch_gate) {
+                        static unsigned poll; static int open_g;
+                        const u32 cm3 = m & 0x1FFCu;
+                        if (!subch && (cm3 == 0x210 || cm3 == 0x214 || cm3 == 0x218 || cm3 == 0x288 || cm3 == 0x28C ||
                                        cm3 == 0x1A20)) {
-                      if ((poll++ & 255u) == 0) { FILE* g = fopen(sg, "rb"); open_g = g != NULL; if (g) fclose(g); }
-                      if (open_g) printf("[surfreg] 0x%04X = 0x%08X%c", cm3, vm_read32(dea), 10);
-                  }
-                  if (sg && subch) {
-                      if ((poll++ & 255u) == 0) { FILE* g = fopen(sg, "rb"); open_g = g != NULL; if (g) fclose(g); }
-                      if (open_g) printf("[subch] %u 0x%04X = 0x%08X%c", subch, m, vm_read32(dea), 10);
-                  } }
-                /* Mirror the whole method stream into the live NV4097->D3D12
-                 * engine (caner / canersaka). Inert unless RSX_LIVE_DRAW is set.
-                 * It wants the raw method with its subchannel bits -- it
-                 * canonicalises with & 0x1FFC itself. */
-                { static int live = -1;
-                  if (live < 0) live = rsx_live_draw_enabled();
-                  if (live) rsx_live_draw_method((subch << 13) | m, vm_read32(dea)); }
-
-                /* And into the platform-neutral register-file draw engine,
-                 * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
-                 * It wants the raw method with its subchannel bits for the
-                 * same reason the live engine does, and masks them itself. */
-                { static int eng = -1;
-                  if (eng < 0) eng = rsx_draw_engine_enabled();
-                  if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
-
-                /* RSX_LIVE_FEED_DBG=1: what the FIFO actually carries. Counted
-                 * for any run, live engine or not, so the method stream and the
-                 * backend's draw callbacks can be compared in one measurement. */
-                { static int fdbg = -1;
-                  if (fdbg < 0) fdbg = getenv("RSX_LIVE_FEED_DBG") ? 1 : 0;
-                  if (fdbg) {
-                      static long long n_be = 0, n_va = 0, n_ia = 0, tick = 0;
-                      const u32 cm = m & 0x1FFCu;
-                      if      (cm == 0x1808u) n_be++;
-                      else if (cm == 0x1814u) n_va++;
-                      else if (cm == 0x1824u) n_ia++;
-                      if (((++tick) % 200000) == 0)
-                          printf("[feed] begin_end=%lld draw_arrays=%lld draw_index=%lld\n",
-                                 n_be, n_va, n_ia), fflush(stdout);
-                  } }
+                            if ((poll++ & 255u) == 0) { FILE* g = fopen(s_subch_gate, "rb"); open_g = g != NULL; if (g) fclose(g); }
+                            if (open_g) printf("[surfreg] 0x%04X = 0x%08X%c", cm3, dval, 10);
+                        }
+                        if (subch) {
+                            if ((poll++ & 255u) == 0) { FILE* g = fopen(s_subch_gate, "rb"); open_g = g != NULL; if (g) fclose(g); }
+                            if (open_g) printf("[subch] %u 0x%04X = 0x%08X%c", subch, m, dval, 10);
+                        }
+                    }
+                    if (s_live_draw) rsx_live_draw_method((subch << 13) | m, dval);
+                    if (s_draw_eng)  rsx_draw_engine_method((subch << 13) | m, dval);
+                    if (s_feed_dbg) {
+                        static long long n_be = 0, n_va = 0, n_ia = 0, tick = 0;
+                        const u32 cm = m & 0x1FFCu;
+                        if      (cm == 0x1808u) n_be++;
+                        else if (cm == 0x1814u) n_va++;
+                        else if (cm == 0x1824u) n_ia++;
+                        if (((++tick) % 200000) == 0)
+                            printf("[feed] begin_end=%lld draw_arrays=%lld draw_index=%lld\n",
+                                   n_be, n_va, n_ia), fflush(stdout);
+                    }
+                }
 
                 /* Driver methods (0xE9xx, 0xEBxx) occupy bits 2-15 of the
                  * FIFO word; the standard 11-bit extraction (w & 0x1FFC)
@@ -2004,11 +2004,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * the draw-engine call above does. */
                 { const u32 mfull = (subch << 13) | m;
                 if (mfull == 0xEB00u || mfull == 0xEB04u) {
-                    cellGcmQueueUserCommand(vm_read32(dea));
+                    cellGcmQueueUserCommand(dval);
                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
-                    cellGcmSetFlipCommand(vm_read32(dea) & 7u);
-                } else if (subch == 0 || (subch == 1 && !s1_2d)) {
-                    { const u32 data = vm_read32(dea);
+                    cellGcmSetFlipCommand(dval & 7u);
+                } else if (subch == 0 || (subch == 1 && !s_subch1_2d)) {
+                    { const u32 data = dval;
                       const int result = rsx_process_method(&s_state, m, data);
                       gcm_draw_trace(s_fifo_getoff + 4 + i * 4, subch, m, data, result, &s_state); }
                     /* NV406E_SET_REFERENCE: queue the fence value for PACED
@@ -2021,11 +2021,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      * tells the title every queried object is occluded. */
                     if (m == 0x1A8) s_report_dma = vm_read32(dea);
                     if (m == 0x1800) {
-                        const u32 v = vm_read32(dea), off = v & 0xFFFFFFu, idx = off / 16u;
-                        const u32 val = (v >> 24) == 1u ? 0xFFFFu : 0u;
+                        const u32 off = dval & 0xFFFFFFu, idx = off / 16u;
+                        const u32 val = (dval >> 24) == 1u ? 0xFFFFu : 0u;
                         const u64 ts = gcm_report_timestamp();
                         const int main_mem = s_report_dma == 0xFEED0001u || s_report_dma == 0xBAD68000u;
-                        { static int rn = 0; if (rn++ < 6) printf("[GET_REPORT] type=%u off=0x%X dma=0x%08X%c", v >> 24, off, s_report_dma, 10); }
+                        { static int rn = 0; if (rn++ < 6) printf("[GET_REPORT] type=%u off=0x%X dma=0x%08X%c", dval >> 24, off, s_report_dma, 10); }
                         if (main_mem) {
                             /* CellGcmReportData, big-endian: u64 timer, u32 value, u32 padding. */
                             const u32 rea = gcm_io2ea(off);
@@ -2041,7 +2041,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         }
                     }
                 } else
-                    gcm_2d_method(subch, m, vm_read32(dea));
+                    gcm_2d_method(subch, m, dval);
                 }
             }
             s_fifo_getoff += 4 + count * 4;

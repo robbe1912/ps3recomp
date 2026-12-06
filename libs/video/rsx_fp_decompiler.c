@@ -106,10 +106,14 @@ const char* rsx_fp_opcode_name(u32 op)
 
 /* ------------------------------------------------------------------------- */
 
+static inline u32 fp_read_word_fast(const u8* p)
+{
+    return ((u32)p[2] << 24) | ((u32)p[3] << 16) | ((u32)p[0] << 8) | (u32)p[1];
+}
+
 u32 rsx_fp_read_word(const u8* p)
 {
-    u32 be = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
-    return (be << 16) | (be >> 16);   /* 16-bit half-word swap */
+    return fp_read_word_fast(p);
 }
 
 u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
@@ -117,10 +121,10 @@ u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
     if (!ucode) return 0;
     u32 off = 0;
     while (off + 16 <= max_bytes) {
-        u32 w0 = rsx_fp_read_word(ucode + off + 0);
-        u32 w1 = rsx_fp_read_word(ucode + off + 4);
-        u32 w2 = rsx_fp_read_word(ucode + off + 8);
-        u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        u32 w0 = fp_read_word_fast(ucode + off + 0);
+        u32 w1 = fp_read_word_fast(ucode + off + 4);
+        u32 w2 = fp_read_word_fast(ucode + off + 8);
+        u32 w3 = fp_read_word_fast(ucode + off + 12);
         off += 16;
         /* A CONST source pulls an inline 16-byte constant slot. */
         if (((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST ||
@@ -165,14 +169,14 @@ int rsx_fp_collect_constants(
 {
     if (!ucode || !out)
         return -1;
-    memset(out, 0, sizeof(*out));
+    out->count = 0;
 
     u32 off = 0;
     while (off + 16 <= max_bytes) {
-        const u32 w0 = rsx_fp_read_word(ucode + off + 0);
-        const u32 w1 = rsx_fp_read_word(ucode + off + 4);
-        const u32 w2 = rsx_fp_read_word(ucode + off + 8);
-        const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        const u32 w0 = fp_read_word_fast(ucode + off + 0);
+        const u32 w1 = fp_read_word_fast(ucode + off + 4);
+        const u32 w2 = fp_read_word_fast(ucode + off + 8);
+        const u32 w3 = fp_read_word_fast(ucode + off + 12);
         off += 16;
         if (fp_instruction_has_constant(w1, w2, w3)) {
             if (off + 16 > max_bytes ||
@@ -181,7 +185,7 @@ int rsx_fp_collect_constants(
             for (u32 component = 0; component < 4; ++component)
                 out->values[out->count][component] =
                     rsx_fp_sanitize_constant_word(
-                        rsx_fp_read_word(ucode + off + component * 4));
+                        fp_read_word_fast(ucode + off + component * 4));
             out->count++;
             off += 16;
         }
@@ -229,10 +233,10 @@ u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
     u32 instruction_count = 0;
     u32 constant_count = 0;
     while (off + 16 <= max_bytes) {
-        const u32 w0 = rsx_fp_read_word(ucode + off + 0);
-        const u32 w1 = rsx_fp_read_word(ucode + off + 4);
-        const u32 w2 = rsx_fp_read_word(ucode + off + 8);
-        const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        const u32 w0 = fp_read_word_fast(ucode + off + 0);
+        const u32 w1 = fp_read_word_fast(ucode + off + 4);
+        const u32 w2 = fp_read_word_fast(ucode + off + 8);
+        const u32 w3 = fp_read_word_fast(ucode + off + 12);
         hash = fp_hash_bytes(ucode + off, 16, hash);
         instruction_count++;
         off += 16;
