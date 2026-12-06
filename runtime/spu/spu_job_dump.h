@@ -28,6 +28,7 @@ struct spu_context;
 #endif
 SPU_JOB_DUMP_GATE int g_spu_job_dump = -1;
 
+#ifdef SPU_JOB_DUMP_IMPL
 /* Admission probe of the owned-job path. A probe at the entry address starts
  * a job. A probe that leaves the image span stores an exit point. The next
  * entry, the select-workload address and the exit of the process close the
@@ -40,14 +41,11 @@ void spu_job_dump_probe(const struct spu_context* ctx, uint32_t pc);
 void spu_job_dump_dma(const struct spu_context* ctx, uint32_t lsa, uint32_t ea,
                       uint32_t size, uint32_t cmd, int is_get, const uint8_t* bytes);
 
-#ifdef __cplusplus
-}
-#endif
-
-#ifndef SPU_JOB_DUMP_IMPL
+#else /* !SPU_JOB_DUMP_IMPL */
 /* A unit that does not include spu_job_dump.inc links these: the dump stays
  * off. The one unit that includes the .inc defines SPU_JOB_DUMP_IMPL before
- * its first include. */
+ * its first include. C rejects a static definition after a prototype with
+ * external linkage, so the stubs and the prototypes are in different branches. */
 static inline void spu_job_dump_probe(const struct spu_context* ctx, uint32_t pc)
 {
     (void)ctx; (void)pc;
@@ -56,6 +54,10 @@ static inline void spu_job_dump_dma(const struct spu_context* ctx, uint32_t lsa,
                                     uint32_t size, uint32_t cmd, int is_get, const uint8_t* bytes)
 {
     (void)ctx; (void)lsa; (void)ea; (void)size; (void)cmd; (void)is_get; (void)bytes;
+}
+#endif /* SPU_JOB_DUMP_IMPL */
+
+#ifdef __cplusplus
 }
 #endif
 
