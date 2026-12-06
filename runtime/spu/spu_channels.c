@@ -1431,6 +1431,45 @@ static inline uint32_t spu_fn_hash(uint32_t addr)
 static int s_reg_image = 0;
 void spu_begin_image(int image_id) { s_reg_image = image_id; }
 
+/* Flat per-image exact dispatch table: (lsa >> 2) -> spu_fn.
+ * Covers image_id in [1, SPU_FLAT_MAX_IMG - 1] in first-registered-wins order.
+ * Slots where an earlier image-0 wildcard (or NULL entry) was registered are
+ * marked in s_flat_blocked so exact lookups fall back to the hash chain and
+ * preserve wildcard precedence and cross-image logging. */
+#define SPU_FLAT_MAX_IMG 512
+#define SPU_FLAT_SLOTS   (SPU_LS_SIZE >> 2)
+static spu_fn* s_flat_exact[SPU_FLAT_MAX_IMG];
+static uint64_t s_flat_blocked[SPU_FLAT_SLOTS / 64];
+static int s_dispatch_cache_mode = -1;
+static unsigned long long s_flat_shadow_bad;
+
+static int spu_dispatch_cache_mode_init(void)
+{
+    const char* e = getenv("SPU_DISPATCH_CACHE");
+    int m = !e ? 1
+          : (!strcmp(e, "0") || !strcmp(e, "off")) ? 0
+          : !strcmp(e, "shadow") ? 2 : 1;
+    __atomic_store_n(&s_dispatch_cache_mode, m, __ATOMIC_RELEASE);
+    return m;
+}
+
+static inline int spu_dispatch_cache_mode(void)
+{
+    int m = __atomic_load_n(&s_dispatch_cache_mode, __ATOMIC_RELAXED);
+    return __builtin_expect(m >= 0, 1) ? m : spu_dispatch_cache_mode_init();
+}
+
+static inline spu_fn spu_flat_get(int image_id, uint32_t addr)
+{
+    if (__builtin_expect(((unsigned)image_id - 1u) < (unsigned)(SPU_FLAT_MAX_IMG - 1) &&
+                         (addr & 3u) == 0 && addr < SPU_LS_SIZE, 1)) {
+        spu_fn* tab = __atomic_load_n(&s_flat_exact[image_id], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(tab != NULL, 1))
+            return __atomic_load_n(&tab[addr >> 2], __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+
 void spu_register_function(uint32_t addr, spu_fn fn)
 {
     if (s_registry_count >= SPU_FN_REGISTRY_MAX) {
@@ -1455,7 +1494,6 @@ void spu_register_function(uint32_t addr, spu_fn fn)
     s_registry[i].addr = addr;
     s_registry[i].fn = fn;
     s_registry[i].image_id = s_reg_image;
-    s_registry_count = i + 1;
     uint32_t h = spu_fn_hash(addr);
     s_hash_next[i] = 0;
     if (s_hash_head[h] == 0)
@@ -1463,6 +1501,33 @@ void spu_register_function(uint32_t addr, spu_fn fn)
     else
         s_hash_next[s_hash_tail[h] - 1] = i + 1;
     s_hash_tail[h] = i + 1;
+    if ((addr & 3u) == 0 && addr < SPU_LS_SIZE) {
+        const uint32_t slot = addr >> 2;
+        const uint64_t bit = 1ull << (slot & 63u);
+        if (s_reg_image == 0 || fn == NULL) {
+            s_flat_blocked[slot >> 6] |= bit;
+        } else if (s_reg_image > 0 && s_reg_image < SPU_FLAT_MAX_IMG &&
+                   !(s_flat_blocked[slot >> 6] & bit)) {
+            spu_fn* tab = __atomic_load_n(&s_flat_exact[s_reg_image], __ATOMIC_ACQUIRE);
+            if (!tab) {
+                tab = (spu_fn*)calloc(SPU_FLAT_SLOTS, sizeof(spu_fn));
+                if (tab) {
+                    spu_fn* expected = NULL;
+                    if (!__atomic_compare_exchange_n(&s_flat_exact[s_reg_image], &expected, tab, 0,
+                                                     __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                        free(tab);
+                        tab = expected;
+                    }
+                }
+            }
+            if (tab) {
+                spu_fn empty = NULL;
+                __atomic_compare_exchange_n(&tab[slot], &empty, fn, 0,
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            }
+        }
+    }
+    __atomic_store_n(&s_registry_count, i + 1, __ATOMIC_RELEASE);
 }
 
 /* Report a CROSS-IMAGE match: the registry served a function some other image
@@ -1504,7 +1569,7 @@ static void spu_report_cross_image(uint32_t addr, int want, int got)
             "issue #59.\n", addr, want, got);
 }
 
-spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-path dispatch (spu_dispatch_mt.c) needs it */
+static spu_fn spu_lookup_hash(uint32_t addr, int image_id)
 {
     /* Match the context's active image; image_id 0 (context or entry) matches
      * any, for back-compat with single-image contexts. */
@@ -1519,6 +1584,33 @@ spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-p
         }
     }
     return NULL;
+}
+
+spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-path dispatch (spu_dispatch_mt.c) needs it */
+{
+    const int mode = spu_dispatch_cache_mode();
+    if (__builtin_expect(mode == 1, 1)) {
+        spu_fn fn = spu_flat_get(image_id, addr);
+        if (__builtin_expect(fn != NULL, 1))
+            return fn;
+    } else if (mode == 2) {
+        spu_fn flat = spu_flat_get(image_id, addr);
+        spu_fn full = spu_lookup_hash(addr, image_id);
+        if (flat != NULL && flat != full) {
+            if (__atomic_fetch_add(&s_flat_shadow_bad, 1, __ATOMIC_RELAXED) < 16)
+                fprintf(stderr, "[spu-flat] shadow mismatch img=%d lsa=0x%05X flat=%p full=%p\n",
+                        image_id, addr, (void*)(uintptr_t)flat, (void*)(uintptr_t)full);
+        }
+        return full;
+    }
+    return spu_lookup_hash(addr, image_id);
+}
+
+/* Round 24: walk-in native handoff helper (spu_interp.c). spu_fn is
+ * file-local here, so expose the resolver verdict as an int. */
+int spu_walkin_lift(uint32_t pc, int img, int rel)
+{
+    return spu_lookup(pc - (uint32_t)rel, img) != NULL;
 }
 
 /* Which image registered a function at this LS address, or -1 if none did.
@@ -1548,7 +1640,7 @@ int spu_have_function(uint32_t addr)
  * (spu_interp.c, rejoin path). It IS the registry lookup, so overlay eviction and
  * self-modifying-code invalidation are honored automatically. Lived in
  * spu_fn_registry.c before the registry was consolidated into this TU. */
-spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+static spu_lifted_fn spu_lifted_lookup_full(const spu_context* ctx, uint32_t lsa)
 {
     /* Streamed code owns its LS span even when the primary image also has a
      * function at that address. Match indirect dispatch's first-owner rule;
@@ -1558,10 +1650,64 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
             if (ctx->resident_code[slot].image_id &&
                 lsa >= ctx->resident_code[slot].lsa &&
                 lsa - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size)
-                return (spu_lifted_fn)spu_lookup(lsa, ctx->resident_code[slot].image_id);
+                return (spu_lifted_fn)spu_lookup_hash(lsa, ctx->resident_code[slot].image_id);
         }
     }
-    return (spu_lifted_fn)spu_lookup(lsa, ctx ? ctx->image_id : 0);
+    return (spu_lifted_fn)spu_lookup_hash(lsa, ctx ? ctx->image_id : 0);
+}
+
+spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+{
+    const int mode = spu_dispatch_cache_mode();
+    if (__builtin_expect(!mode || !ctx, 0))
+        return spu_lifted_lookup_full(ctx, lsa);
+    for (unsigned slot = 0; slot < 4; ++slot) {
+        const int img = ctx->resident_code[slot].image_id;
+        if (img && lsa >= ctx->resident_code[slot].lsa &&
+            lsa - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
+            const uint32_t target = lsa - ctx->resident_code[slot].rel;
+            if (__builtin_expect(mode == 1, 1)) {
+                spu_fn fn = spu_flat_get(img, target);
+                if (__builtin_expect(fn != NULL, 1))
+                    return (spu_lifted_fn)fn;
+                return (spu_lifted_fn)spu_lookup_hash(target, img);
+            }
+            spu_fn flat = spu_flat_get(img, target);
+            spu_lifted_fn full = spu_lifted_lookup_full(ctx, lsa);
+            if (flat != NULL && (spu_lifted_fn)flat != full) {
+                if (__atomic_fetch_add(&s_flat_shadow_bad, 1, __ATOMIC_RELAXED) < 16)
+                    fprintf(stderr, "[spu-flat] shadow mismatch rc[%u] img=%d lsa=0x%05X rel=0x%05X flat=%p full=%p\n",
+                            slot, img, lsa, ctx->resident_code[slot].rel,
+                            (void*)(uintptr_t)flat, (void*)(uintptr_t)full);
+            }
+            return full;
+        }
+    }
+    if (__builtin_expect(mode == 1, 1)) {
+        spu_fn fn = spu_flat_get(ctx->image_id, lsa);
+        if (__builtin_expect(fn != NULL, 1))
+            return (spu_lifted_fn)fn;
+        fn = spu_lookup_hash(lsa, ctx->image_id);
+        if (!fn && ctx->policy_mode && ctx->img_ls_base &&
+            lsa >= ctx->img_ls_base) {
+            const uint32_t rel_lsa = lsa - ctx->img_ls_base;
+            fn = spu_flat_get(ctx->image_id, rel_lsa);
+            if (!fn)
+                fn = spu_lookup_hash(rel_lsa, ctx->image_id);
+        }
+        return (spu_lifted_fn)fn;
+    }
+    spu_lifted_fn full = spu_lifted_lookup_full(ctx, lsa);
+    spu_fn flat = spu_flat_get(ctx->image_id, lsa);
+    if (!flat && ctx->policy_mode && ctx->img_ls_base &&
+        lsa >= ctx->img_ls_base && !spu_lookup_hash(lsa, ctx->image_id))
+        flat = spu_flat_get(ctx->image_id, lsa - ctx->img_ls_base);
+    if (flat != NULL && (spu_lifted_fn)flat != full) {
+        if (__atomic_fetch_add(&s_flat_shadow_bad, 1, __ATOMIC_RELAXED) < 16)
+            fprintf(stderr, "[spu-flat] shadow mismatch img=%d lsa=0x%05X flat=%p full=%p\n",
+                    ctx->image_id, lsa, (void*)(uintptr_t)flat, (void*)(uintptr_t)full);
+    }
+    return full;
 }
 
 /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------

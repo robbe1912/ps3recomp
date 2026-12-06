@@ -543,6 +543,15 @@ static __attribute__((noinline, cold)) int spu_lane_trace_init(void)
 static inline int spu_lane_trace(void) {
     return __builtin_expect(g_spu_lane_trace >= 0, 1) ? g_spu_lane_trace : spu_lane_trace_init();
 }
+/* Compile-time gate for the local-store diagnostic probes in spu_ls_read128
+ * and spu_ls_write128 (upstream PR #841). Defaults to 1 so runtime code,
+ * interpreter, and observer builds keep every probe intact. Lifted SPU
+ * translation units set -DSPU_LS_PROBES=0 to remove the g_spu_ls_gate check
+ * on every quadword load/store while retaining the M42 PM commit bridge. */
+#ifndef SPU_LS_PROBES
+#define SPU_LS_PROBES 1
+#endif
+#if SPU_LS_PROBES
 static __attribute__((noinline, cold)) void spu_ls_gate_init(void)
 {
     const char* watch = getenv("SPU_LS_WATCH");
@@ -559,6 +568,7 @@ static __attribute__((noinline, cold)) void spu_ls_gate_init(void)
      * the empty list here, as that first use would have. */
     if (!watch && g_spu_ls_watch_n < 0) g_spu_ls_watch_n = 0;
 }
+#endif
 /* Host byte i of a quadword of the local store is SPU byte i ^ 3. The same
  * control vector swaps a load and a store. */
 #if SPU_LS_SSSE3
@@ -589,6 +599,7 @@ static inline u128 spu_ls_load16(const uint8_t* p)
 #endif
     return v;
 }
+#if SPU_LS_PROBES
 /* The armed path of spu_ls_read128: the probes, then the load and the watch. */
 static __attribute__((noinline, cold)) u128 spu_ls_read_probes(const spu_context* ctx, uint32_t lsa)
 {
@@ -637,14 +648,18 @@ static __attribute__((noinline, cold)) u128 spu_ls_read_probes(const spu_context
                           ctx->gpr[0]._u32[0] & SPU_LS_MASK);
     return v;
 }
+#endif
 
 static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
 {
+#if SPU_LS_PROBES
     if (__builtin_expect(g_spu_ls_gate != 0, 0))
         return spu_ls_read_probes(ctx, lsa);
+#endif
     return spu_ls_load16(&ctx->ls[lsa & SPU_LS_MASK & ~0xFu]);
 }
 
+#if SPU_LS_PROBES
 /* WWS code-buffer probe: LBP's ChangeLoadToRunJob dispatches to LS[0x1320]
  * (= lsaJobCodeBuffer in LBP's layout) + entryOffset. When TecRunJob writes
  * that code-buffer LS address, dump the RunJob decision inputs so we can see
@@ -702,6 +717,7 @@ static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context* 
                       p[0], p[1], p[2], p[3]);
       } }
 }
+#endif
 
 static inline void spu_ls_store16(uint8_t* p, u128 val)
 {
@@ -723,6 +739,7 @@ static inline void spu_ls_store16(uint8_t* p, u128 val)
     }
 #endif
 }
+#if SPU_LS_PROBES
 /* The armed path of spu_ls_write128: the probe before the store, the store,
  * then the watch and the probe after it. */
 static __attribute__((noinline, cold)) void spu_ls_write_probes(spu_context* ctx, uint32_t lsa, u128 val, uint8_t* p)
@@ -739,14 +756,17 @@ static __attribute__((noinline, cold)) void spu_ls_write_probes(spu_context* ctx
     if (g_spu_ls_gate & SPU_LS_GATE_SMC)
         spu_ls_write_probe_smc(ctx, lsa, p);
 }
+#endif
 
 static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
 {
     lsa &= SPU_LS_MASK & ~0xFu;
     uint8_t* p = &ctx->ls[lsa];
+#if SPU_LS_PROBES
     if (__builtin_expect(g_spu_ls_gate != 0, 0))
         spu_ls_write_probes(ctx, lsa, val, p);
     else
+#endif
         spu_ls_store16(p, val);
 }
 

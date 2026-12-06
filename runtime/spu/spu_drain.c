@@ -403,13 +403,23 @@ void (*spu_take_interrupt(spu_context* ctx,
 }
 
 /* See the declaration in spu_context.h. */
+static SPU_THREAD_LOCAL uint32_t s_depth_max;
+static SPU_THREAD_LOCAL int s_depth_max_init;
+static __attribute__((noinline, cold)) uint32_t spu_depth_limit_init(void)
+{
+    const char* e = getenv("SPU_HOST_DEPTH_MAX");
+    s_depth_max = e ? (uint32_t)strtoul(e, 0, 0) : 2000u;
+    s_depth_max_init = 1;
+    return s_depth_max;
+}
+static inline uint32_t spu_depth_limit(void)
+{
+    return __builtin_expect(s_depth_max_init, 1) ? s_depth_max : spu_depth_limit_init();
+}
+
 void spu_depth_guard(spu_context* ctx)
 {
-    static SPU_THREAD_LOCAL uint32_t s_max;
-    if (!s_max) {
-        const char* e = getenv("SPU_HOST_DEPTH_MAX");
-        s_max = e ? (uint32_t)strtoul(e, 0, 0) : 2000u;
-    }
+    uint32_t s_max = spu_depth_limit();
 
     /* Ring of recent drain sites. When the depth trips, the useful question is
      * not "where are we" but "what cycle got us here" -- one pc names a point,
@@ -551,6 +561,26 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
 }
 
 void spu_drain_call(spu_context* ctx, uint32_t return_pc) {
+    /* Fast return (upstream PR #888): a direct lifted call that returned
+     * cleanly to return_pc with no explicit trampoline pending and well below
+     * the recursion guard skips MXCSR save/restore, setjmp frame setup, and
+     * the depth-guard ring write. Still clears drain_ret_pc and notifies
+     * g_spu_pm_svc_on on exit. */
+    uint32_t dlim = spu_depth_limit();
+    if (__builtin_expect(
+            (uint32_t)ctx->host_depth < (dlim >> 1) &&
+            (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK) &&
+            (!g_spu_trampoline_fn || g_spu_trampoline_fn == spu_indirect_branch)
+#ifdef _WIN32
+            && !lt_enabled()
+#endif
+            , 1)) {
+        g_spu_trampoline_fn = 0;
+        ctx->drain_ret_pc = 0;
+        if (__builtin_expect(g_spu_pm_svc_on != 0, 0))
+            spu_pm_svc_drain_done(ctx, return_pc);
+        return;
+    }
     uint64_t saved=spu_sf_simd_enter();
     spu_drain_call_scoped_body(ctx,return_pc);
     spu_sf_simd_leave(saved);
