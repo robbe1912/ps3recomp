@@ -1142,15 +1142,29 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
                 fprintf(stderr, "[cellSpurs] CreateTask ownership publication failed\n");
                 spu_task_lifecycle_unlock(); return CELL_SPURS_TASK_ERROR_STAT;
             }
+            /* The success line is opt-in (issue #244): a race creates thousands
+             * of tasks and each line is one stdout write. Read the environment
+             * variable once under the lifecycle lock and cache the result. The
+             * value must be exactly 1. Print after releasing the lock. */
+            int log_task;
+            {
+                static int task_log = -1;
+                if (task_log < 0) {
+                    const char* trace = getenv("SPURS_TASKSET_TRACE");
+                    task_log = (trace && strcmp(trace, "1") == 0) ? 1 : 0;
+                }
+                log_task = task_log;
+            }
             spu_task_lifecycle_unlock();
             /* Bridge to the image-22 dispatch so build_context uses this taskset+task. */
             g_ydkj_real_taskset_ea = taskset_ea;
             g_ydkj_real_taskid     = i;
 
-            printf("[cellSpurs] CreateTask(id=%u, entry=%p, arg=%08X %08X %08X %08X"
-                   " ctx=0x%08X lsp=%08X %08X %08X %08X)\n",
-                   s_tasks[i].id, elf, task_arg[0], task_arg[1], task_arg[2], task_arg[3],
-                   context_ea, task_lsp[0], task_lsp[1], task_lsp[2], task_lsp[3]);
+            if (log_task == 1)
+                printf("[cellSpurs] CreateTask(id=%u, entry=%p, arg=%08X %08X %08X %08X"
+                       " ctx=0x%08X lsp=%08X %08X %08X %08X)\n",
+                       s_tasks[i].id, elf, task_arg[0], task_arg[1], task_arg[2], task_arg[3],
+                       context_ea, task_lsp[0], task_lsp[1], task_lsp[2], task_lsp[3]);
 
             /* One-shot: dump the memory the task argument points at, to find the
              * pointer that reads back 0 (the task GETs from EA 0 -> some field of
