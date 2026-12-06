@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """--patches replaces instruction words after a check of the original word."""
+import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
@@ -31,6 +33,20 @@ def lift(root, with_patches):
     return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
+def lift_without_comment():
+    """A caller that builds its instructions without a comment attribute is valid."""
+    spec = importlib.util.spec_from_file_location(
+        'ppu_lifter', Path(__file__).with_name('ppu_lifter.py'))
+    lifter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lifter)
+    insns = [SimpleNamespace(addr=0x10000, mnemonic='li', operands='r6, 0', raw=0x38C00000),
+             SimpleNamespace(addr=0x10004, mnemonic='blr', operands='', raw=0x4E800020)]
+    func = lifter.PPULifter().lift_function(insns, 0x10000, 0x10008)
+    text = '\n'.join(func.body_lines)
+    assert 'ctx->gpr[6] = (int64_t)(int32_t)(0);' in text, text
+    assert '/* patch' not in text, text
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -58,7 +74,9 @@ def main():
             result = lift(root, True)
             assert result.returncode != 0, name
             assert '--patches' in result.stderr, (name, result.stderr)
+        lift_without_comment()
     print('PASS: --patches replaces two words, prints them, and rejects seven wrong lists')
+    print('PASS: lift_function takes instructions without a comment attribute')
 
 
 if __name__ == '__main__':

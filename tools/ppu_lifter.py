@@ -991,8 +991,10 @@ class PPULifter:
 
             c_line = self._translate(insn, func)
             if c_line:
-                if insn.comment.startswith("patch "):
-                    func.body_lines.append(f"    /* {insn.comment} */")
+                # The comment is optional: tests build instructions as SimpleNamespace objects.
+                comment = getattr(insn, "comment", None)
+                if comment and comment.startswith("patch "):
+                    func.body_lines.append(f"    /* {comment} */")
                 func.body_lines.append(f"    {c_line}")
 
         # An in-range branch target with no decoded instruction at its address
