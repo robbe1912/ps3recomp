@@ -569,9 +569,6 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc) {
             (uint32_t)ctx->host_depth < (dlim >> 1) &&
             (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK) &&
             (!g_spu_trampoline_fn || g_spu_trampoline_fn == spu_indirect_branch)
-#ifdef _WIN32
-            && !lt_enabled()
-#endif
             , 1)) {
         g_spu_trampoline_fn = 0;
         ctx->drain_ret_pc = 0;
