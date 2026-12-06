@@ -108,6 +108,9 @@ static const volatile spu_sf_vec4 spu_sf_probe_mul = { { 0x00000001u, 0x80000001
 /* 1 when the host mode is the mode of a scope. Call it only inside a scope:
  * step B raises the denormal flag without DAZ. */
 static __attribute__((always_inline)) inline int spu_sf_probe(void) {
+    /* The probe and the fast forms raise SSE flags. A caller without all six
+     * exception masks set would trap, so it takes the earlier path. */
+    if ((_mm_getcsr() & 0x1f80u) != 0x1f80u) return 0;
     const __m128 input = _mm_castsi128_ps(spu_sf_probe_input.v);
     const __m128i sum = _mm_castps_si128(_mm_add_ps(input, _mm_castsi128_ps(spu_sf_probe_add.v)));
     if (_mm_movemask_epi8(_mm_cmpeq_epi32(sum, spu_sf_probe_sum.v)) != 0xffff) return 0;
