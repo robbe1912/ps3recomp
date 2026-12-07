@@ -981,6 +981,7 @@ static inline void spu_pchist_tick(const spu_context* ctx)
 #define SPU_LAUNCH_NO_LS0_END 4   /* SPU_NO_LS0_END: no LS-0 job completion */
 #define SPU_LAUNCH_STEPTRACE  8   /* SPU_STEPTRACE selects an image */
 #define SPU_LAUNCH_JOBDRAIN  16   /* SPU_JOBDRAIN */
+#define SPU_LAUNCH_QUIET_IMAGES 32 /* SPU_LAUNCH_QUIET_IMAGES names one image or more */
 SPU_GATE int g_spu_launch_options = 0;
 /* Stack-reset entries that spu_register_stack_reset_entry (spu_channels.c)
  * has registered. A title registers them before its SPU work starts. */
@@ -1008,10 +1009,40 @@ enum {
     SPU_ADM_NO_LS0_END          = 1u<<6,  /* SPU_NO_LS0_END is set */
     SPU_ADM_LAUNCH_QUIET_POLICY = 1u<<7,  /* policy context: the launch check only counts steps */
     SPU_ADM_LAUNCH_QUIET_JOB    = 1u<<8,  /* job context: the launch check has nothing to do */
+    SPU_ADM_LAUNCH_QUIET_IMAGE  = 1u<<10, /* job context: SPU_LAUNCH_QUIET_IMAGES is read, the image decides */
     SPU_ADM_GATE                = 1u<<9,  /* PROBE, STOP, IMAGE and SVC are taken */
     SPU_ADM_UNRESOLVED          = 1u<<31  /* returned by spu_admission_read, never stored */
 };
 SPU_GATE int g_spu_admission = 0;
+
+/* SPU_LAUNCH_QUIET_IMAGES=<id>[,<id>...]: the job images whose lifted entries
+ * skip the LS-0 job end of spu_task_launch_check (spu_hop_launch). One bit per
+ * image id, 0 to SPU_LAUNCH_QUIET_MAX - 1. spu_launch_flags_init of spu_drain.c
+ * reads the list one time per process. It writes the list before it publishes
+ * the flag SPU_LAUNCH_QUIET_IMAGES. A lane that sees the flag and not yet the
+ * list makes the call, as without the list. The words are relaxed atomics, as
+ * the option words (spu_owned_word_load of spu_native_owned.h). */
+#define SPU_LAUNCH_QUIET_MAX 256
+SPU_GATE uint64_t g_spu_launch_quiet[SPU_LAUNCH_QUIET_MAX / 64] = {0, 0, 0, 0};
+static inline uint64_t spu_launch_quiet_load(const uint64_t* word) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return *(const volatile uint64_t*)word;
+#else
+    return __atomic_load_n(word, __ATOMIC_RELAXED);
+#endif
+}
+static inline void spu_launch_quiet_store(uint64_t* word, uint64_t value) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedExchange64((volatile __int64*)word, (__int64)value);
+#else
+    __atomic_exchange_n(word, value, __ATOMIC_RELAXED);
+#endif
+}
+/* 1 when the list names the image. */
+static inline int spu_launch_image_quiet(int image_id) {
+    const unsigned id = (unsigned)image_id;
+    return id < SPU_LAUNCH_QUIET_MAX && ((spu_launch_quiet_load(&g_spu_launch_quiet[id >> 6]) >> (id & 63)) & 1u);
+}
 
 /* The two hooks of one trampoline hop, inline in each translation unit that
  * includes this header. Each hook reads the admission word. With its bit set,
@@ -1024,13 +1055,19 @@ static inline void spu_hop_lockstep(spu_context* ctx) {
 /* spu_task_launch_check counts the steps of a job and holds the trace options.
  * Without a trace option, a policy context has only the step count. A job
  * context (policy_mode 0) has also the stack-reset entries and the LS-0 job
- * end, so the word permits the skip only without both. The flow record of the
- * policy module is armed per run, so it is read on each hop. */
+ * end, so the word permits the skip only without both. The list of
+ * SPU_LAUNCH_QUIET_IMAGES permits the skip for a named job image while no
+ * entry is registered and no trace option is on: the step is counted, and the
+ * LS-0 job end is not tested. The flow record of the policy module is armed
+ * per run, so it is read on each hop. */
 static inline void spu_hop_launch(spu_context* ctx, void* fn) {
     const int admission = g_spu_admission;
-    if (__builtin_expect(admission & (ctx->policy_mode ? SPU_ADM_LAUNCH_QUIET_POLICY
-                                                       : SPU_ADM_LAUNCH_QUIET_JOB), 1) &&
-        g_pm_flow_ctx != (void*)ctx) {
+    /* The word permits the skip for the context kind, or for a job image that
+     * SPU_LAUNCH_QUIET_IMAGES names. */
+    int quiet = admission & (ctx->policy_mode ? SPU_ADM_LAUNCH_QUIET_POLICY : SPU_ADM_LAUNCH_QUIET_JOB);
+    if (__builtin_expect(!quiet && (admission & SPU_ADM_LAUNCH_QUIET_IMAGE) && !ctx->policy_mode, 0))
+        quiet = spu_launch_image_quiet(ctx->image_id);
+    if (__builtin_expect(quiet && g_pm_flow_ctx != (void*)ctx, 1)) {
         if (!(admission & SPU_ADM_NO_LS0_END)) ++ctx->steps;
         return;
     }
