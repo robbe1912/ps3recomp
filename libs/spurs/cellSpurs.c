@@ -42,6 +42,79 @@ uint32_t g_ydkj_real_spurs_ea   = 0;   /* real CellSpurs instance EA (for the ta
 #include <pthread.h>
 #include <time.h>
 #endif
+/* SPURS_TASKSET_TRACE does not change while the game runs. Read it one time. */
+static int taskset_trace_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("SPURS_TASKSET_TRACE") ? 1 : 0;
+    return enabled;
+}
+
+/* Size of a task image: the value of spu_elf_image_size(image, 2 MiB). The
+ * size follows from the ELF header and from the program and section header
+ * tables of the image. A step of a game creates its tasks of one image in a
+ * row. After the image is measured twice in a row, its size is kept with a
+ * copy of those bytes; a changed byte gives a new measurement, so the result
+ * is the same as without the kept size. An image with a small entry size, a
+ * header table above TASK_IMAGE_TABLE_MAX or a table outside the measured
+ * bytes is measured every time. */
+#define TASK_IMAGE_BYTES 0x200000u
+#define TASK_IMAGE_HEADER 0x34u
+#define TASK_IMAGE_TABLE_MAX 4096u
+static SRWLOCK s_task_image_lock = SRWLOCK_INIT;
+static const uint8_t* s_task_image;      /* the kept image, NULL = none */
+static const uint8_t* s_task_image_prev; /* the image of the last measurement */
+static size_t s_task_image_size;
+static uint32_t s_task_image_at[2], s_task_image_bytes[2];
+static uint8_t s_task_image_header[TASK_IMAGE_HEADER];
+static uint8_t s_task_image_tables[2][TASK_IMAGE_TABLE_MAX];
+
+static uint32_t task_image_be32(const uint8_t* p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static uint32_t task_image_be16(const uint8_t* p) { return (uint32_t)((p[0] << 8) | p[1]); }
+
+static size_t task_image_size(const uint8_t* image)
+{
+    if (!image) return 0;
+    AcquireSRWLockExclusive(&s_task_image_lock);
+    if (image == s_task_image &&
+        !memcmp(image, s_task_image_header, sizeof s_task_image_header) &&
+        !memcmp(image + s_task_image_at[0], s_task_image_tables[0], s_task_image_bytes[0]) &&
+        !memcmp(image + s_task_image_at[1], s_task_image_tables[1], s_task_image_bytes[1])) {
+        size_t size = s_task_image_size;
+        ReleaseSRWLockExclusive(&s_task_image_lock);
+        return size;
+    }
+    int twice = image == s_task_image_prev;
+    s_task_image_prev = image;
+    ReleaseSRWLockExclusive(&s_task_image_lock);
+    size_t size = spu_elf_image_size(image, TASK_IMAGE_BYTES);
+    if (!size || !twice) return size;
+    /* spu_elf_image_size has read the header: the magic is valid. */
+    uint32_t at[2] = {task_image_be32(image + 0x1C), task_image_be32(image + 0x20)};
+    uint32_t entry[2] = {task_image_be16(image + 0x2A), task_image_be16(image + 0x2E)};
+    uint32_t bytes[2] = {task_image_be16(image + 0x2C) * entry[0],
+                         task_image_be16(image + 0x30) * entry[1]};
+    /* The copy must hold every byte the size reads: the entry sizes, the
+     * table limits, and the tables inside the measured bytes. */
+    if (entry[0] < 0x14u || entry[1] < 0x18u) return size;
+    for (int t = 0; t < 2; t++)
+        if (bytes[t] > TASK_IMAGE_TABLE_MAX || (uint64_t)at[t] + bytes[t] > TASK_IMAGE_BYTES)
+            return size;
+    AcquireSRWLockExclusive(&s_task_image_lock);
+    s_task_image = image;
+    s_task_image_size = size;
+    memcpy(s_task_image_at, at, sizeof at);
+    memcpy(s_task_image_bytes, bytes, sizeof bytes);
+    memcpy(s_task_image_header, image, sizeof s_task_image_header);
+    memcpy(s_task_image_tables[0], image + at[0], bytes[0]);
+    memcpy(s_task_image_tables[1], image + at[1], bytes[1]);
+    ReleaseSRWLockExclusive(&s_task_image_lock);
+    return size;
+}
+
 
 /* ---------------------------------------------------------------------------
  * Internal workload tracking
@@ -1155,7 +1228,7 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
              * pointer that reads back 0 (the task GETs from EA 0 -> some field of
              * its work descriptor is null in our run). Each of the 4 arg words that
              * looks like a valid guest EA gets 64 bytes dumped as BE u32s. */
-            if (getenv("SPURS_TASKSET_TRACE")) {
+            if (taskset_trace_enabled()) {
                 for (int a = 0; a < 4; a++) {
                     uint32_t p = task_arg[a];
                     if (p < 0x10000 || p >= 0x50000000u) continue;   /* not a plausible EA */
@@ -1218,7 +1291,7 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
                  * pointer to host memory for fingerprint+load, but keep context
                  * as the guest EA (the SPU job's DMA uses guest EAs / r3). */
                 const uint8_t* host_elf = GUEST_PTR(elf, const uint8_t*);
-                size_t sz = spu_elf_image_size(host_elf, 2u * 1024 * 1024);
+                size_t sz = task_image_size(host_elf);
                 if (sz)
                     /* Async: SPURS tasks are persistent workers — running them
                      * inline would block this PPU thread forever (deadlock). */
