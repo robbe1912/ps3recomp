@@ -481,6 +481,7 @@ static struct SpursInst {
     uint64_t trace_instance, trace_dispatch;
 #endif
 } s_inst[MAX_SPURS_INST];
+#include "spurs_lane_hold.h"   /* SPURS_LANE_HOLD: one lane stays free for the waited workload */
 static uint64_t s_spurs_idle_worker_wakes;
 static uint64_t s_spurs_self_picks;
 static SRWLOCK s_inst_directory_lock = SRWLOCK_INIT;
@@ -1894,6 +1895,9 @@ static int spurs_pick(struct SpursInst* si, struct SpursPmSlot* slot, int wanted
     const u32 ea = si->ea;
     const u32 sn = slot->spu_num;
     const u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
+#if PS3_SPURS_LANE_HOLD
+    int wanted_here = 0;   /* the wanted workload can run on this lane when it has demand */
+#endif
     if (wanted >= 0) spurs_wait_priority_wait();
     for (u32 checked = 0; checked < spurs_wait_priority_count(wanted); checked++) {
         int at = spurs_wait_priority_at(wanted, &si->cursor, checked);
@@ -1909,6 +1913,9 @@ static int spurs_pick(struct SpursInst* si, struct SpursPmSlot* slot, int wanted
         if (!maxcont || si->active[wid] >= maxcont) continue;
         WklPm* pm = spurs_resolve_pm(wid);
         if (!pm) continue;
+#if PS3_SPURS_LANE_HOLD
+        if ((int)wid == wanted) wanted_here = 1;   /* each check but the one for demand passed */
+#endif
         u32 signal = vm_read16(ea + SPURS_WKL_SIGNAL1);
         u32 ready = vm_read8(ea + SPURS_WKL_READY1 + wid);
         int kicked = ready || (signal & (0x8000u >> wid));
@@ -1917,6 +1924,15 @@ static int spurs_pick(struct SpursInst* si, struct SpursPmSlot* slot, int wanted
                         (mode == SPURS_PICK_SELF && si->idle[wid]) ||
                         (mode == SPURS_PICK_FULL && (si->pass_no & ((1u << si->idle[wid]) - 1)))))
             continue;
+#if PS3_SPURS_LANE_HOLD
+        /* SPURS_LANE_HOLD=1: the lane stays free for the wanted workload while
+         * the other workloads hold the other lanes. No job and no poll of
+         * another workload runs on it. */
+        if ((int)wid != wanted && spurs_lane_hold(si, wanted, wanted_here)) {
+            spurs_lane_hold_block();
+            continue;
+        }
+#endif
         slot->fn = pm->fn; slot->image_id = pm->image_id;
         slot->pm = vm_base + (u32)(uintptr_t)s_workloads[wid].pm;
         slot->pm_size = s_workloads[wid].sizePm;
@@ -1952,6 +1968,9 @@ static int spurs_pick(struct SpursInst* si, struct SpursPmSlot* slot, int wanted
         slot->busy = 1;
         return 1;
     }
+#if PS3_SPURS_LANE_HOLD
+    if (spurs_lane_hold(si, wanted, wanted_here)) spurs_lane_hold_wait();
+#endif
     return 0;
 }
 
@@ -2110,6 +2129,9 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         }
         ReleaseSRWLockExclusive(&s_workload_registry_lock);
         spurs_wait_priority_report(GetTickCount());
+#if PS3_SPURS_LANE_HOLD
+        spurs_lane_hold_report(GetTickCount());
+#endif
     }
     ReleaseSRWLockExclusive(&si->lock);
     if (wake_mask) spurs_wake_mask(si, wake_mask);

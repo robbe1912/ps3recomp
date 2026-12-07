@@ -1,0 +1,43 @@
+name: SPURS lane hold
+on:
+  push:
+    branches: [master, main, combined, 'codex/**', 'perf/**']
+    paths:
+      - 'libs/spurs/**'
+      - 'tests/test_spurs_lane_hold.c'
+      - 'tests/spurs_scheduler_observer_fixture.h'
+      - 'tools/test_spurs_lane_hold.py'
+      - '.github/workflows/spurs-lane-hold.yml'
+  pull_request:
+    paths:
+      - 'libs/spurs/**'
+      - 'tests/test_spurs_lane_hold.c'
+      - 'tests/spurs_scheduler_observer_fixture.h'
+      - 'tools/test_spurs_lane_hold.py'
+      - '.github/workflows/spurs-lane-hold.yml'
+  workflow_dispatch:
+jobs:
+  lane-hold:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - run: python tools/test_spurs_lane_hold.py --mutants --syntax --output build/spurs-lane-hold-tests
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lane-hold-${{ matrix.os }}
+          path: |
+            build/spurs-lane-hold-tests/**/*.log
+            build/spurs-lane-hold-tests/**/*.json
+          retention-days: 5
