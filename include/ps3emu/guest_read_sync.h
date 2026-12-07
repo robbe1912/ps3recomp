@@ -15,7 +15,9 @@ extern volatile unsigned char vm_read_sync_pages[1u << 20];
  * `vm_cpu_read_sync` reads no table byte. One merged definition per program
  * (like ps3_vm_watch_hook in vm_watch_hooks.h): a unit that calls
  * `vm_cpu_read_sync` without runtime/memory/guest_read_sync.c still links. */
-#if defined(_MSC_VER)
+/* selectany on Windows with every compiler, weak elsewhere: see the comment
+ * on ps3_vm_watch_hook. */
+#if defined(_WIN32)
 __declspec(selectany) volatile uint32_t vm_read_sync_any = 0;
 #else
 __attribute__((weak)) volatile uint32_t vm_read_sync_any = 0;

@@ -42,7 +42,11 @@ typedef struct {
      * with an access error. Fatal in strict mode, naming `site`. */
     void (*note_write_check)(int failed_access, const char* site);
 } ps3_vm_watch_hooks;
-#ifdef _MSC_VER
+/* One merged definition per program: selectany on Windows (PE) with every
+ * compiler, a weak definition elsewhere. GNU as (MinGW GCC) adds the section
+ * offset of a weak definition to each reference to it. A weak object that
+ * does not start its section then gets a wrong address. */
+#if defined(_WIN32)
 __declspec(selectany) ps3_vm_watch_hooks ps3_vm_watch_hook = {0};
 #else
 __attribute__((weak)) ps3_vm_watch_hooks ps3_vm_watch_hook = {0};
