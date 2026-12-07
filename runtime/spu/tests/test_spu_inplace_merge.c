@@ -54,10 +54,6 @@ void spu_overlay_note_get(spu_context* c, uint32_t ea, const uint8_t* p, uint32_
 { (void)c; (void)ea; (void)p; (void)n; }
 int spu_coh_is_reserved(uint32_t ea) { (void)ea; return 0; }
 void spu_coh_notify_write(uint32_t ea) { (void)ea; }
-int g_spu_job_dump = -1;
-void spu_job_dump_dma(const struct spu_context* ctx, uint32_t lsa, uint32_t ea,
-                      uint32_t size, uint32_t cmd, int is_get, const uint8_t* bytes)
-{ (void)ctx; (void)lsa; (void)ea; (void)size; (void)cmd; (void)is_get; (void)bytes; }
 void spu_coh_notify_write_except(uint32_t ea, const void* c) { (void)ea; (void)c; }
 void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
