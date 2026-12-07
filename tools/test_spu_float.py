@@ -13,6 +13,7 @@ import random
 import shutil
 import subprocess
 import time
+import spu_owned_options
 
 ROOT=Path(__file__).resolve().parents[1]
 SOURCE='https://arcb.csc.ncsu.edu/~mueller/cluster/ps3/SDK3.0/docs/arch/SPU_ISA_v1.2_27Jan2007_pub.pdf'
@@ -95,11 +96,29 @@ def main():
     if os.name=='nt':
         cmd=[compiler,'/nologo','/O2','/fp:strict','/I'+str(header_root),str(source),'/Fe'+str(exe),'/Fo'+str(out)+'/']
     else:
-        cmd=[compiler,'-O2','-std=c11','-ffp-contract=off','-I',str(header_root),str(source),'-o',str(exe)]
+        # The interpreter unit calls clock_gettime (spu_interp.c, spu_native_owned.h).
+        # Strict -std=c11 hides that POSIX declaration on glibc, so the
+        # interpreter build uses GNU mode like the other interpreter fixtures;
+        # -ffp-contract=off keeps the same ISO float behaviour.
+        std='-std=gnu11' if args.interpreter else '-std=c11'
+        cmd=[compiler,'-O2',std,'-ffp-contract=off','-I',str(header_root),str(source),'-o',str(exe)]
     if (header_root/'runtime/spu/spu_float_simd.c').exists():
         cmd += [('/D' if os.name=='nt' else '-D')+'SPU_FLOAT_SIMD_TEST',str(header_root/'runtime/spu/spu_float_simd.c')]
     if args.interpreter:
-        cmd += [('/D' if os.name=='nt' else '-D')+'SPU_FLOAT_INTERPRETER',str(header_root/'runtime/spu/spu_interp.c')]
+        # spu_interp.c reaches the owned-job option readers and the policy
+        # service state that spu_channels.c defines. This CPU-only fixture does
+        # not link that unit, so the shared harness helper extracts the readers
+        # verbatim: the fixture reads SPU_NATIVE_OWNED_JOBS and the observation
+        # options exactly as the runtime does, and rejects a bad value the same
+        # way. The include dirs match the extracted unit, which includes
+        # spu_native_owned.h and ps3emu/native_atomic_observer.h by their names.
+        owned=out/'owned-options.c'
+        owned.write_text(spu_owned_options.source(header_root))
+        cmd += [('/D' if os.name=='nt' else '-D')+'SPU_FLOAT_INTERPRETER',
+                str(header_root/'runtime/spu/spu_interp.c'),
+                ('/I' if os.name=='nt' else '-I')+str(header_root/'include'),
+                ('/I' if os.name=='nt' else '-I')+str(header_root/'runtime/spu'),
+                str(owned)]
     if os.name!='nt':
         cmd += ['-lm'] # GNU linkers resolve libraries after their consuming objects.
     build=subprocess.run(cmd,capture_output=True,text=True)
