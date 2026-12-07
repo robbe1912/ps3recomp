@@ -58,6 +58,7 @@ add_executable(sync_stress
     "${RUNTIME_SYNC_DIR}/sys_semaphore.c"
     "${RUNTIME_SYNC_DIR}/sys_event.c"
     "${RUNTIME_SYNC_DIR}/sys_rwlock.c"
+    "${PS3RECOMP_TREE_ROOT}/runtime/spu/tests/spu_ls_watch_state.c"
 )
 if(NOT WIN32)
     # The Win32 handle, wait and thread API the harness drives.
@@ -68,6 +69,7 @@ endif()
 target_include_directories(sync_stress PRIVATE
     "${RUNTIME_SYNC_DIR}"
     "${PS3RECOMP_TREE_ROOT}/runtime"
+    "${PS3RECOMP_TREE_ROOT}/runtime/spu"
     "${PS3RECOMP_TREE_ROOT}/include"
 )
 
