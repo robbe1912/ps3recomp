@@ -1048,7 +1048,36 @@ void cellGcmTickFlip(void)
 /* GCM_FLIP_AT_TAKE=1: cellGcm_take_flip_pending_synced calls this when the
  * frame clock has taken a frame for present. Returns 1 when it completed the
  * current flip. */
-#define GCM_VBLANK_PERIOD_NS 16683333ull   /* 59.94 Hz */
+/* GCM_VBLANK_PERIOD_NS=<ns> overrides the emulated vblank period, the minimum
+ * interval the take keeps between flip completions: 33366667 holds a run at
+ * 30 FPS, 25000000 at 40 FPS. The default is the constant every run had
+ * before. The variable is read once, at the first take; a value that is not a
+ * plain number inside 8 ms to 100 ms is ignored, so a typo cannot park a
+ * completion for minutes or spin the completion at kilohertz. The take runs on
+ * the frame-clock thread only, so the cached answer needs no lock. */
+#define GCM_VBLANK_PERIOD_DEFAULT_NS 16683333ull   /* 59.94 Hz */
+#define GCM_VBLANK_PERIOD_MIN_NS 8000000ull
+#define GCM_VBLANK_PERIOD_MAX_NS 100000000ull
+static u64 s_vblank_period_ns;
+static u64 gcm_vblank_period_ns(void)
+{
+    if (!s_vblank_period_ns) {
+        s_vblank_period_ns = GCM_VBLANK_PERIOD_DEFAULT_NS;
+        const char* e = getenv("GCM_VBLANK_PERIOD_NS");
+        if (e) {
+            char* end = NULL;
+            unsigned long long v = strtoull(e, &end, 10);
+            if (end != e && *end == '\0' &&
+                v >= GCM_VBLANK_PERIOD_MIN_NS && v <= GCM_VBLANK_PERIOD_MAX_NS) {
+                s_vblank_period_ns = (u64)v;
+                fprintf(stderr, "[gcm] vblank period %llu ns (GCM_VBLANK_PERIOD_NS)%c",
+                        (unsigned long long)v, 10);
+            }
+        }
+    }
+    return s_vblank_period_ns;
+}
+
 static int gcm_flip_complete_taken_locked(u64 min_interval_ns)
 {
     if (!gcm_flip_at_take()) return 0;
@@ -1571,7 +1600,7 @@ int cellGcm_take_flip_pending_synced(void)
     s_flip_present_gen = s_flip_drained_gen;
     ReleaseSRWLockExclusive(&s_flip_lock);
     cellGcm_flip_lat_present(0);
-    gcm_flip_complete_taken(GCM_VBLANK_PERIOD_NS);
+    gcm_flip_complete_taken(gcm_vblank_period_ns());
     return 1;
 }
 
