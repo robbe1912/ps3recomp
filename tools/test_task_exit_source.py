@@ -37,7 +37,7 @@ def main():
         command = [compiler,'/nologo','/TC','/O1',*[f'/I{p}' for p in includes],*[f'/D{d}' for d in definitions],str(out/'fixture.c'),str(ROOT/'runtime/spu/spu_task_lifecycle.c'),str(ROOT/'runtime/spu/tests/spu_ls_watch_state.c'),f'/Fo{out}/',f'/Fe{out}/fixture.exe']
         exe = out/'fixture.exe'
     else:
-        command = [os.environ.get('CC','cc'),'-std=gnu17','-D_GNU_SOURCE','-pthread',*[f'-I{p}' for p in includes],*[f'/D{d}' for d in definitions],str(out/'fixture.c'),str(ROOT/'runtime/spu/spu_task_lifecycle.c'),str(ROOT/'runtime/spu/tests/spu_ls_watch_state.c'),'-o',str(out/'fixture')]
+        command = [os.environ.get('CC','cc'),'-std=gnu17','-D_GNU_SOURCE','-pthread',*[f'-I{p}' for p in includes],*[f'-D{d}' for d in definitions],str(out/'fixture.c'),str(ROOT/'runtime/spu/spu_task_lifecycle.c'),str(ROOT/'runtime/spu/tests/spu_ls_watch_state.c'),'-o',str(out/'fixture')]
         exe = out/'fixture'
     build = subprocess.run(command,capture_output=True,timeout=120); (out/'build.log').write_bytes(build.stdout+build.stderr)
     if build.returncode:
