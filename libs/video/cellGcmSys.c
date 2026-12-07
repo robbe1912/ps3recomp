@@ -1915,15 +1915,21 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 if (base_ea) {
                     if (type == 0) {
                         u32 end_m = method + (count - 1u) * 4u;
+                        /* Ranges with 0x50, 0x1800 or 0x1A8 go to the generic
+                         * loop: the reference queue, the report writes and the
+                         * report location live there, not in rsx_process_method. */
                         if (!((method <= 0x50u && end_m >= 0x50u) ||
-                              (method <= 0x1800u && end_m >= 0x1800u))) {
+                              (method <= 0x1800u && end_m >= 0x1800u) ||
+                              (method <= 0x1A8u && end_m >= 0x1A8u))) {
                             u32 m = method;
                             for (u32 i = 0; i < count; i++, m += 4u)
                                 rsx_process_method(&s_state, m, vm_read32(base_ea + i * 4u));
                             s_fifo_getoff += 4u + count * 4u;
                             continue;
                         }
-                    } else if (method != 0x50u && method != 0x1800u) {
+                    } else if (method != 0x50u && method != 0x1800u && method != 0x1A8u) {
+                    /* 0x1A8 (report location) and 0x1800 need s_report_dma of the
+                     * generic block below, as 0x50 needs the reference queue. */
                         for (u32 i = 0; i < count; i++)
                             rsx_process_method(&s_state, method, vm_read32(base_ea + i * 4u));
                         s_fifo_getoff += 4u + count * 4u;
@@ -2019,7 +2025,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      * area. Sample counts are not measured, so a ZPASS query
                      * reports "visible" -- the conservative answer; reading 0
                      * tells the title every queried object is occluded. */
-                    if (m == 0x1A8) s_report_dma = vm_read32(dea);
+                    if (m == 0x1A8) s_report_dma = dval;
                     if (m == 0x1800) {
                         const u32 off = dval & 0xFFFFFFu, idx = off / 16u;
                         const u32 val = (dval >> 24) == 1u ? 0xFFFFu : 0u;
