@@ -89,12 +89,19 @@ def production():
         'static uint16_t rd_be16(const uint8_t* p)', 'static uint32_t rd_be32(const uint8_t* p)',
         'size_t spu_elf_image_size(const uint8_t* image, size_t max_avail)'))
     create = function(helpers, 's32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,')
-    if create.count('if (taskset_trace_enabled()) {') != 1 or 'getenv(' in create:
+    if create.count('if (taskset_trace_enabled()) {') != 1 or (
+            'getenv(' in create and 'static int task_log = -1;' not in create):
         raise SystemExit('FAIL source: cellSpursCreateTask must read the trace switch through the helper')
     if create.count('size_t sz = task_image_size(host_elf);') != 1 or 'spu_elf_image_size(' in create:
         raise SystemExit('FAIL source: cellSpursCreateTask must take the image size from the helper')
-    if helpers.count('getenv("SPURS_TASKSET_TRACE")') != 1 or block.count('#define TASK_IMAGE_BYTES 0x200000u') != 1:
-        raise SystemExit('FAIL source: one read of the switch and a 2 MiB limit')
+    # The switch may also be read outside the helper by a one-time static cache
+    # (the #374 opt-in task log reads it once for its success line). Every read
+    # must sit behind such a cache: a read with no cache would call getenv on
+    # every task, the cost the helper removes.
+    caches = ('static int enabled = -1;' in helpers) + ('static int task_log = -1;' in helpers)
+    if helpers.count('getenv("SPURS_TASKSET_TRACE")') != caches or \
+            block.count('#define TASK_IMAGE_BYTES 0x200000u') != 1:
+        raise SystemExit('FAIL source: every read of the switch is a one-time cache, and a 2 MiB limit')
     return block, loader
 
 
