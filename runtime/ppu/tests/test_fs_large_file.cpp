@@ -17,8 +17,7 @@
 #  include <windows.h>
 #  include <winioctl.h>
 #  include <dbghelp.h>
-#  include <csignal>
-#  include <exception>
+#  include <signal.h>
 #endif
 
 #ifdef _WIN32
@@ -33,16 +32,6 @@ static void crash_address(const char* what, DWORD64 addr)
     }
     fprintf(stderr, "[crash] %-5s 0x%016llX %s+0x%llX\n", what, (unsigned long long)addr, path,
             (unsigned long long)(addr - base));
-}
-
-/* DIAG (temporary): nearest export of one frame, where dbghelp has one. */
-static void crash_symbol(DWORD64 addr)
-{
-    char buffer[sizeof(SYMBOL_INFO) + 512]; SYMBOL_INFO* si = (SYMBOL_INFO*)buffer;
-    memset(si, 0, sizeof buffer); si->SizeOfStruct = sizeof(SYMBOL_INFO); si->MaxNameLen = 511;
-    DWORD64 disp = 0;
-    if (SymFromAddr(GetCurrentProcess(), addr, &disp, si))
-        fprintf(stderr, "[crash]        in %s+0x%llx\n", si->Name, (unsigned long long)disp);
 }
 
 static LONG WINAPI crash_report(EXCEPTION_POINTERS* ep)
@@ -64,7 +53,6 @@ static LONG WINAPI crash_report(EXCEPTION_POINTERS* ep)
             if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, proc, GetCurrentThread(), &sf, &ctx, NULL,
                              SymFunctionTableAccess64, SymGetModuleBase64, NULL) || !sf.AddrPC.Offset) break;
             crash_address("frame", sf.AddrPC.Offset);
-            crash_symbol(sf.AddrPC.Offset);
         }
         SymCleanup(proc);
     }
@@ -89,13 +77,6 @@ static void crash_signal(int sig)
     fprintf(stderr, "[crash] signal %d\n", sig);
     fflush(stderr);
     _exit(128 + sig);
-}
-
-/* An uncaught exception ends in std::terminate, which calls abort(). */
-static void crash_terminate()
-{
-    fprintf(stderr, "[crash] terminate called\n");
-    fflush(stderr);
 }
 #endif
 
@@ -171,35 +152,21 @@ int main(int argc, char** argv)
     SetUnhandledExceptionFilter(crash_report);
     _set_invalid_parameter_handler(crash_invalid_parameter);
     signal(SIGABRT, crash_signal);
-    std::set_terminate(crash_terminate);
-    /* DIAG (temporary): where this runs. */
-    { char root[4] = ""; char fsname[64] = "?"; DWORD serial = 0, maxlen = 0, flags = 0;
-      ULARGE_INTEGER freeb, totalb, totalfree;
-      if (dir[1] == ':') { root[0] = dir[0]; root[1] = ':'; root[2] = '\\'; }
-      if (*root && GetVolumeInformationA(root, NULL, 0, &serial, &maxlen, &flags, fsname, sizeof fsname))
-          fprintf(stderr, "[diag] dir %s on %s\n", dir, fsname);
-      if (*root && GetDiskFreeSpaceExA(root, &freeb, &totalb, &totalfree))
-          fprintf(stderr, "[diag] free %llu MiB of %llu MiB\n",
-                  (unsigned long long)freeb.QuadPart >> 20, (unsigned long long)totalb.QuadPart >> 20); }
 #endif
     int mk = make_sparse(host);
 #ifdef _WIN32
-    fprintf(stderr, "[diag] make_sparse %d attrs=0x%lX\n", mk, (unsigned long)GetFileAttributesA(host));
-    /* DIAG (temporary): the CRT calls of cellFsOpen/Lseek/Read on a second handle. */
-    { int hfd = open(host, O_RDONLY | O_BINARY, 0666);
-      FILE* f = hfd >= 0 ? fdopen(hfd, "rb") : NULL;
-      fprintf(stderr, "[diag] open=%d fdopen=%p\n", hfd, (void*)f);
-      if (f) {
-          fprintf(stderr, "[diag] fseeki64=%d\n", _fseeki64(f, (int64_t)MARK_OFF, SEEK_SET));
-          errno = 0;
-          fprintf(stderr, "[diag] ftelli64=%lld ftell=%ld errno=%d\n", (long long)_ftelli64(f), ftell(f), errno);
-          char b[8] = ""; size_t n = fread(b, 1, 4, f);
-          fprintf(stderr, "[diag] fread=%zu %.4s\n", n, b);
-          fclose(f); } }
-      /* Deliberate crash, to exercise the report locally: FS_DIAG_CRASH=1. */
-      if (getenv("FS_DIAG_CRASH")) { fprintf(stderr, "[diag] deliberate crash\n"); fflush(stderr);
-          if (getenv("FS_DIAG_CRASH")[0] == '2') { volatile size_t n = strlen((const char*)0x1); (void)n; }
-          volatile int* zero = 0; *zero = 1; }
+    if (mk) {
+        /* Name the volume. The sparse file needs a file system with sparse
+         * files, and space for the marker. */
+        char root[4] = ""; char fsname[64] = "?";
+        ULARGE_INTEGER freeb, totalb, totalfree;
+        if (dir[1] == ':') { root[0] = dir[0]; root[1] = ':'; root[2] = '\\'; }
+        if (GetVolumeInformationA(root, NULL, 0, NULL, NULL, NULL, fsname, sizeof fsname))
+            fprintf(stderr, "[diag] directory %s is on %s\n", dir, fsname);
+        if (GetDiskFreeSpaceExA(root, &freeb, &totalb, &totalfree))
+            fprintf(stderr, "[diag] free %llu MiB of %llu MiB\n",
+                    (unsigned long long)freeb.QuadPart >> 20, (unsigned long long)totalb.QuadPart >> 20);
+    }
 #endif
     if (mk == -2) { remove(host); printf("SKIP: the filesystem under %s cannot hold a sparse file\n", dir); return 0; }
     if (mk != 0) { remove(host); printf("FAIL: could not create %s\n", host); return 1; }
