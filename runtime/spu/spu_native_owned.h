@@ -6,12 +6,51 @@
 #ifndef SPU_NATIVE_OWNED_H
 #define SPU_NATIVE_OWNED_H
 #include "spu_context.h"
+#include "spu_job_dump.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
 int spu_native_owned_enabled(void);
 int spu_native_owned_image(void); /* zero means unrestricted */
 int spu_native_owned_observed(void);
+/* The option readers run once per process. They store the option value plus
+ * one with an atomic exchange into the three process-wide words below, and
+ * return the option value. */
+/* Process-wide option values as plain globals: the hot paths read them with
+ * one load and no TLS indirection or call. A word is 0 until the option is
+ * read the first time; then it holds the option value plus one, so that 0 is
+ * not mistaken for "not read". One merged definition per program, like the
+ * gate words in spu_context.h: a target links the readers or it does not,
+ * and the words exist in both cases. */
+SPU_GATE int g_spu_native_owned_mode = 0;     /* SPU_NATIVE_OWNED_JOBS */
+SPU_GATE int g_spu_native_owned_observed = 0; /* an observation option is on */
+SPU_GATE int g_spu_native_owned_image = 0;    /* SPU_NATIVE_OWNED_IMAGE */
+static inline int spu_owned_word_load(const int* word) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return *(const volatile int*)word;
+#else
+    return __atomic_load_n(word, __ATOMIC_RELAXED);
+#endif
+}
+static inline void spu_owned_word_store(int* word, int value) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedExchange((volatile long*)word, (long)value);
+#else
+    __atomic_exchange_n(word, value, __ATOMIC_RELAXED);
+#endif
+}
+static inline int spu_owned_jobs(void) {
+    int word = spu_owned_word_load(&g_spu_native_owned_mode);
+    return word ? word - 1 : spu_native_owned_enabled();
+}
+static inline int spu_owned_observed(void) {
+    int word = spu_owned_word_load(&g_spu_native_owned_observed);
+    return word ? word - 1 : spu_native_owned_observed();
+}
+static inline int spu_owned_image(void) {
+    int word = spu_owned_word_load(&g_spu_native_owned_image);
+    return word ? word - 1 : spu_native_owned_image();
+}
 void spu_native_owned_interpret(spu_context* ctx);
 /* Bounded native dispatcher call; ordinary stop/budget APIs stay reference. */
 uint32_t spu_interp_run_native_call(spu_context* ctx,uint32_t start,uint32_t stop);
@@ -38,16 +77,95 @@ void spu_pm_services_counters(uint64_t out[SPU_PM_SERVICES_COUNTERS]);
 extern int g_spu_pm_svc_on;
 int spu_pm_svc_can_run(const spu_context* ctx, uint32_t pc);
 void spu_pm_svc_drain_done(spu_context* ctx, uint32_t return_pc);
+/* The bracket a native service was entered from: the caller's context, the
+ * job's return pc and the bracket depth (spu_channels.c owns the scope). The
+ * admission test reads the context here without a call. */
+typedef struct { const spu_context* ctx; uint32_t ret; int depth; } svc_scope;
+SPU_GATE SPU_THREAD_LOCAL svc_scope g_spu_svc_scope = {0};
+
+/* Policy test. The drain loop makes this test one time per iteration and
+ * hands the result to spu_native_owned_run_ok. */
 static inline int spu_native_owned_policy(const spu_context* ctx) {
-    return ctx && ctx->policy_mode && spu_native_owned_enabled();
+    return ctx && ctx->policy_mode && spu_owned_jobs();
 }
-static inline int spu_native_owned_can_run(const spu_context* ctx, uint32_t pc) {
-    if (!spu_native_owned_policy(ctx) || ctx->image_id < 0 || !ctx->ls ||
+/* Admission of lifted code at `pc` in a policy context, without the policy
+ * test. Each line of the stop list makes the interpreter run the code
+ * instead of the lifted function:
+ *   image, local store, address range, alignment: no valid lifted code;
+ *   irq_frame, irq_saved, a pending interrupt: interrupt paths stay exact;
+ *   SPU_LS_WATCH, SPU_LS_LOWREAD, SPU_SMC_WATCH: the local store probes and
+ *     the watchpoints, with the invalidation of overwritten owners;
+ *   an observation option: tracing keeps the interpreter granularity.
+ * The job dump probe sees each address that this test examines.
+ *
+ * The state of the context is read on each call. The switches of the last two
+ * items come from the admission word (spu_context.h), which a job takes when
+ * it starts. Until the word holds them (without SPU_ADM_GATE), the test is
+ * the stop list of spu_native_owned_stop_reason, which reads each switch on
+ * the call: the two paths give the same result. */
+static inline int spu_native_owned_stop_reason(const spu_context* ctx, uint32_t pc);
+/* Takes the admission word from the switches that the runtime has read. The
+ * word holds nothing that was not read, and an unread switch keeps the call
+ * that reads it. The local store probes are read at their first accessor
+ * call, the owner image and the observation option at the first admission.
+ * Until then the word has no SPU_ADM_GATE: the test is the stop list of
+ * spu_native_owned_stop_reason, which reads each switch on the call, and the
+ * next call takes the word again. Each bit is the result of one per-call test:
+ *  - SPU_ADM_NO_LOCKSTEP: SPU_LOCKSTEP is off;
+ *  - SPU_ADM_NO_STACK_RESET: no stack-reset entry is registered;
+ *  - SPU_ADM_NO_LS0_END: SPU_NO_LS0_END is set;
+ *  - SPU_ADM_LAUNCH_QUIET_POLICY, SPU_ADM_LAUNCH_QUIET_JOB: the parts of
+ *    spu_task_launch_check that can act for a policy context or a job context;
+ *  - SPU_ADM_PROBE: the job dump is on (the probe keeps its per-call test);
+ *  - SPU_ADM_STOP: the three probes, the watch list or an observation option;
+ *  - SPU_ADM_IMAGE, SPU_ADM_SVC: the owner image limit, the native services.
+ * The code that reads a switch later (spu_launch_flags_init, ls_arm_now) and
+ * a registration call spu_admission_retake(), so that the next call takes
+ * the word again. */
+static inline __attribute__((noinline, cold)) unsigned spu_admission_read(void)
+{
+    unsigned admission = 0;
+    const int lockstep = g_yz_lockstep_on;
+    if (lockstep == 0) admission |= SPU_ADM_NO_LOCKSTEP;
+    const int stack = g_spu_stack_reset_n;
+    if (!stack) admission |= SPU_ADM_NO_STACK_RESET;
+    const int launch = spu_owned_word_load(&g_spu_launch_options);
+    if (launch) {
+        const int trace = launch & (SPU_LAUNCH_EXITTRACE | SPU_LAUNCH_STEPTRACE);
+        if (launch & SPU_LAUNCH_NO_LS0_END) admission |= SPU_ADM_NO_LS0_END;
+        if (!(trace | (launch & SPU_LAUNCH_JOBDRAIN))) admission |= SPU_ADM_LAUNCH_QUIET_POLICY;
+        if (!(trace | stack) && (launch & SPU_LAUNCH_NO_LS0_END)) admission |= SPU_ADM_LAUNCH_QUIET_JOB;
+    }
+    if (g_spu_job_dump && g_spu_ls_watch_n >= 0 && g_spu_ls_probe >= 0 && g_spu_smc_watch >= 0 &&
+        spu_owned_word_load(&g_spu_native_owned_observed) && spu_owned_word_load(&g_spu_native_owned_image)) {
+        admission |= SPU_ADM_GATE;
+        if (g_spu_job_dump > 0) admission |= SPU_ADM_PROBE;
+        if (g_spu_ls_watch_n > 0 || g_spu_ls_probe > 0 || g_spu_smc_watch > 0 ||
+            spu_owned_observed()) admission |= SPU_ADM_STOP;
+        if (spu_owned_image()) admission |= SPU_ADM_IMAGE;
+        if (g_spu_pm_svc_on) admission |= SPU_ADM_SVC;
+    }
+    spu_owned_word_store(&g_spu_admission, (int)admission);
+    return admission | (admission & SPU_ADM_GATE ? 0 : SPU_ADM_UNRESOLVED);
+}
+/* The admission word. A job takes it when it starts (spu_run_with_halt). */
+static inline unsigned spu_admission(void) {
+    int admission = spu_owned_word_load(&g_spu_admission);
+    return __builtin_expect(admission & SPU_ADM_GATE, 1) ? (unsigned)admission : spu_admission_read();
+}
+/* A registration after the word was taken: the next call takes the word again. */
+static inline void spu_admission_retake(void) { spu_owned_word_store(&g_spu_admission, 0); }
+static inline int spu_native_owned_run_ok(const spu_context* ctx, uint32_t pc) {
+    const unsigned admission = spu_admission();
+    if (__builtin_expect(admission & (SPU_ADM_UNRESOLVED | SPU_ADM_PROBE), 0)) {
+        if (g_spu_job_dump >= 0) spu_job_dump_probe(ctx, pc);
+        if (admission & SPU_ADM_UNRESOLVED) return !spu_native_owned_stop_reason(ctx, pc);
+    }
+    if (ctx->image_id < 0 || !ctx->ls ||
         pc >= SPU_LS_SIZE || (pc & 3) || ctx->irq_frame || ctx->irq_saved ||
         (ctx->int_enable && (ctx->event_status & ctx->event_mask)) ||
-        g_spu_ls_watch_n > 0 || g_spu_ls_probe > 0 || g_spu_smc_watch > 0 ||
-        spu_native_owned_observed()) return 0;
-    const int image = spu_native_owned_image();
+        (admission & SPU_ADM_STOP)) return 0;
+    const int image = (admission & SPU_ADM_IMAGE) ? spu_owned_image() : 0;
     for (unsigned i=0;i<sizeof(ctx->resident_code)/sizeof(ctx->resident_code[0]);++i) {
         if (!ctx->resident_code[i].image_id) continue;
         uint32_t base=ctx->resident_code[i].lsa, size=ctx->resident_code[i].size;
@@ -59,7 +177,199 @@ static inline int spu_native_owned_can_run(const spu_context* ctx, uint32_t pc) 
                size <= SPU_LS_SIZE-base;
     }
     if (image) return 0;
-    return g_spu_pm_svc_on && spu_pm_svc_can_run(ctx,pc);
+    /* spu_pm_svc_can_run returns 0 without a scope of this context: the scope
+     * is read here without the call. */
+    return (admission & SPU_ADM_SVC) && g_spu_svc_scope.ctx == ctx && spu_pm_svc_can_run(ctx,pc);
+}
+static inline int spu_native_owned_can_run(const spu_context* ctx, uint32_t pc) {
+    return spu_native_owned_policy(ctx) && spu_native_owned_run_ok(ctx, pc);
+}
+/* The stop list of spu_native_owned_run_ok, as one number. 0: the lifted code
+ * may run. The two functions hold the same test in the same order. */
+enum {
+    SPU_STOP_NO_IMAGE = 1, SPU_STOP_NO_LS, SPU_STOP_PC_RANGE, SPU_STOP_PC_ALIGN,
+    SPU_STOP_IRQ_FRAME, SPU_STOP_IRQ_SAVED, SPU_STOP_INT_PENDING,
+    SPU_STOP_LS_WATCH, SPU_STOP_LS_LOWREAD, SPU_STOP_SMC_WATCH, SPU_STOP_OBSERVED,
+    SPU_STOP_NO_OWNER, SPU_STOP_OWNER_IMAGE, SPU_STOP_OWNER_RANGE,
+    SPU_STOP_SVC_REFUSED, SPU_STOP_COUNT
+};
+static inline int spu_native_owned_stop_reason(const spu_context* ctx, uint32_t pc) {
+    if (ctx->image_id < 0) return SPU_STOP_NO_IMAGE;
+    if (!ctx->ls) return SPU_STOP_NO_LS;
+    if (pc >= SPU_LS_SIZE) return SPU_STOP_PC_RANGE;
+    if (pc & 3) return SPU_STOP_PC_ALIGN;
+    if (ctx->irq_frame) return SPU_STOP_IRQ_FRAME;
+    if (ctx->irq_saved) return SPU_STOP_IRQ_SAVED;
+    if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) return SPU_STOP_INT_PENDING;
+    if (g_spu_ls_watch_n > 0) return SPU_STOP_LS_WATCH;
+    if (g_spu_ls_probe > 0) return SPU_STOP_LS_LOWREAD;
+    if (g_spu_smc_watch > 0) return SPU_STOP_SMC_WATCH;
+    if (spu_owned_observed()) return SPU_STOP_OBSERVED;
+    const int image = spu_owned_image();
+    for (unsigned i=0;i<sizeof(ctx->resident_code)/sizeof(ctx->resident_code[0]);++i) {
+        if (!ctx->resident_code[i].image_id) continue;
+        uint32_t base=ctx->resident_code[i].lsa, size=ctx->resident_code[i].size;
+        if (pc < base || pc-base >= size) continue;
+        const unsigned owner = ctx->resident_code[i].image_id;
+        if (owner <= 0) return SPU_STOP_NO_OWNER;
+        if (image && image != owner) return SPU_STOP_OWNER_IMAGE;
+        if (base >= SPU_LS_SIZE || size > SPU_LS_SIZE-base) return SPU_STOP_OWNER_RANGE;
+        return 0;
+    }
+    if (image) return SPU_STOP_OWNER_IMAGE;
+    return g_spu_pm_svc_on && spu_pm_svc_can_run(ctx,pc) ? 0 : SPU_STOP_NO_OWNER;
+}
+
+/* SPU_NATIVE_OWNED_MISS_LOG=1: count the dispatches that send owned code to
+ * the interpreter, by image id and by cause. Default off: one predicted
+ * branch on the miss path and nothing on the lifted path. While the switch
+ * is on, each lane writes one line per second in which it had a miss:
+ *   [spu-miss] lane=<n> img=<id> gate stop <stop reason>=<n> ...
+ *            no lifted entry <pc>=<n> | img=<id> ...
+ * The numbers are the misses of the last second. The test vector of the
+ * counter is spu_miss_count_test.c. */
+#include "spu_interp.h"
+#include <stdio.h>
+#include <string.h>
+#ifdef _WIN32
+#include "../platform/win32_compat.h"
+#else
+#include <time.h>   /* clock_gettime of spu_miss_ms */
+#endif
+#define SPU_MISS_NO_ENTRY SPU_STOP_COUNT   /* target without a lifted entry */
+#define SPU_MISS_CAUSES (SPU_STOP_COUNT + 1)
+#define SPU_MISS_IMAGES 8
+#define SPU_MISS_PCS 16
+#define SPU_MISS_PERIOD_MS 1000
+typedef struct {
+    int image;
+    unsigned long long cause[SPU_MISS_CAUSES];   /* indexed by stop reason */
+    struct { uint32_t pc; unsigned long long n; } entry[SPU_MISS_PCS];
+    int nentry;
+} spu_miss_image;
+typedef struct {
+    spu_miss_image image[SPU_MISS_IMAGES];
+    int nimage;
+    unsigned long long last_ms;   /* time of the last line; the first miss prints at once */
+    int started;
+} spu_miss_state;
+SPU_GATE SPU_THREAD_LOCAL spu_miss_state g_spu_miss;
+SPU_GATE SPU_THREAD_LOCAL int g_spu_miss_log = -1;  /* SPU_NATIVE_OWNED_MISS_LOG, then 0/1 */
+SPU_GATE long g_spu_miss_lanes;
+
+static __attribute__((noinline, cold)) int spu_miss_log_init(void)
+{
+    const char* e = getenv("SPU_NATIVE_OWNED_MISS_LOG");
+    g_spu_miss_log = (e && *e && strcmp(e, "0")) ? 1 : 0;
+    return g_spu_miss_log;
+}
+static inline int spu_miss_log_on(void) {
+    return __builtin_expect(g_spu_miss_log >= 0, 1) ? g_spu_miss_log : spu_miss_log_init();
+}
+
+/* The lane index: 0, 1, 2 ... in the order in which the lanes count a miss. */
+static __attribute__((noinline, cold)) int spu_miss_lane(void)
+{
+#ifdef _WIN32
+    return InterlockedIncrement(&g_spu_miss_lanes) - 1;
+#else
+    return __atomic_add_fetch(&g_spu_miss_lanes, 1, __ATOMIC_RELAXED) - 1;
+#endif
+}
+static inline unsigned long long spu_miss_ms(void)
+{
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000ull + (unsigned long long)ts.tv_nsec / 1000000ull;
+#endif
+}
+static const char* const spu_miss_stop_names[SPU_STOP_COUNT] = {
+    "", "no image", "no ls", "pc range", "pc unaligned", "irq frame", "irq saved",
+    "interrupt pending", "ls watch", "ls lowread", "smc watch", "observed",
+    "no code owner", "owner image differs", "owner range", "policy svc refused"
+};
+/* The counters start at zero. The image ids and the pc table stay. */
+static inline void spu_miss_image_reset(spu_miss_image* im)
+{
+    memset(im->cause, 0, sizeof im->cause);
+    for (int e = 0; e < im->nentry; ++e) im->entry[e].n = 0;
+}
+static inline int spu_miss_slot(spu_miss_state* s, int image)
+{
+    for (int i = 0; i < s->nimage; ++i) if (s->image[i].image == image) return i;
+    if (s->nimage >= SPU_MISS_IMAGES) return SPU_MISS_IMAGES - 1;  /* the last slot overflows */
+    s->image[s->nimage].image = image;
+    return s->nimage++;
+}
+
+/* One miss: cause is a stop reason of the gate, or SPU_MISS_NO_ENTRY for a
+ * target that has no lifted entry. now_ms is a monotonic time in ms. When
+ * SPU_MISS_PERIOD_MS passed since the last line, the line is written and the
+ * counters start at zero. The line goes to line (SPU_MISS_LINE bytes).
+ * Returns 1 when a line was written. */
+#define SPU_MISS_LINE 12288
+static __attribute__((noinline)) int spu_miss_count(spu_miss_state* s, int lane, int image,
+                                                    int cause, uint32_t pc, unsigned long long now_ms,
+                                                    char* line)
+{
+    spu_miss_image* im = &s->image[spu_miss_slot(s, image)];
+    if (cause == SPU_MISS_NO_ENTRY) {
+        int e;
+        for (e = 0; e < im->nentry && im->entry[e].pc != pc; ++e) {}
+        if (e == im->nentry && e < SPU_MISS_PCS) { im->entry[e].pc = pc; im->nentry = e + 1; }
+        if (e >= SPU_MISS_PCS) { e = SPU_MISS_PCS - 1; im->entry[e].pc = 0xFFFFFFFFu; }
+        ++im->entry[e].n;
+    } else {
+        ++im->cause[cause < SPU_STOP_COUNT ? cause : 0];
+    }
+    if (!s->started) { s->started = 1; s->last_ms = now_ms - SPU_MISS_PERIOD_MS; }
+    if (now_ms - s->last_ms < SPU_MISS_PERIOD_MS) return 0;
+    s->last_ms = now_ms;
+    int n = 0, printed = 0;
+    n += snprintf(line + n, (size_t)SPU_MISS_LINE - n, "[spu-miss] lane=%d", lane);
+    for (int i = 0; i < s->nimage; ++i) {
+        const spu_miss_image* m = &s->image[i];
+        unsigned long long sum = 0;
+        for (int c = 0; c < SPU_MISS_CAUSES; ++c) sum += m->cause[c];
+        for (int e = 0; e < m->nentry; ++e) sum += m->entry[e].n;
+        if (!sum) continue;   /* an image without a miss in this second prints nothing */
+        const int first = !printed; printed = 1;
+        n += snprintf(line + n, (size_t)SPU_MISS_LINE - n, "%s img=%d", first ? "" : " |", m->image);
+        for (int c = 1; c < SPU_STOP_COUNT; ++c)
+            if (m->cause[c])
+                n += snprintf(line + n, (size_t)SPU_MISS_LINE - n, " gate stop %s=%llu",
+                              spu_miss_stop_names[c], m->cause[c]);
+        for (int e = 0; e < m->nentry; ++e)
+            if (m->entry[e].n)
+                n += snprintf(line + n, (size_t)SPU_MISS_LINE - n, " no lifted entry 0x%05X=%llu",
+                              m->entry[e].pc, m->entry[e].n);
+    }
+    if (n > 0 && (size_t)n >= SPU_MISS_LINE) n = sizeof line - 1;
+    line[n] = 0;
+    for (int i = 0; i < SPU_MISS_IMAGES; ++i) spu_miss_image_reset(&s->image[i]);
+    return 1;
+}
+
+static inline void spu_miss_reset(void) { g_spu_miss = (spu_miss_state){0}; }
+
+/* 0: the lifted code of an owned context may run. Else the dispatch goes to
+ * the interpreter, and the value says why. */
+static inline int spu_native_owned_miss(const spu_context* ctx)
+{
+    if (!spu_native_owned_can_run(ctx,ctx->pc)) return spu_native_owned_stop_reason(ctx,ctx->pc);
+    return spu_lifted_lookup(ctx,ctx->pc) ? 0 : SPU_MISS_NO_ENTRY;
+}
+/* The call of the dispatch site, on the miss path only. */
+static inline void spu_miss_hit(spu_context* ctx, int cause)
+{
+    if (__builtin_expect(spu_miss_log_on(), 0))
+    {
+        char line[SPU_MISS_LINE];
+        if (spu_miss_count(&g_spu_miss, spu_miss_lane(), ctx->image_id, cause, ctx->pc, spu_miss_ms(), line))
+            fprintf(stderr, "%s\n", line);
+    }
 }
 #ifdef __cplusplus
 }

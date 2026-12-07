@@ -35,7 +35,12 @@ def main():
         work=out/tag;work.mkdir();(work/'backend-static.c').write_text(text);(work/'rsx_d3d12_backend.h').write_text(header)
         shutil.copyfile(ROOT/'libs/video/tests/rsx_d3d12_texture_gpu.c',work/'gpu.c');exe=work/'gpu.exe'
         cmd=[compiler,'/nologo','/TC','/std:c17','/O1','/MDd','/UNDEBUG','/Gy','/Gw','/I'+str(ROOT/'include'),'/I'+str(ROOT/'runtime'),'/I'+str(ROOT/'runtime/platform/win32'),'/I'+str(ROOT/'libs/video'),str(work/'gpu.c'),str(ROOT/'libs/video/rsx_texture_layout.c'),'/Fo'+str(work)+'/', '/Fe'+str(exe),'/link','/OPT:REF','/INCREMENTAL:NO','dxguid.lib']
-        assert command(cmd,tag+'-compile').returncode==0,f'Compilation failed: {out}/result.json'
+        p=command(cmd,tag+'-compile')
+        if p.returncode:
+            # The job log must show the cause: not every workflow keeps result.json as an artifact.
+            print(subprocess.list2cmdline([str(c) for c in cmd]),flush=True)
+            print('\n'.join((p.stdout+p.stderr).strip().splitlines()[-40:]),flush=True)
+        assert p.returncode==0,f'Compilation failed: {out}/result.json'
         result.setdefault('binary_sha256',{})[tag]=hashlib.sha256(exe.read_bytes()).hexdigest();return exe
     exe=build(source,'production')
     for tag,arguments in [('full',[]),('stale-wake',['stale-wake-only']),('descriptor',['descriptor-only'])]:

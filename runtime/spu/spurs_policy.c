@@ -317,7 +317,6 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * exit-to-kernel instead of job staging. Only spu_num 0 is traced (the
      * concurrent lanes would interleave the buffer). */
     extern uint32_t g_pm_flow_buf[]; extern volatile unsigned g_pm_flow_n;
-    extern void* volatile g_pm_flow_ctx;
     extern volatile unsigned g_spu_putllc_count;
     extern volatile unsigned g_spu_putllc_sync_hit;
     extern uint32_t g_barrier_sync_watch;
@@ -572,7 +571,6 @@ static DWORD WINAPI spurs_pm_flow_watchdog(LPVOID p)
 {
     (void)p;
     extern uint32_t g_pm_flow_buf[]; extern volatile unsigned g_pm_flow_n;
-    extern void* volatile g_pm_flow_ctx;
     Sleep(5000);
     spu_context* ctx = (spu_context*)g_pm_flow_ctx;
     if (!ctx) { fprintf(stderr, "[pm-flow] watchdog: run returned (no hang)\n"); return 0; }

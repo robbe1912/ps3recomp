@@ -425,6 +425,7 @@ typedef struct spu_context {
 /* Release private DMA state only when the execution owner has stopped using
  * the context. Pair with spu_coh_unregister before a reset or destruction. */
 void spu_mfc_release(spu_context* ctx);
+/* Retire stopped owners on an abandoned host stack without reading ctx. */
 void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi);
 
 static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
@@ -486,9 +487,33 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
 #define SPU_LS_FAST 1
 #endif
 
-/* Debug probes of spu_ls_read128, out of line: inlined they kept every LS
- * load a real call (~10% of GH3's FMOD mixer task). g_spu_ls_probe is -1
- * until the first call reads SPU_LS_LOWREAD, then 0/1. */
+/* A unit that the compiler builds with SSSE3 enabled swaps a quadword of the
+ * local store with one byte shuffle. The build switch SPU_SIMD selects it.
+ * Without it, the form above serves. */
+#if defined(SPU_SIMD) && SPU_SIMD && defined(__SSSE3__)
+#include <tmmintrin.h>
+#define SPU_LS_SSSE3 1
+#else
+#define SPU_LS_SSSE3 0
+#endif
+
+/* One gate for the probes of spu_ls_read128 and spu_ls_write128. Inlined, the
+ * probes kept every LS load a real call (~10% of GH3's FMOD mixer task).
+ *
+ * g_spu_ls_gate is -1 until the first accessor call reads the environment.
+ * Then each set bit is one armed probe, and 0 means that no probe is armed:
+ * one load and one predicted branch per call, like g_spu_ls_watch_n. An
+ * armed probe runs out of line with its old code. A probe that only a
+ * context class arms ([wws-res], [wws-code], [pm-fill]) also needs
+ * SPU_LANE_TRACE, so that a default run does not test the context class
+ * at all. */
+
+/* SPU_LANE_TRACE: the diagnostic lines of the SPU lane hot paths. Default
+ * off. One cached read of the environment for the process. A value that is
+ * not empty and not 0 is on. Lines behind it: [pm-fetch], [spurs-pm] poll,
+ * [pm-fill], [modspan-w], [spurs-pm] DMA, [taskset] built, the [spu_workload]
+ * dispatch HIT and async RETURNED lines, and [WAIT] semaphore_wait. Error
+ * lines, halts and [pm-end] lines do not use it. */
 
 /* The diagnostic gates the inline helpers below read. Defined here rather than
  * in spu_channels.c, as one merged definition per program (selectany / weak),
@@ -499,58 +524,66 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
 #else
 #  define SPU_GATE __attribute__((weak))
 #endif
+#define SPU_LS_GATE_LOWREAD 1   /* SPU_LS_LOWREAD: [spu-lowread]         */
+#define SPU_LS_GATE_SMC     2   /* SPU_SMC_WATCH: [spu-SMC]              */
+#define SPU_LS_GATE_TRACE   4   /* SPU_LANE_TRACE: [wws-res], [wws-code], [pm-fill] */
+#define SPU_LS_GATE_WATCH   8   /* SPU_LS_WATCH: [spu-watch]             */
+SPU_GATE int g_spu_ls_gate    = -1;  /* the probe gate of the two accessors */
+SPU_GATE int g_spu_lane_trace = -1;  /* SPU_LANE_TRACE, then 0/1 */
 SPU_GATE int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      */
 SPU_GATE int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
 SPU_GATE int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
 SPU_GATE int g_wws_read_probe = 0;
-static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context* ctx, uint32_t lsa)
+static __attribute__((noinline, cold)) int spu_lane_trace_init(void)
 {
-    if (g_spu_ls_probe < 0) g_spu_ls_probe = getenv("SPU_LS_LOWREAD") ? 1 : 0;
-    /* SPU_LS_LOWREAD=1: a job that reads its OWN first bytes as data is
-     * dereferencing a null base -- the job binary loads at LS 0, so [NULL+off]
-     * returns its own instruction words. Report each distinct low address once,
-     * with the pc, to find which pointer was never filled in. */
-    { static int s_lw = -1;
-      if (s_lw < 0) s_lw = getenv("SPU_LS_LOWREAD") ? 1 : 0;
-      if (s_lw && lsa < 0x200u && ctx->image_id > 0 && !ctx->policy_mode) {
-          static uint32_t seen[24]; static int n = 0; int known = 0;
-          uint32_t key = (uint32_t)ctx->image_id << 24 | (lsa & 0x1F0);
-          for (int i = 0; i < n; i++) if (seen[i] == key) { known = 1; break; }
-          if (!known && n < 24) {
-              seen[n++] = key;
-              fprintf(stderr, "[spu-lowread] img=%d read LS 0x%03X at pc=0x%05X "
-                      "ctx=%p r1=0x%05X r2=0x%08X r3=0x%08X r4=0x%08X\n",
-                      ctx->image_id, lsa, (uint32_t)ctx->pc & SPU_LS_MASK,
-                      (const void*)ctx,                      ctx->gpr[1]._u32[0], ctx->gpr[2]._u32[0],
-                      ctx->gpr[3]._u32[0], ctx->gpr[4]._u32[0]);
-              fflush(stderr);
-          }
-      } }
-    /* WWS buffer-resolution probe: GetLogicalBuffer reads bufferSetArray at
-     * 0xDF0 + (jobNum<<6) + (logBufSet<<2), so the raw address encodes both.
-     * Log them (capped) to see which set each command -- especially RunJob --
-     * resolves to. Uses the RAW lsa before 16-byte alignment masking. */
-    if (ctx->image_id == 2 && ctx->policy_mode && lsa >= 0xDF0 && lsa < 0xEB0) {
-        extern int g_wws_read_probe;
-        if (g_wws_read_probe < 48) {
-            g_wws_read_probe++;
-            uint32_t off = lsa - 0xDF0;
-            fprintf(stderr, "[wws-res] bufferSetArray read jobNum=%u logBufSet=%u off=0x%X\n",
-                    off >> 6, (off >> 2) & 0xF, off);
-        }
-    }
+    const char* e = getenv("SPU_LANE_TRACE");
+    g_spu_lane_trace = (e && *e && strcmp(e, "0")) ? 1 : 0;
+    return g_spu_lane_trace;
 }
-
-static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+static inline int spu_lane_trace(void) {
+    return __builtin_expect(g_spu_lane_trace >= 0, 1) ? g_spu_lane_trace : spu_lane_trace_init();
+}
+/* Compile-time gate for the local-store diagnostic probes in spu_ls_read128
+ * and spu_ls_write128 (upstream PR #841). Defaults to 1 so runtime code,
+ * interpreter, and observer builds keep every probe intact. Lifted SPU
+ * translation units set -DSPU_LS_PROBES=0 to remove the g_spu_ls_gate check
+ * on every quadword load/store while retaining the M42 PM commit bridge. */
+#ifndef SPU_LS_PROBES
+#define SPU_LS_PROBES 1
+#endif
+#if SPU_LS_PROBES
+static __attribute__((noinline, cold)) void spu_ls_gate_init(void)
+{
+    const char* watch = getenv("SPU_LS_WATCH");
+    g_spu_ls_probe  = getenv("SPU_LS_LOWREAD") ? 1 : 0;
+    g_spu_smc_watch = getenv("SPU_SMC_WATCH") ? 1 : 0;
+    g_spu_ls_gate = (g_spu_ls_probe ? SPU_LS_GATE_LOWREAD : 0)
+                  | (g_spu_smc_watch ? SPU_LS_GATE_SMC : 0)
+                  | (spu_lane_trace() ? SPU_LS_GATE_TRACE : 0)
+                  | (watch ? SPU_LS_GATE_WATCH : 0);
+    /* The armed path reaches spu_ls_watch_slow, which makes the owner of the
+     * list (spu_ls_watch_list) read SPU_LS_WATCH. With the variable not set,
+     * no path of the accessors reaches it any more, and the admission tests
+     * of the interpreter and of native jobs read 0 as "no watch": publish
+     * the empty list here, as that first use would have. */
+    if (!watch && g_spu_ls_watch_n < 0) g_spu_ls_watch_n = 0;
+}
+#endif
+/* Host byte i of a quadword of the local store is SPU byte i ^ 3. The same
+ * control vector swaps a load and a store. */
+#if SPU_LS_SSSE3
+static inline __m128i spu__ls_swap(void) {
+    static const SPU_ALIGN16 unsigned char mask[16] = {
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+    return _mm_load_si128((const __m128i*)mask);
+}
+#endif
+static inline u128 spu_ls_load16(const uint8_t* p)
 {
     u128 v;
-    if (__builtin_expect(g_spu_ls_probe != 0, 0) || (ctx->image_id == 2 && ctx->policy_mode))
-        spu_ls_read_probe(ctx, lsa);
-    lsa &= SPU_LS_MASK & ~0xFu;
-    const uint8_t* p = &ctx->ls[lsa];
-    spu_ls_watch_hit2(lsa, 0, p, (uint32_t)ctx->pc & SPU_LS_MASK,
-                      ctx->gpr[0]._u32[0] & SPU_LS_MASK);
-#if SPU_LS_FAST
+#if SPU_LS_SSSE3
+    _mm_storeu_si128((__m128i*)v._u8, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p), spu__ls_swap()));
+#elif SPU_LS_FAST
     uint32_t w0, w1, w2, w3;
     memcpy(&w0, p,      4); memcpy(&w1, p + 4,  4);
     memcpy(&w2, p + 8,  4); memcpy(&w3, p + 12, 4);
@@ -566,7 +599,73 @@ static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
 #endif
     return v;
 }
+#if SPU_LS_PROBES
+/* The armed path of spu_ls_read128: the probes, then the load and the watch. */
+static __attribute__((noinline, cold)) u128 spu_ls_read_probes(const spu_context* ctx, uint32_t lsa)
+{
+    if (g_spu_ls_gate < 0) spu_ls_gate_init();
+    /* Both probes use the RAW lsa, before the 16-byte alignment masking. */
+    /* SPU_LS_LOWREAD=1: a job that reads its OWN first bytes as data is
+     * dereferencing a null base -- the job binary loads at LS 0, so [NULL+off]
+     * returns its own instruction words. Report each distinct low address once,
+     * with the pc, to find which pointer was never filled in. */
+    if (g_spu_ls_gate & SPU_LS_GATE_LOWREAD) {
+        if (lsa < 0x200u && ctx->image_id > 0 && !ctx->policy_mode) {
+            static uint32_t seen[24]; static int n = 0; int known = 0;
+            uint32_t key = (uint32_t)ctx->image_id << 24 | (lsa & 0x1F0);
+            for (int i = 0; i < n; i++) if (seen[i] == key) { known = 1; break; }
+            if (!known && n < 24) {
+                seen[n++] = key;
+                fprintf(stderr, "[spu-lowread] img=%d read LS 0x%03X at pc=0x%05X "
+                        "ctx=%p r1=0x%05X r2=0x%08X r3=0x%08X r4=0x%08X\n",
+                        ctx->image_id, lsa, (uint32_t)ctx->pc & SPU_LS_MASK,
+                        (const void*)ctx,                      ctx->gpr[1]._u32[0], ctx->gpr[2]._u32[0],
+                        ctx->gpr[3]._u32[0], ctx->gpr[4]._u32[0]);
+                fflush(stderr);
+            }
+        }
+    }
+    /* WWS buffer-resolution probe: GetLogicalBuffer reads bufferSetArray at
+     * 0xDF0 + (jobNum<<6) + (logBufSet<<2), so the raw address encodes both.
+     * Log them (capped) to see which set each command -- especially RunJob --
+     * resolves to. */
+    if (g_spu_ls_gate & SPU_LS_GATE_TRACE) {
+        if (ctx->image_id == 2 && ctx->policy_mode && lsa >= 0xDF0 && lsa < 0xEB0) {
+            extern int g_wws_read_probe;
+            if (g_wws_read_probe < 48) {
+                g_wws_read_probe++;
+                uint32_t off = lsa - 0xDF0;
+                fprintf(stderr, "[wws-res] bufferSetArray read jobNum=%u logBufSet=%u off=0x%X\n",
+                        off >> 6, (off >> 2) & 0xF, off);
+            }
+        }
+    }
+    lsa &= SPU_LS_MASK & ~0xFu;
+    const uint8_t* p = &ctx->ls[lsa];
+    u128 v = spu_ls_load16(p);
+    if (g_spu_ls_gate & SPU_LS_GATE_WATCH)
+        spu_ls_watch_hit2(lsa, 0, p, (uint32_t)ctx->pc & SPU_LS_MASK,
+                          ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+    return v;
+}
+#endif
 
+static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+{
+#if SPU_LS_PROBES
+    if (__builtin_expect(g_spu_ls_gate != 0, 0))
+        return spu_ls_read_probes(ctx, lsa);
+#endif
+    return spu_ls_load16(&ctx->ls[lsa & SPU_LS_MASK & ~0xFu]);
+}
+
+#if SPU_LS_PROBES
+/* WWS code-buffer probe: LBP's ChangeLoadToRunJob dispatches to LS[0x1320]
+ * (= lsaJobCodeBuffer in LBP's layout) + entryOffset. When TecRunJob writes
+ * that code-buffer LS address, dump the RunJob decision inputs so we can see
+ * why it resolves to an empty buffer: the resolved address, the whole
+ * bufferSetArray (0xDF0), and the live loadCommands (0xC00) whose RunJob
+ * command (commandNum==5) names the code buffer set. */
 static __attribute__((noinline, cold)) void spu_ls_write_probe_pre(spu_context* ctx, uint32_t lsa, u128 val)
 {
     if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode) {
@@ -600,7 +699,6 @@ static __attribute__((noinline, cold)) void spu_ls_write_probe_pre(spu_context* 
 extern int g_spu_smc_watch;
 static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context* ctx, uint32_t lsa, const uint8_t* p)
 {
-    if (g_spu_smc_watch < 0) g_spu_smc_watch = getenv("SPU_SMC_WATCH") ? 1 : 0;
     /* SPU_SMC_WATCH=<img>: self-modification detector. Log any store whose
      * target LS line falls inside that image's CODE segment (the segment
      * bounds come from SPU_SMC_LO/HI, default the pm_wwsjob range 0xA00..
@@ -619,20 +717,14 @@ static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context* 
                       p[0], p[1], p[2], p[3]);
       } }
 }
+#endif
 
-static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+static inline void spu_ls_store16(uint8_t* p, u128 val)
 {
-    lsa &= SPU_LS_MASK & ~0xFu;
-    uint8_t* p = &ctx->ls[lsa];
-    /* WWS code-buffer probe: LBP's ChangeLoadToRunJob dispatches to LS[0x1320]
-     * (= lsaJobCodeBuffer in LBP's layout) + entryOffset. When TecRunJob writes
-     * that code-buffer LS address, dump the RunJob decision inputs so we can see
-     * why it resolves to an empty buffer: the resolved address, the whole
-     * bufferSetArray (0xDF0), and the live loadCommands (0xC00) whose RunJob
-     * command (commandNum==5) names the code buffer set. */
-    if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode)
-        spu_ls_write_probe_pre(ctx, lsa, val);
-#if SPU_LS_FAST
+#if SPU_LS_SSSE3
+    __m128i v; memcpy(&v, &val, 16);
+    _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(v, spu__ls_swap()));
+#elif SPU_LS_FAST
     uint32_t w0 = SPU_BSWAP32(val._u32[0]), w1 = SPU_BSWAP32(val._u32[1]);
     uint32_t w2 = SPU_BSWAP32(val._u32[2]), w3 = SPU_BSWAP32(val._u32[3]);
     memcpy(p,      &w0, 4); memcpy(p + 4,  &w1, 4);
@@ -646,10 +738,36 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
         p[i*4 + 3] = (uint8_t)w;
     }
 #endif
-    spu_ls_watch_hit2(lsa, 1, p, (uint32_t)ctx->pc & SPU_LS_MASK,
-                      ctx->gpr[0]._u32[0] & SPU_LS_MASK);
-    if (__builtin_expect(g_spu_smc_watch != 0, 0))
+}
+#if SPU_LS_PROBES
+/* The armed path of spu_ls_write128: the probe before the store, the store,
+ * then the watch and the probe after it. */
+static __attribute__((noinline, cold)) void spu_ls_write_probes(spu_context* ctx, uint32_t lsa, u128 val, uint8_t* p)
+{
+    if (g_spu_ls_gate < 0) spu_ls_gate_init();
+    if (g_spu_ls_gate & SPU_LS_GATE_TRACE) {
+        if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode)
+            spu_ls_write_probe_pre(ctx, lsa, val);
+    }
+    spu_ls_store16(p, val);
+    if (g_spu_ls_gate & SPU_LS_GATE_WATCH)
+        spu_ls_watch_hit2(lsa, 1, p, (uint32_t)ctx->pc & SPU_LS_MASK,
+                          ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+    if (g_spu_ls_gate & SPU_LS_GATE_SMC)
         spu_ls_write_probe_smc(ctx, lsa, p);
+}
+#endif
+
+static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+{
+    lsa &= SPU_LS_MASK & ~0xFu;
+    uint8_t* p = &ctx->ls[lsa];
+#if SPU_LS_PROBES
+    if (__builtin_expect(g_spu_ls_gate != 0, 0))
+        spu_ls_write_probes(ctx, lsa, val, p);
+    else
+#endif
+        spu_ls_store16(p, val);
 }
 
 /* ---------------------------------------------------------------------------
@@ -856,6 +974,69 @@ static inline void spu_pchist_tick(const spu_context* ctx)
     }
 }
 
+/* Options of the SPURS task-launch check. spu_drain.c reads them one time per
+ * process and stores them here for the admission word. 0 until then. */
+#define SPU_LAUNCH_INIT       1   /* the options are read */
+#define SPU_LAUNCH_EXITTRACE  2   /* SPU_EXITTRACE selects an image */
+#define SPU_LAUNCH_NO_LS0_END 4   /* SPU_NO_LS0_END: no LS-0 job completion */
+#define SPU_LAUNCH_STEPTRACE  8   /* SPU_STEPTRACE selects an image */
+#define SPU_LAUNCH_JOBDRAIN  16   /* SPU_JOBDRAIN */
+SPU_GATE int g_spu_launch_options = 0;
+/* Stack-reset entries that spu_register_stack_reset_entry (spu_channels.c)
+ * has registered. A title registers them before its SPU work starts. */
+SPU_GATE int g_spu_stack_reset_n = 0;
+/* SPU_LOCKSTEP: -1 not read, 0 off, 1 on. spu_lockstep.c reads it. */
+SPU_GATE volatile int g_yz_lockstep_on = -1;
+/* The policy run that records its trampoline PCs: SPURS_PM_FLOW (spurs_policy.c). */
+SPU_GATE void* volatile g_pm_flow_ctx = 0;
+
+/* The admission word. The SPU admission checks read switches that have one
+ * value for the whole process: environment options and registrations. The
+ * word holds the decisions that these switches permit, so that a check reads
+ * one word instead of its switches on each call. spu_native_owned.h takes the
+ * word (spu_admission_read). The word is 0 until then. A set bit permits one
+ * check to skip its per-call test. Without the bit, the check makes the test
+ * on each call, as it does without the word. The state of a context (interrupt
+ * registers, image, owner, steps) is tested on each call and is not in the word. */
+enum {
+    SPU_ADM_NO_LOCKSTEP         = 1u<<0,  /* SPU_LOCKSTEP is off */
+    SPU_ADM_PROBE               = 1u<<1,  /* the job dump is on: the probe runs on each call */
+    SPU_ADM_STOP                = 1u<<2,  /* an observation option keeps lifted code out */
+    SPU_ADM_IMAGE               = 1u<<3,  /* SPU_NATIVE_OWNED_IMAGE limits the owner image */
+    SPU_ADM_SVC                 = 1u<<4,  /* native policy services are on */
+    SPU_ADM_NO_STACK_RESET      = 1u<<5,  /* no stack-reset entry is registered */
+    SPU_ADM_NO_LS0_END          = 1u<<6,  /* SPU_NO_LS0_END is set */
+    SPU_ADM_LAUNCH_QUIET_POLICY = 1u<<7,  /* policy context: the launch check only counts steps */
+    SPU_ADM_LAUNCH_QUIET_JOB    = 1u<<8,  /* job context: the launch check has nothing to do */
+    SPU_ADM_GATE                = 1u<<9,  /* PROBE, STOP, IMAGE and SVC are taken */
+    SPU_ADM_UNRESOLVED          = 1u<<31  /* returned by spu_admission_read, never stored */
+};
+SPU_GATE int g_spu_admission = 0;
+
+/* The two hooks of one trampoline hop, inline in each translation unit that
+ * includes this header. Each hook reads the admission word. With its bit set,
+ * the hook has no work and makes no call. The order of the two hooks is the
+ * order of the two calls that they replace. */
+static inline void spu_hop_lockstep(spu_context* ctx) {
+    if (__builtin_expect(g_spu_admission & SPU_ADM_NO_LOCKSTEP, 1)) return;
+    yz_lockstep_tick(ctx);
+}
+/* spu_task_launch_check counts the steps of a job and holds the trace options.
+ * Without a trace option, a policy context has only the step count. A job
+ * context (policy_mode 0) has also the stack-reset entries and the LS-0 job
+ * end, so the word permits the skip only without both. The flow record of the
+ * policy module is armed per run, so it is read on each hop. */
+static inline void spu_hop_launch(spu_context* ctx, void* fn) {
+    const int admission = g_spu_admission;
+    if (__builtin_expect(admission & (ctx->policy_mode ? SPU_ADM_LAUNCH_QUIET_POLICY
+                                                       : SPU_ADM_LAUNCH_QUIET_JOB), 1) &&
+        g_pm_flow_ctx != (void*)ctx) {
+        if (!(admission & SPU_ADM_NO_LS0_END)) ++ctx->steps;
+        return;
+    }
+    spu_task_launch_check(ctx, fn);
+}
+
 /* Drain the pending trampoline chain: run each queued transfer target until
  * none remain. The one central hook site for the faithful execution model. */
 #define SPU_DRAIN(ctx) do {                                    \
@@ -877,8 +1058,8 @@ static inline void spu_pchist_tick(const spu_context* ctx)
             void (*_tf)(spu_context*) = g_spu_trampoline_fn;    \
             g_spu_trampoline_fn = 0;                            \
             PS3_SPU_DISPATCH_BASE(_tf); \
-            yz_lockstep_tick(ctx);                             \
-            spu_task_launch_check((ctx), (void*)_tf);          \
+            spu_hop_lockstep(ctx);                              \
+            spu_hop_launch((ctx), (void*)_tf);                   \
             if ((ctx)->int_enable &&                            \
                 ((ctx)->event_status & (ctx)->event_mask))      \
                 _tf = spu_take_interrupt((ctx), _tf);          \

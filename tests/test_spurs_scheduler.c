@@ -21,6 +21,8 @@ static void fixture_wake_all(CONDITION_VARIABLE* cv) {
 #define WakeAllConditionVariable fixture_wake_all
 #define spu_workload_dispatch_async fixture_unbounded_dispatch
 #include "../libs/spurs/cellSpurs.c"
+/* g_active_ctx: _cellSpursSendSignal prints the guest lr of the caller. The loader owns it. */
+PPU_THREAD_LOCAL ppu_context* g_active_ctx;
 #undef spu_workload_dispatch_async
 #undef GetTickCount64
 #undef SleepConditionVariableSRW

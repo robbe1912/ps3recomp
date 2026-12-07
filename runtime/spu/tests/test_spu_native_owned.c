@@ -137,10 +137,25 @@ int main(int argc,char** argv) {
     if (!strcmp(mode,"admission")) {
         OWNED_CHECK(spu_native_owned_can_run(&ctx,0x4000));
         int saved_watch=g_spu_ls_watch_n;
-        g_spu_ls_watch_n=-1;OWNED_CHECK(spu_native_owned_can_run(&ctx,0x4000));
-        g_spu_ls_watch_n=0;OWNED_CHECK(spu_native_owned_can_run(&ctx,0x4000));
-        g_spu_ls_watch_n=1;OWNED_CHECK(!spu_native_owned_can_run(&ctx,0x4000));
-        g_spu_ls_watch_n=saved_watch;
+        /* A write of a gate word after the admission word was taken: the writer
+         * takes the word again (spu_admission_retake). */
+        g_spu_ls_watch_n=-1;spu_admission_retake();OWNED_CHECK(spu_native_owned_can_run(&ctx,0x4000));
+        g_spu_ls_watch_n=0;spu_admission_retake();OWNED_CHECK(spu_native_owned_can_run(&ctx,0x4000));
+        g_spu_ls_watch_n=1;spu_admission_retake();OWNED_CHECK(!spu_native_owned_can_run(&ctx,0x4000));
+        g_spu_ls_watch_n=saved_watch;spu_admission_retake();
+        /* The observation option comes from the admission word (value plus one).
+         * With the switch words read, the word holds its gate bit, so the term
+         * of the reader decides. The switch words include the job dump word
+         * and the local store watch word; both are 0 or -1 until their option
+         * is read. */
+        int saved_dump=g_spu_job_dump,saved_watch2=g_spu_ls_watch_n;
+        int saved_probe=g_spu_ls_probe,saved_smc=g_spu_smc_watch;
+        int saved_observed=g_spu_native_owned_observed;
+        g_spu_job_dump=-1;g_spu_ls_watch_n=0;g_spu_ls_probe=0;g_spu_smc_watch=0;g_spu_native_owned_observed=2;
+        spu_admission_retake();OWNED_CHECK(!spu_native_owned_can_run(&ctx,0x4000));
+        OWNED_CHECK(spu_admission() & SPU_ADM_GATE);
+        g_spu_job_dump=saved_dump;g_spu_ls_watch_n=saved_watch2;g_spu_ls_probe=saved_probe;g_spu_smc_watch=saved_smc;
+        g_spu_native_owned_observed=saved_observed;spu_admission_retake();
         ctx.int_enable=1;ctx.event_mask=ctx.event_status=1;
         OWNED_CHECK(!spu_native_owned_can_run(&ctx,0x4000));
         ctx.int_enable=0;ctx.irq_frame=(void*)&ctx;

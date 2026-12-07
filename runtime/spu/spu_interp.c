@@ -10,8 +10,14 @@
 #include "spu_helpers.h"
 #include "spu_native_leaf.h"
 #include <stdatomic.h>
+#include "spu_interp_pc_hist.h"
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
 /* Channel ABI (runtime/spu/spu_channels.c); the lifter emits these same protos
  * into each generated spu_recomp.h — declared here to stay header-independent. */
@@ -19,7 +25,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel);
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
 
-#include "spu_interp_tables.inc"   /* spu_op enum, spu_op_name[], spu_dec_* */
+#include "spu_interp_tables.inc"   /* spu_op enum, spu_op_name[], spu_decode_tab[] */
 
 /* Work descriptor for the next SYS_SPU_THREAD_STOP_RECEIVE_EVENT service, set
  * by the event-port send that wakes a sim SPU. Single-slot: dispatch is
@@ -140,7 +146,7 @@ static int native_try(spu_context* ctx,uint32_t stop,uint64_t remaining,int has_
     return accepted!=0;
 }
 
-/* ---- decode: 32-bit insn -> fields (mirrors spu_disasm.spu_decode order) ---- */
+/* ---- decode: 32-bit insn -> fields (one lookup in spu_decode_tab) ---- */
 typedef struct {
     spu_op   op;
     uint8_t  rt, ra, rb, rc, ch;
@@ -153,61 +159,38 @@ static int32_t sx(uint32_t v, int bits) {
     return (int32_t)((v ^ m) - m);
 }
 
+/* Every opcode field is a prefix of bits 31..21, so the op and the immediate
+ * form come from one table load; the cascade precedence is baked into the
+ * table by tools/gen_spu_interp.py. Only the fields the form needs are
+ * computed. */
 static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
-    uint32_t op4 = (insn >> 28) & 0xF,  op7 = (insn >> 25) & 0x7F;
-    uint32_t op8 = (insn >> 24) & 0xFF, op9 = (insn >> 23) & 0x1FF;
-    uint32_t op10 = (insn >> 22) & 0x3FF, op11 = (insn >> 21) & 0x7FF;
+    const spu_decode_ent e = spu_decode_tab[insn >> 21];
+    d->op = (spu_op)e.op;
     d->rt = insn & 0x7F; d->ra = (insn >> 7) & 0x7F;
     d->rb = (insn >> 14) & 0x7F; d->rc = (insn >> 21) & 0x7F;
     d->ch = (insn >> 7) & 0x7F; d->imm = 0; d->tgt = 0;
-    int32_t i10 = sx((insn >> 14) & 0x3FF, 10);
-    int32_t i16 = sx((insn >> 7) & 0xFFFF, 16);
-    uint32_t i18 = (insn >> 7) & 0x3FFFF;
 
-    /* RRR (4) */
-    if ((d->op = spu_dec_rrr(op4)) != SPU_word) return;
-    /* RI18 (7) */
-    if ((d->op = spu_dec_ri18(op7)) != SPU_word) {
-        d->imm = (d->op == SPU_ila) ? (int32_t)i18 : (int32_t)(i18 & 0xFFFF);
-        return;
+    switch ((spu_decode_form)e.form) {
+    case SPU_F_NONE: break;
+    case SPU_F_I18:   d->imm = (int32_t)((insn >> 7) & 0x3FFFF); break;
+    case SPU_F_I18LO: d->imm = (int32_t)((insn >> 7) & 0xFFFF); break;
+    case SPU_F_LQA:
+        d->tgt = ((((insn >> 7) & 0xFFFF) << 2)) & 0x3FFF0; break;
+    case SPU_F_LQR:
+        d->tgt = ((uint32_t)(sx((insn >> 7) & 0xFFFF, 16) * 4) + pc) & 0x3FFF0; break;
+    case SPU_F_BREL:
+        d->tgt = ((uint32_t)(sx((insn >> 7) & 0xFFFF, 16) * 4) + pc) & 0x3FFFF; break;
+    case SPU_F_BABS:
+        d->tgt = ((uint32_t)(sx((insn >> 7) & 0xFFFF, 16) * 4)) & 0x3FFFF; break;
+    case SPU_F_I16S:  d->imm = sx((insn >> 7) & 0xFFFF, 16); break;
+    case SPU_F_I16U:  d->imm = (int32_t)((insn >> 7) & 0xFFFF); break;
+    case SPU_F_I10:   d->imm = sx((insn >> 14) & 0x3FF, 10); break;
+    case SPU_F_I10Q:  d->imm = (int32_t)((uint32_t)sx((insn >> 14) & 0x3FF, 10) << 4); break;
+    case SPU_F_I8:    d->imm = (int32_t)((insn >> 14) & 0xFF); break;
+    case SPU_F_STOP:  d->imm = (int32_t)(insn & 0x3FFF); break;
+    case SPU_F_I7S:   d->imm = sx(d->rb, 7); break;
+    case SPU_F_I7U:   d->imm = d->rb; break;
     }
-    /* RI16 (9) — before RI10 (shared top-8-bit opcodes) */
-    if ((d->op = spu_dec_ri16(op9)) != SPU_word) {
-        switch (d->op) {
-        case SPU_lqa: case SPU_stqa: d->tgt = ((uint32_t)(i16 & 0xFFFF) << 2) & 0x3FFF0; break;
-        case SPU_lqr: case SPU_stqr: d->tgt = ((uint32_t)(i16 * 4) + pc) & 0x3FFF0; break;
-        case SPU_br: case SPU_brsl: case SPU_brz: case SPU_brnz:
-        case SPU_brhz: case SPU_brhnz: d->tgt = ((uint32_t)(i16 * 4) + pc) & 0x3FFFF; break;
-        case SPU_bra: case SPU_brasl: d->tgt = ((uint32_t)(i16 * 4)) & 0x3FFFF; break;
-        case SPU_il: d->imm = i16; break;
-        default: d->imm = (int32_t)(i16 & 0xFFFF); break; /* ilh/ilhu/iohl */
-        }
-        return;
-    }
-    /* channel ops (op11) — before RI10 (wrch/shli op8 clash) */
-    if (op11 == 0x00D) { d->op = SPU_rdch;   return; }
-    if (op11 == 0x10D) { d->op = SPU_wrch;   return; }
-    if (op11 == 0x00F) { d->op = SPU_rchcnt; return; }
-    /* RI10 (8) */
-    if ((d->op = spu_dec_ri10(op8)) != SPU_word) {
-        d->imm = (d->op == SPU_lqd || d->op == SPU_stqd) ? (i10 << 4) : i10;
-        return;
-    }
-    /* RI8 (10) float<->int conversions */
-    if ((d->op = spu_dec_ri8(op10)) != SPU_word) { d->imm = (insn >> 14) & 0xFF; return; }
-    /* RR (11) */
-    if ((d->op = spu_dec_rr(op11)) != SPU_word) {
-        if (d->op == SPU_stop) d->imm = insn & 0x3FFF;
-        return;
-    }
-    /* RI7 (11) rotate/shift/gen-control immediates */
-    if ((d->op = spu_dec_ri7(op11)) != SPU_word) {
-        d->imm = spu_ri7_unsigned(d->op) ? d->rb : sx(d->rb, 7);
-        return;
-    }
-    /* LSX (redundant with RR's lqx/stqx, kept for order-parity) */
-    if ((d->op = spu_dec_lsx(op11)) != SPU_word) return;
-    d->op = SPU_word;
 }
 
 /* spu_lifted_lookup() is defined by spu_fn_registry.c (the single owner of the
@@ -519,9 +502,84 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa) {
     return spu_interp_run_until(ctx, start_lsa, 0);
 }
 
+/* SPU_INTERP_PC_HIST=1 (default off): the histogram of the guest pcs that
+ * this thread's interpreter steps (spu_interp_pc_hist.h). The pointer is null
+ * while the switch is off: the loop tests one pointer per step.
+ * SPU_INTERP_PC_HIST_WRITE=<seconds> also writes the tables during the run:
+ * the period is tested at each interpreter entry and each 0xFFFFF steps. */
+static _Thread_local spu_pc_hist* s_pc_hist;
+static spu_pc_hist g_pc_hist[SPU_PC_HIST_TABLES];
+static uint32_t g_pc_hist_tid[SPU_PC_HIST_TABLES];
+static long g_pc_hist_claimed;
+static uint32_t g_pc_hist_written_ms;
+
+/* Write each table that has steps: the most counted lines, then the entries. */
+void spu_interp_pc_hist_write(const char* why)
+{
+    for (unsigned t = 0; t < (unsigned)SPU_PC_HIST_TABLES; t++) {
+        uint32_t best[SPU_PC_HIST_TOP][2];
+        unsigned lines = spu_pc_hist_top(&g_pc_hist[t], best, SPU_PC_HIST_TOP);
+        if (!lines) continue;
+        fprintf(stderr, "[spu-pchist] %s tid=%u table=%u lines=%u top:", why, g_pc_hist_tid[t], t, lines);
+        for (unsigned i = 0; i < (unsigned)SPU_PC_HIST_TOP && i < lines; i++)
+            fprintf(stderr, " 0x%05X=%u", best[i][0], best[i][1]);
+        fprintf(stderr, " entries:");
+        for (unsigned i = 0; i < (unsigned)SPU_PC_HIST_ENTRIES; i++)
+            if (g_pc_hist[t].entry_count[i])
+                fprintf(stderr, " 0x%05X=%u", g_pc_hist[t].entry_pc[i], g_pc_hist[t].entry_count[i]);
+        fputc('\n', stderr);
+    }
+    fflush(stderr);
+}
+
+static void spu_pc_hist_exit(void) { spu_interp_pc_hist_write("exit"); }
+
+/* The table of this thread, or null while the switch is off. */
+static spu_pc_hist* spu_pc_hist_claim(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SPU_INTERP_PC_HIST"); on = e ? atoi(e) : 0; }
+    if (!on) return NULL;
+    long i = __atomic_fetch_add(&g_pc_hist_claimed, 1, __ATOMIC_RELAXED);
+    if (i >= SPU_PC_HIST_TABLES) return &g_pc_hist[SPU_PC_HIST_TABLES - 1];
+    if (!i) atexit(spu_pc_hist_exit);
+#ifdef _WIN32
+    g_pc_hist_tid[i] = (uint32_t)GetCurrentThreadId();
+#else
+    g_pc_hist_tid[i] = (uint32_t)(uintptr_t)&s_pc_hist;   /* a key of this thread */
+#endif
+    return &g_pc_hist[i];
+}
+
+/* SPU_INTERP_PC_HIST_WRITE=<seconds>: write the tables when the period passed. */
+static void spu_pc_hist_periodic(void)
+{
+    static int period_ms = -1;
+#ifdef _WIN32
+    uint32_t now = (uint32_t)GetTickCount64();
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint32_t now = (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+#endif
+    if (period_ms < 0) { const char* e = getenv("SPU_INTERP_PC_HIST_WRITE"); period_ms = e ? atoi(e) * 1000 : 0; }
+    uint32_t last = g_pc_hist_written_ms;
+    if (period_ms && (int32_t)(now - last) >= period_ms &&
+        __atomic_exchange_n(&g_pc_hist_written_ms, now, __ATOMIC_RELAXED) == last)
+        spu_interp_pc_hist_write("period");
+}
+
+const spu_pc_hist* spu_interp_pc_hist_table(void)
+{
+    return s_pc_hist ? s_pc_hist : spu_pc_hist_claim();
+}
+
+
 static uint32_t spu_interp_run_until_scoped_body(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa, uint64_t budget, int native_call) {
     native_freeze();
     ctx->pc = start_lsa & 0x3FFFC;
+    if (!s_pc_hist) s_pc_hist = spu_pc_hist_claim();
+    if (s_pc_hist) spu_pc_hist_enter(s_pc_hist, ctx->pc);
+    if (s_pc_hist) spu_pc_hist_periodic();
     ctx->status = SPU_STATUS_RUNNING;
     uint64_t steps = 0;
     PS3_SPU_EXECUTION(PS3_SPU_INTERPRETER_INVOKE, ctx, 0, ctx->pc, 0,
@@ -606,6 +664,10 @@ static uint32_t spu_interp_run_until_scoped_body(spu_context* ctx, uint32_t star
         }
         if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
         steps++;
+        if (s_pc_hist) {
+            spu_pc_hist_step(s_pc_hist, ctx->pc);
+            if (!(steps & 0xFFFFF)) spu_pc_hist_periodic();
+        }
         /* SPU_STEPCAP=N: a task that never halts (infinite work/wait loop) never
          * dumps its ring. Force a one-shot dump after N steps to see where it loops. */
         if (_tr>0 && _cap && steps == _cap) {

@@ -16,6 +16,68 @@
 #ifdef _WIN32
 #  include <windows.h>
 #  include <winioctl.h>
+#  include <dbghelp.h>
+#  include <signal.h>
+#endif
+
+#ifdef _WIN32
+/* ---- crash report: a failure on a CI runner must name its site ---- */
+static void crash_address(const char* what, DWORD64 addr)
+{
+    HMODULE mod = NULL; char path[MAX_PATH] = "?"; DWORD64 base = 0;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)(uintptr_t)addr, &mod)) {
+        base = (DWORD64)(uintptr_t)mod;
+        if (!GetModuleFileNameA(mod, path, sizeof path)) strcpy(path, "?");
+    }
+    fprintf(stderr, "[crash] %-5s 0x%016llX %s+0x%llX\n", what, (unsigned long long)addr, path,
+            (unsigned long long)(addr - base));
+}
+
+static LONG WINAPI crash_report(EXCEPTION_POINTERS* ep)
+{
+    EXCEPTION_RECORD* er = ep->ExceptionRecord;
+    fprintf(stderr, "[crash] exception 0x%08lX\n", (unsigned long)er->ExceptionCode);
+    crash_address("at", (DWORD64)(uintptr_t)er->ExceptionAddress);
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
+        fprintf(stderr, "[crash] %s 0x%016llX\n", er->ExceptionInformation[0] ? "write to" : "read from",
+                (unsigned long long)er->ExceptionInformation[1]);
+#  ifdef _M_X64
+    HANDLE proc = GetCurrentProcess();
+    if (SymInitialize(proc, NULL, TRUE)) {
+        CONTEXT ctx = *ep->ContextRecord;
+        STACKFRAME64 sf; memset(&sf, 0, sizeof sf);
+        sf.AddrPC.Mode = sf.AddrStack.Mode = sf.AddrFrame.Mode = AddrModeFlat;
+        sf.AddrPC.Offset = ctx.Rip; sf.AddrStack.Offset = ctx.Rsp; sf.AddrFrame.Offset = ctx.Rbp;
+        for (int i = 0; i < 32; i++) {
+            if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, proc, GetCurrentThread(), &sf, &ctx, NULL,
+                             SymFunctionTableAccess64, SymGetModuleBase64, NULL) || !sf.AddrPC.Offset) break;
+            crash_address("frame", sf.AddrPC.Offset);
+        }
+        SymCleanup(proc);
+    }
+#  endif
+    fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static void crash_invalid_parameter(const wchar_t* expr, const wchar_t* func,
+                                    const wchar_t* file, unsigned line, uintptr_t)
+{
+    char e[128] = "", f[128] = "", p[MAX_PATH] = "";
+    for (int i = 0; i < 127 && expr && expr[i]; i++) e[i] = (char)expr[i];
+    for (int i = 0; i < 127 && func && func[i]; i++) f[i] = (char)func[i];
+    for (int i = 0; i < MAX_PATH - 1 && file && file[i]; i++) p[i] = (char)file[i];
+    fprintf(stderr, "[crash] invalid parameter: %s in %s (%s:%u)\n", e, f, p, line);
+    fflush(stderr);
+}
+
+static void crash_signal(int sig)
+{
+    fprintf(stderr, "[crash] signal %d\n", sig);
+    fflush(stderr);
+    _exit(128 + sig);
+}
 #endif
 
 /* ---- link stubs: nothing on the paths this test drives calls them ---- */
@@ -49,13 +111,18 @@ static int make_sparse(const char* path)
 #ifdef _WIN32
     HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (h == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "CreateFileA(%s) failed: %lu\n", path, (unsigned long)GetLastError()); return -1; }
     DWORD got = 0;
     /* Without the sparse flag NTFS would write gigabytes of zeros. */
-    if (!DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &got, NULL)) { CloseHandle(h); return -2; }
+    if (!DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &got, NULL)) {
+        fprintf(stderr, "FSCTL_SET_SPARSE(%s) failed: %lu\n", path, (unsigned long)GetLastError());
+        CloseHandle(h); return -2; }
     LARGE_INTEGER at; at.QuadPart = (LONGLONG)MARK_OFF;
     DWORD wr = 0;
-    int ok = SetFilePointerEx(h, at, NULL, FILE_BEGIN) && WriteFile(h, "MARKtail", 8, &wr, NULL) && wr == 8;
+    if (!SetFilePointerEx(h, at, NULL, FILE_BEGIN)) fprintf(stderr, "SetFilePointerEx failed: %lu\n", (unsigned long)GetLastError());
+    else if (!WriteFile(h, "MARKtail", 8, &wr, NULL)) fprintf(stderr, "WriteFile failed: %lu\n", (unsigned long)GetLastError());
+    int ok = (wr == 8);
     CloseHandle(h);
     return ok ? 0 : -1;
 #else
@@ -81,7 +148,26 @@ int main(int argc, char** argv)
     if (!dir) dir = "/tmp";
     char host[1100];
     snprintf(host, sizeof host, "%s/ps3recomp_fs_large_file.bin", dir);
+#ifdef _WIN32
+    SetUnhandledExceptionFilter(crash_report);
+    _set_invalid_parameter_handler(crash_invalid_parameter);
+    signal(SIGABRT, crash_signal);
+#endif
     int mk = make_sparse(host);
+#ifdef _WIN32
+    if (mk) {
+        /* Name the volume. The sparse file needs a file system with sparse
+         * files, and space for the marker. */
+        char root[4] = ""; char fsname[64] = "?";
+        ULARGE_INTEGER freeb, totalb, totalfree;
+        if (dir[1] == ':') { root[0] = dir[0]; root[1] = ':'; root[2] = '\\'; }
+        if (GetVolumeInformationA(root, NULL, 0, NULL, NULL, NULL, fsname, sizeof fsname))
+            fprintf(stderr, "[diag] directory %s is on %s\n", dir, fsname);
+        if (GetDiskFreeSpaceExA(root, &freeb, &totalb, &totalfree))
+            fprintf(stderr, "[diag] free %llu MiB of %llu MiB\n",
+                    (unsigned long long)freeb.QuadPart >> 20, (unsigned long long)totalb.QuadPart >> 20);
+    }
+#endif
     if (mk == -2) { remove(host); printf("SKIP: the filesystem under %s cannot hold a sparse file\n", dir); return 0; }
     if (mk != 0) { remove(host); printf("FAIL: could not create %s\n", host); return 1; }
 

@@ -751,14 +751,22 @@ if(PS3RECOMP_BUILD_TESTS OR BUILD_TESTING)
         --compiler "${CMAKE_C_COMPILER}")
     set_tests_properties(ppu_inline_read_sync PROPERTIES TIMEOUT 90)
 
+    # spu_context.h and spu_helpers.h need the LS watch state, the fast float
+    # forms (spu_float_simd.c) and libm in every unit that keeps their static
+    # functions (GCC keeps the unused ones too).
     foreach(_shuffle_variant IN ITEMS dispatch scalar)
-        add_executable(test_spu_shufb_${_shuffle_variant} runtime/spu/tests/test_spu_shufb_dispatch.c)
+        add_executable(test_spu_shufb_${_shuffle_variant} runtime/spu/tests/test_spu_shufb_dispatch.c
+            runtime/spu/tests/spu_ls_watch_state.c runtime/spu/spu_float_simd.c)
         target_include_directories(test_spu_shufb_${_shuffle_variant} PRIVATE runtime/spu)
+        if(NOT WIN32)
+            target_link_libraries(test_spu_shufb_${_shuffle_variant} PRIVATE m)
+        endif()
         add_test(NAME spu_shufb_${_shuffle_variant} COMMAND test_spu_shufb_${_shuffle_variant})
         set_tests_properties(spu_shufb_${_shuffle_variant} PROPERTIES TIMEOUT 40)
     endforeach()
     target_compile_definitions(test_spu_shufb_scalar PRIVATE SPU_SHUFB_FORCE_SCALAR)
-    add_executable(test_spu_float_simd runtime/spu/tests/test_spu_float_simd.c runtime/spu/spu_float_simd.c)
+    add_executable(test_spu_float_simd runtime/spu/tests/test_spu_float_simd.c runtime/spu/spu_float_simd.c
+        runtime/spu/tests/spu_ls_watch_state.c)
     target_include_directories(test_spu_float_simd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu)
     if(NOT WIN32)
         target_link_libraries(test_spu_float_simd PRIVATE m)

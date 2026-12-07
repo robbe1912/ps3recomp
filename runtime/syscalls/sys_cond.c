@@ -6,6 +6,7 @@
  * guest mutex, and a later waiter cannot steal an earlier waiter's wakeup.
  */
 #include "sys_cond.h"
+#include "ppu_wait_profile.h"
 #include "../memory/vm.h"
 #include <string.h>
 #include <stdlib.h>
@@ -118,25 +119,32 @@ int64_t sys_cond_destroy(ppu_context* ctx)
     return result;
 }
 
-int64_t sys_cond_wait(ppu_context* ctx)
+static int64_t sys_cond_wait_impl(ppu_context* ctx)
 {
     uint64_t timeout = LV2_ARG_U64(ctx, 1);
     /* Preserve upstream's opt-in wait diagnostics across the waiter rewrite. */
-    const char* peek = getenv("PS3_COND_PEEK");
-    if (peek) {
-        uint32_t ea = (uint32_t)strtoul(peek, NULL, 16);
-        if (ea) {
-            const uint8_t* p = vm_to_host(ea);
-            uint32_t value = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-                             ((uint32_t)p[2] << 8) | p[3];
-            fprintf(stderr, "[PEEK] [0x%08X]=%u (0x%08X) at cond_wait(cond=%u)\n",
-                    ea, value, value, LV2_ARG_U32(ctx, 0));
-        }
-    }
+    { static uint32_t s_peek_ea = 0;
+      static int s_peek_inited = 0;
+      if (!s_peek_inited) {
+          const char* peek = getenv("PS3_COND_PEEK");
+          s_peek_ea = peek ? (uint32_t)strtoul(peek, NULL, 16) : 0;
+          s_peek_inited = 1;
+      }
+      if (s_peek_ea) {
+          const uint8_t* p = vm_to_host(s_peek_ea);
+          uint32_t value = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                           ((uint32_t)p[2] << 8) | p[3];
+          fprintf(stderr, "[PEEK] [0x%08X]=%u (0x%08X) at cond_wait(cond=%u)\n",
+                  s_peek_ea, value, value, LV2_ARG_U32(ctx, 0));
+      } }
 #ifdef _WIN32
-    const char* spurious = getenv("PS3_COND_SPURIOUS_MS");
-    long probe_ms = spurious ? atol(spurious) : 0;
-    if (probe_ms > 0 && !timeout) timeout = (uint64_t)probe_ms * 1000;
+    { static long s_probe_ms = -1;
+      if (s_probe_ms < 0) {
+          const char* spurious = getenv("PS3_COND_SPURIOUS_MS");
+          long v = spurious ? atol(spurious) : 0;
+          s_probe_ms = v > 0 ? v : 0;
+      }
+      if (s_probe_ms > 0 && !timeout) timeout = (uint64_t)s_probe_ms * 1000; }
 #endif
     if (timeout > ((1ull << 48) - 1)) timeout = (1ull << 48) - 1;
     sys_cond_info* c = acquire_cond(LV2_ARG_U32(ctx, 0));
@@ -198,6 +206,15 @@ int64_t sys_cond_wait(ppu_context* ctx)
     for (int i = 0; i < depth; ++i) guest_lock(m);
     m->owner_tid = ctx->thread_id;
     m->lock_count = depth;
+    return result;
+}
+
+/* Profiled entry: one PPU_WAIT_PROFILE line per call (see ppu_wait_profile.h). */
+int64_t sys_cond_wait(ppu_context* ctx)
+{
+    PPU_WAIT_PROFILE_BEGIN(ctx, "cond_wait", LV2_ARG_U32(ctx, 0));
+    int64_t result = sys_cond_wait_impl(ctx);
+    ppu_wait_profile_end();
     return result;
 }
 

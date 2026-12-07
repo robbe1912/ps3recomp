@@ -226,6 +226,7 @@ void ydkj_release_pending_threads(void) {}
  * -----------------------------------------------------------------------*/
 uint64_t ppu_thread_register_main(void)
 {
+    ppu_thread_probe_init();
     table_lock();
     ppu_thread_info* t = &g_ppu_threads[0];
     if (t->state == PPU_THREAD_STATE_FREE) {
@@ -308,9 +309,33 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
     return 1;
 }
 
+/* Host thread handle of guest thread `tid`. NULL when the slot is free or the
+ * thread has no host thread (the main guest thread). The dump of the sampling
+ * profiler (ppu_loader.cpp) reads the host thread id of the handle. */
+void* ppu_thread_host_handle(unsigned tid)
+{
+    if (tid == 0 || tid > PPU_THREAD_MAX) return NULL;
+    ppu_thread_info* t = &g_ppu_threads[tid - 1];
+    return (t->state != PPU_THREAD_STATE_FREE && t->host_thread)
+             ? (void*)(uintptr_t)t->host_thread : NULL;
+}
+
+/* Cached gate for ppu_prof_stamp. The stamps are read only by
+ * RD_PROBE_THREADSTATES (threadstate_probe.c) and PS3_LWMUTEX_TRACE
+ * (ppu_sysprx.cpp). Initialized once per process on boot. */
+int g_ppu_thread_probe = 0;
+
+void ppu_thread_probe_init(void)
+{
+    static int inited = 0;
+    if (inited) return;
+    inited = 1;
+    g_ppu_thread_probe = (getenv("RD_PROBE_THREADSTATES") || getenv("PS3_LWMUTEX_TRACE")) ? 1 : 0;
+}
 /* Called from the lv2/HLE dispatchers with the guest ctx (== &info->ctx). */
 void ppu_prof_stamp(void* vctx, unsigned lr)
 {
+    if (!g_ppu_thread_probe) return;
     /* container-of: every dispatched ctx is embedded in its ppu_thread_info */
     char* p = (char*)vctx - offsetof(ppu_thread_info, ctx);
     ppu_thread_info* t = (ppu_thread_info*)p;

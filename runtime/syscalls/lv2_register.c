@@ -1318,6 +1318,8 @@ static int64_t sys_spu_thread_group_destroy_handler(ppu_context* ctx)
                     t->local_store = NULL;
                 }
                 if (t->sctx) {
+                    spu_coh_unregister(t->sctx);
+                    spu_mfc_release(t->sctx);
                     free(t->sctx);
                     t->sctx = NULL;
                 }

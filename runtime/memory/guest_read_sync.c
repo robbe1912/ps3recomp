@@ -22,6 +22,12 @@ int vm_read_sync_mark_range(uint32_t address, uint64_t bytes) {
         __atomic_store_n(&vm_read_sync_pages[page],1,__ATOMIC_RELEASE);
 #endif
     }
+    /* Set after the pages, so a reader that sees the flag sees the marks. */
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedExchange((volatile long *)&vm_read_sync_any,1);
+#else
+    __atomic_store_n(&vm_read_sync_any,1,__ATOMIC_RELEASE);
+#endif
     return 0;
 }
 void vm_read_sync_dispatch(uint32_t address, uint32_t bytes) {

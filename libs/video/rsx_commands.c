@@ -344,6 +344,171 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     { static int _rt=-1; if(_rt<0){ const char* e=getenv("RSX_TRACE");
         _rt = e ? (atoi(e) > 1 ? atoi(e) : 250) : 0; }
       if(_rt){ static int _m=0; if(_m++<_rt) fprintf(stderr,"[rsxm] method=0x%04X data=0x%08X\n", method, data); } }
+
+    /* Hot-path dispatch: transform constants, vertex attributes, textures,
+     * and draw/begin-end dominate MotorStorm's RSX FIFO stream. Handle them
+     * ahead of the cold state-change ladder. */
+    if (method >= NV4097_SET_TRANSFORM_CONSTANT &&
+        method <  NV4097_SET_TRANSFORM_CONSTANT + NV4097_SET_TRANSFORM_CONSTANT_DWORDS * 4) {
+        u32 reg_offset = (method - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
+        u32 slot = state->transform_constant_load + (reg_offset >> 2);
+        u32 lane = reg_offset & 3;
+        if (slot < RSX_MAX_VERTEX_CONSTANTS) {
+            float f;
+            memcpy(&f, &data, 4);
+            state->vertex_constants[slot][lane] = f;
+            if (!state->vertex_constants_dirty) {
+                state->vertex_constants_lo = slot;
+                state->vertex_constants_hi = slot;
+                state->vertex_constants_dirty = 1;
+            } else {
+                if (slot < state->vertex_constants_lo) state->vertex_constants_lo = slot;
+                if (slot > state->vertex_constants_hi) state->vertex_constants_hi = slot;
+            }
+            static int s_tc_dbg = -1, s_tc_max = 64, s_tc_all = 0, s_tc_seq = 0;
+            if (s_tc_dbg < 0) {
+                const char* e = getenv("TCONST_DBG");
+                const char* m = getenv("TCONST_MAX");
+                s_tc_max = m ? atoi(m) : 64;
+                s_tc_all = getenv("TCONST_ALL") ? 1 : 0;
+                s_tc_seq = getenv("SEQ_DBG") ? 1 : 0;
+                s_tc_dbg = (e ? 1 : 0) | (s_tc_seq ? 2 : 0);
+            }
+            if (s_tc_dbg) {
+                if (s_tc_dbg & 1) {
+                    static int _n = 0;
+                    int _hit = s_tc_all ? (_n < s_tc_max) : (slot >= 12 && slot <= 30 && _n < 400);
+                    if (_hit) {
+                        _n++;
+                        fprintf(stderr, "[TCONST] load=%u slot=%u lane=%u = %.4f\n",
+                                state->transform_constant_load, slot, lane, f);
+                    }
+                }
+                if ((s_tc_dbg & 2) && slot == 256 && lane == 0) {
+                    static int _sq = 0;
+                    if (_sq++ < 500)
+                        fprintf(stderr, "[SEQ] upload c256.x=%.4f (load=%u)\n",
+                                f, state->transform_constant_load);
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD) {
+        static int s_load_dbg = -1;
+        if (s_load_dbg < 0) s_load_dbg = getenv("LOAD_DBG") ? 1 : 0;
+        if (s_load_dbg) {
+            static int _n = 0;
+            if (_n++ < 200)
+                fprintf(stderr, "[LOAD] transform_constant_load = %u\n", data);
+        }
+        state->transform_constant_load = data;
+        return 0;
+    }
+
+    /* Vertex attribute FORMAT: 0x1740..0x177C and OFFSET: 0x1680..0x16BC */
+    if ((method >= 0x1740 && method < 0x1740 + RSX_MAX_VERTEX_ATTRIBS * 4) ||
+        (method >= 0x1680 && method < 0x1680 + RSX_MAX_VERTEX_ATTRIBS * 4))
+        return process_vertex_attrib_method(state, method, data);
+
+    /* Texture methods: 0x1A00..0x1A00 + 16*0x20 - 1 and CONTROL3: 0x1840..0x187C */
+    if (method >= 0x1A00 && method < 0x1A00 + RSX_MAX_TEXTURES * 0x20)
+        return process_texture_method(state, method, data);
+    if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
+        method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4)
+        return process_texture_control3(state, method, data);
+
+    /* Draw / Begin-End */
+    if (method == NV4097_SET_BEGIN_END) {
+        if (data != 0) {
+            state->primitive_type = data;
+            state->in_begin_end = 1;
+            state->begin_epoch++;
+
+            /* Flush dirty state to backend before drawing */
+            if (s_backend) {
+                if (state->surface_dirty && s_backend->set_render_target)
+                    s_backend->set_render_target(s_backend->userdata, state);
+                if (state->viewport_dirty && s_backend->set_viewport)
+                    s_backend->set_viewport(s_backend->userdata, state);
+                if (state->blend_dirty && s_backend->set_blend)
+                    s_backend->set_blend(s_backend->userdata, state);
+                if ((state->depth_dirty || state->stencil_dirty) && s_backend->set_depth_stencil)
+                    s_backend->set_depth_stencil(s_backend->userdata, state);
+                if (state->color_mask_dirty && s_backend->set_color_mask)
+                    s_backend->set_color_mask(s_backend->userdata, state);
+                if (state->alpha_dirty && s_backend->set_alpha_test)
+                    s_backend->set_alpha_test(s_backend->userdata, state);
+                if (state->shader_dirty && s_backend->set_shader)
+                    s_backend->set_shader(s_backend->userdata, state);
+                if (state->vertex_dirty && s_backend->set_vertex_attribs)
+                    s_backend->set_vertex_attribs(s_backend->userdata, state);
+
+                /* Bind dirty textures */
+                if (state->texture_dirty && s_backend->bind_texture) {
+                    for (u32 i = 0; i < RSX_MAX_TEXTURES; i++) {
+                        if (state->textures[i].dirty) {
+                            s_backend->bind_texture(s_backend->userdata, i, &state->textures[i]);
+                            state->textures[i].dirty = 0;
+                        }
+                    }
+                }
+
+                state->surface_dirty = 0;
+                state->viewport_dirty = 0;
+                state->blend_dirty = 0;
+                state->depth_dirty = 0;
+                state->stencil_dirty = 0;
+                state->color_mask_dirty = 0;
+                state->alpha_dirty = 0;
+                state->shader_dirty = 0;
+                state->vertex_dirty = 0;
+                state->texture_dirty = 0;
+            }
+        } else {
+            state->in_begin_end = 0;
+        }
+        return 0;
+    }
+
+    if (method == NV4097_DRAW_ARRAYS) {
+        u32 first = data & 0xFFFFFF;
+        u32 count = ((data >> 24) & 0xFF) + 1;
+        { static int _d=0; if (_d++ < 32) fprintf(stderr, "[RSX] DRAW_ARRAYS prim=%u first=%u count=%u\n", state->primitive_type, first, count); }
+        { static int _sq=0, _e=-1; if (_e < 0) _e = getenv("SEQ_DBG") ? 1 : 0; if (_e && _sq++ < 500)
+            fprintf(stderr, "[SEQ] DRAW surf0=0x%X c256.x=%.4f c257.y=%.4f\n",
+                    state->surface_color_offset[0], state->vertex_constants[256][0],
+                    state->vertex_constants[257][1]); }
+        static int s_mvp = -1; if (s_mvp < 0) s_mvp = getenv("MVPDBG") ? 1 : 0;
+        if (s_mvp && state->surface_color_offset[0] == 0xCC0000) {
+            static int _once = 0;
+            if (!_once) { _once = 1;
+                for (int s = 0; s < RSX_MAX_VERTEX_CONSTANTS; s++) {
+                    float* v = state->vertex_constants[s];
+                    if (v[0]||v[1]||v[2]||v[3])
+                        fprintf(stderr, "[MVP] c[%3d] = %10.4f %10.4f %10.4f %10.4f\n",
+                                s, v[0], v[1], v[2], v[3]);
+                }
+            }
+        }
+        ps3_ms("rsx:draw_arrays");
+        if (s_backend && s_backend->draw_arrays)
+            s_backend->draw_arrays(s_backend->userdata, state->primitive_type, first, count);
+        return 0;
+    }
+
+    if (method == NV4097_DRAW_INDEX_ARRAY) {
+        u32 first = data & 0xFFFFFF;
+        u32 count = ((data >> 24) & 0xFF) + 1;
+        { static int _d=0; if (_d++ < 8) fprintf(stderr, "[RSX] DRAW_INDEX_ARRAY prim=%u first=%u count=%u idxoff=0x%X dma=0x%X\n", state->primitive_type, first, count, state->index_array_offset, state->index_array_dma); }
+        ps3_ms("rsx:draw_indexed");
+        if (s_backend && s_backend->draw_indexed)
+            s_backend->draw_indexed(s_backend->userdata, state->primitive_type,
+                                    first, count);
+        return 0;
+    }
+
     /* Back-end write label / semaphore (cellGcmSetWriteBackEndLabel): the RSX
      * writes a value to a report/label the CPU polls for CPU<->RSX sync (double
      * buffering). Real hardware DOES this; without it the game's frame-fence
@@ -383,27 +548,12 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         (method >= 0x280 && method <= 0x28C))
         return process_surface_method(state, method, data);
 
-    /* Texture methods: 0x1A00..0x1A00 + 16*0x20 - 1 */
-    if (method >= 0x1A00 && method < 0x1A00 + RSX_MAX_TEXTURES * 0x20)
-        return process_texture_method(state, method, data);
-
-    /* Texture CONTROL3: 0x1840..0x187C */
-    if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
-        method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4)
-        return process_texture_control3(state, method, data);
 
     /* Vertex texture units: 0x0900..0x097C */
     if (method >= NV4097_SET_VERTEX_TEXTURE_OFFSET &&
         method < NV4097_SET_VERTEX_TEXTURE_OFFSET + RSX_MAX_VERTEX_TEXTURES * 0x20)
         return process_vertex_texture_method(state, method, data);
 
-    /* Vertex attribute FORMAT: 0x1740..0x177C */
-    if (method >= 0x1740 && method < 0x1740 + RSX_MAX_VERTEX_ATTRIBS * 4)
-        return process_vertex_attrib_method(state, method, data);
-
-    /* Vertex attribute OFFSET: 0x1680..0x16BC */
-    if (method >= 0x1680 && method < 0x1680 + RSX_MAX_VERTEX_ATTRIBS * 4)
-        return process_vertex_attrib_method(state, method, data);
 
     /* Viewport */
     /* Viewport transform: window = ndc*scale + offset. The z lane is the
@@ -665,12 +815,6 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     }
 
-    if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD) {
-        { static int _n=0, _e=-1; if (_e < 0) _e = getenv("LOAD_DBG") ? 1 : 0; if (_e && _n++ < 200)
-            fprintf(stderr, "[LOAD] transform_constant_load = %u\n", data); }
-        state->transform_constant_load = data;
-        return 0;
-    }
 
     /* Registers that sit right after the 32-dword constant window. Taken as
      * constants c(load+8..15) they overwrite whatever was uploaded there. */
@@ -685,123 +829,6 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     if (method == NV4097_INVALIDATE_L2) {
         /* Post-transform/L2 cache invalidate: the host keeps no such cache,
          * nothing to drop. */
-        return 0;
-    }
-
-    /* NV4097_SET_TRANSFORM_CONSTANT[0..31] — up to 32 dwords (8 vec4s) per
-     * command, 0x1F00..0x1F7C. Each register slot writes to a lane of one
-     * vertex constant vec4: vec_index = LOAD + (reg_offset/4), lane = reg_offset%4.
-     * The data arrives as a host-endian u32; reinterpret the bits as float
-     * because the game's intent is "these 32 bits are a float". The hardware
-     * does NOT auto-advance LOAD between commands — games re-issue
-     * SET_TRANSFORM_CONSTANT_LOAD before each block. */
-    if (method >= NV4097_SET_TRANSFORM_CONSTANT &&
-        method <  NV4097_SET_TRANSFORM_CONSTANT + NV4097_SET_TRANSFORM_CONSTANT_DWORDS * 4) {
-        u32 reg_offset = (method - NV4097_SET_TRANSFORM_CONSTANT) / 4;
-        u32 slot = state->transform_constant_load + (reg_offset >> 2);
-        u32 lane = reg_offset & 3;
-        if (slot < RSX_MAX_VERTEX_CONSTANTS) {
-            float f;
-            memcpy(&f, &data, 4);
-            { static int _en=-1; if(_en<0){const char*e=getenv("TCONST_DBG");_en=e?1:0;}
-              static int _n=0;
-              static int _max=-1; if(_max<0){const char*m=getenv("TCONST_MAX");_max=m?atoi(m):64;}
-              int _hit = _en && (getenv("TCONST_ALL") ? (_n<_max) : (slot>=12 && slot<=30 && _n<400));
-              if(_hit){ _n++; fprintf(stderr,"[TCONST] load=%u slot=%u lane=%u = %.4f\n", state->transform_constant_load, slot, lane, f); } }
-            state->vertex_constants[slot][lane] = f;
-            { static int _sq=0, _e=-1; if (_e < 0) _e = getenv("SEQ_DBG") ? 1 : 0; if (_e && slot==256 && lane==0 && _sq++ < 500)
-                fprintf(stderr, "[SEQ] upload c256.x=%.4f (load=%u)\n", f, state->transform_constant_load); }
-            if (!state->vertex_constants_dirty) {
-                state->vertex_constants_lo = slot;
-                state->vertex_constants_hi = slot;
-                state->vertex_constants_dirty = 1;
-            } else {
-                if (slot < state->vertex_constants_lo) state->vertex_constants_lo = slot;
-                if (slot > state->vertex_constants_hi) state->vertex_constants_hi = slot;
-            }
-        }
-        return 0;
-    }
-
-    /* Draw */
-    if (method == NV4097_SET_BEGIN_END) {
-        if (data != 0) {
-            state->primitive_type = data;
-            state->in_begin_end = 1;
-            state->begin_epoch++;
-
-            /* Flush dirty state to backend before drawing */
-            if (s_backend) {
-                if (state->surface_dirty && s_backend->set_render_target)
-                    s_backend->set_render_target(s_backend->userdata, state);
-                if (state->viewport_dirty && s_backend->set_viewport)
-                    s_backend->set_viewport(s_backend->userdata, state);
-                if (state->blend_dirty && s_backend->set_blend)
-                    s_backend->set_blend(s_backend->userdata, state);
-                if ((state->depth_dirty || state->stencil_dirty) && s_backend->set_depth_stencil)
-                    s_backend->set_depth_stencil(s_backend->userdata, state);
-                if (state->color_mask_dirty && s_backend->set_color_mask)
-                    s_backend->set_color_mask(s_backend->userdata, state);
-                if (state->alpha_dirty && s_backend->set_alpha_test)
-                    s_backend->set_alpha_test(s_backend->userdata, state);
-                if (state->shader_dirty && s_backend->set_shader)
-                    s_backend->set_shader(s_backend->userdata, state);
-                if (state->vertex_dirty && s_backend->set_vertex_attribs)
-                    s_backend->set_vertex_attribs(s_backend->userdata, state);
-
-                /* Bind dirty textures */
-                if (state->texture_dirty && s_backend->bind_texture) {
-                    for (u32 i = 0; i < RSX_MAX_TEXTURES; i++) {
-                        if (state->textures[i].dirty) {
-                            s_backend->bind_texture(s_backend->userdata, i, &state->textures[i]);
-                            state->textures[i].dirty = 0;
-                        }
-                    }
-                }
-
-                state->surface_dirty = 0;
-                state->viewport_dirty = 0;
-                state->blend_dirty = 0;
-                state->depth_dirty = 0;
-                state->stencil_dirty = 0;
-                state->color_mask_dirty = 0;
-                state->alpha_dirty = 0;
-                state->shader_dirty = 0;
-                state->vertex_dirty = 0;
-                state->texture_dirty = 0;
-            }
-        } else {
-            state->in_begin_end = 0;
-        }
-        return 0;
-    }
-
-    if (method == NV4097_DRAW_ARRAYS) {
-        u32 first = data & 0xFFFFFF;
-        u32 count = ((data >> 24) & 0xFF) + 1;
-        { static int _d=0; if (_d++ < 32) fprintf(stderr, "[RSX] DRAW_ARRAYS prim=%u first=%u count=%u\n", state->primitive_type, first, count); }
-        { static int _sq=0, _e=-1; if (_e < 0) _e = getenv("SEQ_DBG") ? 1 : 0; if (_e && _sq++ < 500)
-            fprintf(stderr, "[SEQ] DRAW surf0=0x%X c256.x=%.4f c257.y=%.4f\n",
-                    state->surface_color_offset[0], state->vertex_constants[256][0],
-                    state->vertex_constants[257][1]); }
-        /* MVPDBG: dump every non-zero vertex-constant slot the FIRST time a
-         * G-buffer draw (surf0=0xCC0000) is dispatched -- the true MVP the GPU
-         * will use, read live (no snapshot/parity indirection). */
-        static int s_mvp = -1; if (s_mvp < 0) s_mvp = getenv("MVPDBG") ? 1 : 0;
-        if (s_mvp && state->surface_color_offset[0] == 0xCC0000) {
-            static int _once = 0;
-            if (!_once) { _once = 1;
-                for (int s = 0; s < RSX_MAX_VERTEX_CONSTANTS; s++) {
-                    float* v = state->vertex_constants[s];
-                    if (v[0]||v[1]||v[2]||v[3])
-                        fprintf(stderr, "[MVP] c[%3d] = %10.4f %10.4f %10.4f %10.4f\n",
-                                s, v[0], v[1], v[2], v[3]);
-                }
-            }
-        }
-        ps3_ms("rsx:draw_arrays");
-        if (s_backend && s_backend->draw_arrays)
-            s_backend->draw_arrays(s_backend->userdata, state->primitive_type, first, count);
         return 0;
     }
 
@@ -826,17 +853,6 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     }
     if (method == NV4097_SET_INDEX_ARRAY_DMA) {
         state->index_array_dma = data;
-        return 0;
-    }
-    if (method == NV4097_DRAW_INDEX_ARRAY) {
-        /* [23:0] first index, [31:24] count-1 (same packing as DRAW_ARRAYS). */
-        u32 first = data & 0xFFFFFF;
-        u32 count = ((data >> 24) & 0xFF) + 1;
-        { static int _d=0; if (_d++ < 8) fprintf(stderr, "[RSX] DRAW_INDEX_ARRAY prim=%u first=%u count=%u idxoff=0x%X dma=0x%X\n", state->primitive_type, first, count, state->index_array_offset, state->index_array_dma); }
-        ps3_ms("rsx:draw_indexed");
-        if (s_backend && s_backend->draw_indexed)
-            s_backend->draw_indexed(s_backend->userdata, state->primitive_type,
-                                    first, count);
         return 0;
     }
 

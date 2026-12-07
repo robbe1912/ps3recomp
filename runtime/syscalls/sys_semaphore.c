@@ -3,7 +3,9 @@
  */
 
 #include "sys_semaphore.h"
+#include "ppu_wait_profile.h"
 #include "../ps3_log.h"
+#include "../spu/spu_context.h"   /* spu_lane_trace: the [WAIT] line */
 #include "sys_timer.h"   /* lv2_usec_deadline: sub-ms timed waits */
 #include "../memory/vm.h"
 #include <string.h>
@@ -328,7 +330,9 @@ int64_t sys_semaphore_destroy(ppu_context* ctx)
 static int64_t sys_semaphore_wait_impl(ppu_context* ctx);
 int64_t sys_semaphore_wait(ppu_context* ctx)
 {
+    PPU_WAIT_PROFILE_BEGIN(ctx, "semaphore_wait", LV2_ARG_U32(ctx, 0));
     int64_t r = sys_semaphore_wait_impl(ctx);
+    ppu_wait_profile_end();
     static int d = -1; if (d < 0) d = getenv("SEM_ERRDBG") ? 1 : 0;
     if (d && r) { static int n = 0; if (n++ < 12)
         fprintf(stderr, "[sem] wait(sem=%u) -> %lld%c",
@@ -348,11 +352,14 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
      * writes, so a port can satisfy them here. Defined weakly below, so this is
      * a no-op for a port that does not need it. */
     { extern void ps3_spu_job_complete_pending(void); ps3_spu_job_complete_pending(); }
-    { static int _n = 0; if (getenv("SEMTID") && _n++ < 60000)
+    { static int s_semtid = -1;
+      if (s_semtid < 0) s_semtid = getenv("SEMTID") ? 1 : 0;
+      static int _n = 0;
+      if (s_semtid && _n++ < 60000)
         fprintf(stderr, "[WAIT tid=%llu] semaphore_wait(sem=%u timeout=%llu cia=0x%08X lr=0x%08X)\n",
                 (unsigned long long)ctx->thread_id, sem_id, (unsigned long long)timeout_us,
                 (unsigned)ctx->cia, (unsigned)ctx->lr);
-      else if (!getenv("SEMTID") && ps3_log_verbose())
+      else if (!s_semtid && spu_lane_trace())
         fprintf(stderr, "[WAIT] semaphore_wait(sem=%u timeout=%llu)\n", sem_id, (unsigned long long)timeout_us); }
     /* PS3_BREADCRUMB: every 500th wait, dump the per-tid indirect-call breadcrumb
      * table. Fires reliably DURING the loader hang (respump spins sem16 waits),
@@ -362,10 +369,12 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
       if(bc){ static long w=0; if((++w % 500)==0){ extern void lbp_breadcrumb_dump(const char*); lbp_breadcrumb_dump("semwait"); } } }
     /* SEMCHAIN: dump the guest call-chain at the main thread's sem=7 poll (the
      * "loading done" wait) to locate its loop -- is it meant to re-post sem=3? */
-    if (getenv("SEMCHAIN") && sem_id == 7 && ctx->thread_id == 0) {
-        static int _c = 0;
-        if (_c++ < 2) { extern void ppu_log_host_chain(const char*); ppu_log_host_chain("sem7-wait-tid0"); }
-    }
+    { static int s_semchain = -1;
+      if (s_semchain < 0) s_semchain = getenv("SEMCHAIN") ? 1 : 0;
+      if (s_semchain && sem_id == 7 && ctx->thread_id == 0) {
+          static int _c = 0;
+          if (_c++ < 2) { extern void ppu_log_host_chain(const char*); ppu_log_host_chain("sem7-wait-tid0"); }
+      } }
     if (sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX) {
         /* SEM_BADID=1: a wait/post on a handle that was never created means
          * some earlier init did not run, and the useful evidence is WHICH

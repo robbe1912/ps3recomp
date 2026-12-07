@@ -18,6 +18,8 @@ skipping).
 
 Usage:
     python3 tools/test_ppu_fs_large_file.py [--exe-out PATH] [--build-only]
+
+On Windows the test program links dbghelp: its crash report walks the stack.
 """
 
 import argparse
@@ -70,7 +72,10 @@ def main():
         cmd += ["-o", exe, FIXTURE]
         if "mingw" in os.path.basename(cxx):
             cmd += ["-static"]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        if os.name == "nt":
+            # The crash report of the fixture (StackWalk64) needs dbghelp.
+            cmd += ["dbghelp.lib" if "clang-cl" in os.path.basename(cxx) else "-ldbghelp"]
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
         if r.returncode != 0:
             print("FAIL: fixture did not build")
             print((r.stdout + r.stderr)[-4000:])
@@ -78,9 +83,16 @@ def main():
         if args.build_only:
             print(f"built {exe}")
             return 0
-        r = subprocess.run([exe, td], capture_output=True, text=True)
+        r = subprocess.run([exe, td], capture_output=True, text=True, errors="replace")
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
+        if r.returncode != 0:
+            # A crash ends the program with its NTSTATUS (0xC0000005 for an
+            # access violation). Name it and the compiler that built it.
+            ver = subprocess.run([cxx, "--version"], capture_output=True, text=True,
+                                 errors="replace")
+            print(f"FAIL: test program exit status {r.returncode:#x}, "
+                  f"built with {cxx}: {ver.stdout.splitlines()[0] if ver.stdout else '?'}")
         return r.returncode
 
 

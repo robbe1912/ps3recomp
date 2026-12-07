@@ -35,8 +35,8 @@ SPU_THREAD_LOCAL unsigned g_spu_pch_n;
  * armed/dumped by spu_run_policy_module. */
 uint32_t          g_pm_flow_buf[8192];
 volatile unsigned g_pm_flow_n = 0;
-void* volatile    g_pm_flow_ctx = 0;
 
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -73,10 +73,66 @@ unsigned spu_recent_pcs(uint32_t* out, unsigned max)
     for (unsigned i = 0; i < k; i++) out[i] = t_recent[(t_recent_n - k + i) & 31];
     return k;
 }
+/* Options of spu_task_launch_check, as one word for the admission word
+ * (spu_context.h). Set once on first use:
+ *   0 = not read;
+ *   SPU_LAUNCH_INIT       = read, trace options off;
+ *   SPU_LAUNCH_EXITTRACE  = SPU_EXITTRACE selects a nonnegative image ID;
+ *   SPU_LAUNCH_NO_LS0_END = SPU_NO_LS0_END suppresses LS-0 job completion;
+ *   SPU_LAUNCH_STEPTRACE  = SPU_STEPTRACE selects an image ID;
+ *   SPU_LAUNCH_JOBDRAIN   = SPU_JOBDRAIN. */
+static int s_et = -1;
+static uint32_t s_ring[64];
+static uint32_t s_ri;
+static int64_t s_t = -1, s_from = -1;   /* SPU_STEPTRACE, SPU_STEPTRACE_FROM */
+static int s_on = 0;                    /* SPU_JOBDRAIN */
+static __attribute__((noinline, cold)) int spu_launch_flags_init(void)
+{
+    const char* e = getenv("SPU_EXITTRACE");
+    long et = e ? strtol(e, 0, 0) : -1;
+    int flags = SPU_LAUNCH_INIT;
+    if (et >= 0 && et <= INT_MAX) {
+        s_et = (int)et;
+        flags |= SPU_LAUNCH_EXITTRACE;
+    }
+    if (getenv("SPU_NO_LS0_END"))
+        flags |= SPU_LAUNCH_NO_LS0_END;
+    e = getenv("SPU_STEPTRACE");
+    s_t = e ? strtol(e, 0, 0) : -1;
+    e = getenv("SPU_STEPTRACE_FROM");
+    s_from = e ? strtol(e, 0, 16) : -1;
+    s_on = getenv("SPU_JOBDRAIN") ? 1 : 0;
+    if (s_t >= 0) flags |= SPU_LAUNCH_STEPTRACE;
+    if (s_on) flags |= SPU_LAUNCH_JOBDRAIN;
+    /* The option values are written first. A reader that loads the word with
+     * acquire sees them. */
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedExchange((volatile long*)&g_spu_launch_options, (long)flags);
+#else
+    __atomic_store_n(&g_spu_launch_options, flags, __ATOMIC_RELEASE);
+#endif
+    /* The admission word takes these options: the next call takes it again. */
+    spu_admission_retake();
+    return flags;
+}
+static inline int spu_launch_flags(void)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    int flags = *(const volatile int*)&g_spu_launch_options;
+#else
+    int flags = __atomic_load_n(&g_spu_launch_options, __ATOMIC_ACQUIRE);
+#endif
+    return __builtin_expect(flags != 0, 1) ? flags : spu_launch_flags_init();
+}
 
 static void spu_task_launch_slow(spu_context* ctx, void* fn)
 {
-    t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
+    const int flags = spu_launch_flags();
+    if (__builtin_expect(flags & SPU_LAUNCH_EXITTRACE, 0)) {
+        t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
+        if (ctx->image_id == spu_owned_word_load(&s_et))
+            s_ring[s_ri++ & 63] = (uint32_t)ctx->pc & SPU_LS_MASK;
+    }
     extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
     spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
     /* A SPURS job returning to LS 0 is finished -- its crt tail-jumps to the
@@ -85,26 +141,13 @@ static void spu_task_launch_slow(spu_context* ctx, void* fn)
      * via `bi $r0`, but some branch to 0 DIRECTLY, which the lifter turns into
      * a plain trampoline that never reaches spu_indirect_branch. The drain sees
      * every step, so catch it here too. Step 0 is the real entry. */
-    static int s_no_ls0 = -1;
-    if (s_no_ls0 < 0) s_no_ls0 = getenv("SPU_NO_LS0_END") ? 1 : 0;
-    /* SPU_EXITTRACE=<img>: remember the last PCs this image executed and dump
-     * them when the job ends. "Why did it exit here" is a question about the
-     * path taken, and a forward trace from the entry never reaches far enough
-     * to show it. */
-    static int64_t s_et = -2;
-    if (s_et == -2) { const char* e = getenv("SPU_EXITTRACE");
-                      s_et = e ? strtol(e, 0, 0) : -1; }
-    static uint32_t s_ring[64]; static uint32_t s_ri;
-    if (s_et >= 0 && ctx->image_id == s_et)
-        s_ring[s_ri++ & 63] = (uint32_t)ctx->pc & SPU_LS_MASK;
-
-    if (!s_no_ls0 && ctx->steps++ && (ctx->pc & SPU_LS_MASK) == 0 &&
+    if (!(flags & SPU_LAUNCH_NO_LS0_END) && ctx->steps++ && (ctx->pc & SPU_LS_MASK) == 0 &&
         !ctx->policy_mode && ctx->image_id > 0) {
         static int _n = 0;
         if (_n++ < 8)
             fprintf(stderr, "[spurs-job] img=%d branched to LS 0 -- job complete\n",
                     ctx->image_id);
-        if (s_et >= 0 && ctx->image_id == s_et) {
+        if ((flags & SPU_LAUNCH_EXITTRACE) && ctx->image_id == spu_owned_word_load(&s_et)) {
             fprintf(stderr, "[spu-exit] img=%d last PCs:", ctx->image_id);
             for (int i = 32; i >= 1; i--)
                 fprintf(stderr, " %05X", s_ring[(s_ri - i) & 63]);
@@ -116,12 +159,7 @@ static void spu_task_launch_slow(spu_context* ctx, void* fn)
     /* SPU_STEPTRACE=<img>: pc and the argument registers at every trampoline
      * step. This runs on each drain iteration, so it is the finest-grained
      * view of a register file changing under a running job. */
-    { static int64_t s_t = -2;
-      if (s_t == -2) { const char* e = getenv("SPU_STEPTRACE"); s_t = e ? strtol(e,0,0) : -1; }
-      static int64_t s_from = -2;
-      if (s_from == -2) { const char* e = getenv("SPU_STEPTRACE_FROM");
-                          s_from = e ? strtol(e,0,16) : -1; }
-      static int s_armed = 0;
+    { static int s_armed = 0;
       if (s_t >= 0 && ctx->image_id == s_t) {
           if (s_from >= 0 && !s_armed &&
               ((uint32_t)ctx->pc & SPU_LS_MASK) == (uint32_t)s_from) s_armed = 1;
@@ -136,8 +174,6 @@ static void spu_task_launch_slow(spu_context* ctx, void* fn)
     if (g_pm_flow_ctx == (void*)ctx && g_pm_flow_n < 8192)
         g_pm_flow_buf[g_pm_flow_n++] = ctx->pc;
 
-    static int s_on = -1;
-    if (s_on < 0) s_on = getenv("SPU_JOBDRAIN") ? 1 : 0;
     if (!s_on || ctx->image_id != 2 || !ctx->policy_mode) return;
 
     /* 0x2318 = the type-2 load's ring-full bail (resets scan, retries). */
@@ -365,13 +401,23 @@ void (*spu_take_interrupt(spu_context* ctx,
 }
 
 /* See the declaration in spu_context.h. */
+static SPU_THREAD_LOCAL uint32_t s_depth_max;
+static SPU_THREAD_LOCAL int s_depth_max_init;
+static __attribute__((noinline, cold)) uint32_t spu_depth_limit_init(void)
+{
+    const char* e = getenv("SPU_HOST_DEPTH_MAX");
+    s_depth_max = e ? (uint32_t)strtoul(e, 0, 0) : 2000u;
+    s_depth_max_init = 1;
+    return s_depth_max;
+}
+static inline uint32_t spu_depth_limit(void)
+{
+    return __builtin_expect(s_depth_max_init, 1) ? s_depth_max : spu_depth_limit_init();
+}
+
 void spu_depth_guard(spu_context* ctx)
 {
-    static SPU_THREAD_LOCAL uint32_t s_max;
-    if (!s_max) {
-        const char* e = getenv("SPU_HOST_DEPTH_MAX");
-        s_max = e ? (uint32_t)strtoul(e, 0, 0) : 2000u;
-    }
+    uint32_t s_max = spu_depth_limit();
 
     /* Ring of recent drain sites. When the depth trips, the useful question is
      * not "where are we" but "what cycle got us here" -- one pc names a point,
@@ -439,7 +485,10 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
     for (;;) {
         while (g_spu_trampoline_fn) {
             /* A queued owned-job tail may name the caller continuation directly. */
-            if ((g_spu_trampoline_fn == spu_indirect_branch || spu_native_owned_policy(ctx)) &&
+            /* The policy test is made one time per iteration. No guest code
+             * runs before the gate below, so the value cannot change. */
+            const int owned = spu_native_owned_policy(ctx);
+            if ((g_spu_trampoline_fn == spu_indirect_branch || owned) &&
                 (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
                 g_spu_trampoline_fn = 0;
                 SPU_DRAIN_POP_IRQ();
@@ -447,12 +496,12 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
             }
             void (*fn)(spu_context*) = g_spu_trampoline_fn;
             g_spu_trampoline_fn = 0;
-            if (spu_native_owned_policy(ctx) && !spu_native_owned_can_run(ctx,ctx->pc))
+            if (owned && !spu_native_owned_run_ok(ctx,ctx->pc))
                 fn=spu_indirect_branch;
             PS3_SPU_DISPATCH_BASE(fn);
             ctx->drain_ret_pc = (return_pc & SPU_LS_MASK) ? (return_pc & SPU_LS_MASK) : SPU_LS_SIZE;   /* re-set: a nested drain changed it */
-            yz_lockstep_tick(ctx);
-            spu_task_launch_check(ctx, (void*)fn);
+            spu_hop_lockstep(ctx);
+            spu_hop_launch(ctx, (void*)fn);
             if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {
                 void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
                 if (!ctx->int_enable) {   /* taken (a take clears the enable; a deferral leaves it) */
@@ -510,6 +559,23 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
 }
 
 void spu_drain_call(spu_context* ctx, uint32_t return_pc) {
+    /* Fast return (upstream PR #888): a direct lifted call that returned
+     * cleanly to return_pc with no explicit trampoline pending and well below
+     * the recursion guard skips MXCSR save/restore, setjmp frame setup, and
+     * the depth-guard ring write. Still clears drain_ret_pc and notifies
+     * g_spu_pm_svc_on on exit. */
+    uint32_t dlim = spu_depth_limit();
+    if (__builtin_expect(
+            (uint32_t)ctx->host_depth < (dlim >> 1) &&
+            (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK) &&
+            (!g_spu_trampoline_fn || g_spu_trampoline_fn == spu_indirect_branch)
+            , 1)) {
+        g_spu_trampoline_fn = 0;
+        ctx->drain_ret_pc = 0;
+        if (__builtin_expect(g_spu_pm_svc_on != 0, 0))
+            spu_pm_svc_drain_done(ctx, return_pc);
+        return;
+    }
     uint64_t saved=spu_sf_simd_enter();
     spu_drain_call_scoped_body(ctx,return_pc);
     spu_sf_simd_leave(saved);

@@ -33,22 +33,27 @@ MODES = {
     'off': (None, None), 'native': ('1', None), 'verify': ('1', '1'), 'verify-mismatch': ('1', '1'),
     'text-differs': ('1', None), 'fp-mismatch': ('1', None), 'tail-jump': ('1', None), 'short-span': ('1', None),
     'scope': ('1', None), 'wrong-call-opcode': ('1', None),
-    'gate': ('1', None), 'scoped-job': ('1', None),
+    'gate': ('1', None), 'scoped-job': ('1', None), 'nested': ('1', None), 'nested-verify': ('1', '1'),
+    'nested-tail': ('1', None), 'nested-short-code': ('1', None),
 }
 # Each mutant must make at least one mode fail.
 MUTANTS = {
-    'unchecked-call-opcode': [('job_call = (instruction & 0xffe0007fu) == 0x35200000u;', 'job_call = (instruction != 0);')],
+    'unchecked-call-opcode': [('return (instruction & 0xffe0007fu) == 0x35200000u;', 'return instruction != 0;')],
+    'nested-site-unbounded': [('if (link - 4 >= s_svc.code[i][0] && link - 4 < s_svc.code[i][1]) job_call = pm_svc_is_call(ctx, link - 4);',
+                              'if (link >= 4) job_call = pm_svc_is_call(ctx, link - 4);')],
     'no-text-compare': [('if (memcmp(ctx->ls + lo, s_svc.text + (lo - s_svc.ls_base), n) != 0) {', 'if (0) {')],
     'no-fingerprint': [('ok = h == s_svc.text_fnv;', 'ok = 1;')],
     'no-job-call-check': [('if (!job_call) { InterlockedIncrement(&s_svc_not_job_call); return 0; }', '')],
-    'scope-unbounded': [('    t_svc.ctx = NULL;\n    return 0;\n}', '    return 1;\n}'),
-                        ('if (t_svc.ctx == ctx && t_svc.ret == (return_pc & SPU_LS_MASK) && ctx->host_depth == t_svc.depth)\n        t_svc.ctx = NULL;', '(void)ctx; (void)return_pc;')],
-    'gate-bypass': [('if (!spu_native_owned_can_run(ctx, pc)) { t_svc = saved; return 0; }', '')],
+    'scope-unbounded': [('    g_spu_svc_scope.ctx = NULL;\n    return 0;\n}', '    return 1;\n}'),
+                        ('if (g_spu_svc_scope.ctx == ctx && g_spu_svc_scope.ret == (return_pc & SPU_LS_MASK) && ctx->host_depth == g_spu_svc_scope.depth)\n        g_spu_svc_scope.ctx = NULL;', '(void)ctx; (void)return_pc;')],
+    'gate-bypass': [('if (!spu_native_owned_can_run(ctx, pc)) { g_spu_svc_scope = saved; return 0; }', '')],
     'verify-blind': [('if (!bad) InterlockedIncrement(&s_svc_vok);', 'bad = 0; if (!bad) InterlockedIncrement(&s_svc_vok);')],
     'replay-unfed': [('if (o) r = o->val; else memset(&r, 0, sizeof r);', 'memset(&r, 0, sizeof r);')],
-    'registry-ignored': [('return g_spu_pm_svc_on && spu_pm_svc_can_run(ctx,pc);', 'return 0;')],
-    'service-ignores-image-scope': [('    if (image) return 0;\n    return g_spu_pm_svc_on',
-                                     '    return g_spu_pm_svc_on')],
+    'registry-ignored': [('return (admission & SPU_ADM_SVC) && g_spu_svc_scope.ctx == ctx && spu_pm_svc_can_run(ctx,pc);', 'return 0;')],
+    'service-ignores-image-scope': [('    if (image) return 0;\n    /* spu_pm_svc_can_run returns 0',
+                                     '    /* spu_pm_svc_can_run returns 0')],
+    'service-switch-dropped': [('if (g_spu_pm_svc_on) admission |= SPU_ADM_SVC;', 'if (0) admission |= SPU_ADM_SVC;')],
+    'verify-nested': [('if (s_svc_verify && !t_rec && !t_rp) {', 'if (s_svc_verify) {')],
 }
 
 
@@ -63,6 +68,11 @@ def lifted_header(target):
              '#define PM_JOB_TAIL ' + tr(0x35000100, 0x4004, 0x4000, 0x4008, 'job')]
     for pc, word in [(0x300, 0x21A00B03), (0x304, 0x01A00605), (0x308, 0x1C01C183), (0x30C, 0x35000000)]:
         lines.append('#define PM_SVC_%X ' % pc + tr(word, pc, 0x300, 0x310, 'service'))
+    for pc, word in [(0x300, 0x1C100107), (0x304, 0x21A00B03), (0x308, 0x1C000009), (0x30C, 0x35200380),
+                     (0x310, 0x1C01C183), (0x314, 0x1C000480), (0x318, 0x35000000)]:
+        lines.append('#define PM_NESTED_%X ' % pc + tr(word, pc, 0x300, 0x31C, 'nested_service'))
+    for pc, word in [(0x340, 0x1C004306), (0x344, 0x35000000)]:
+        lines.append('#define PM_SVC_%X ' % pc + tr(word, pc, 0x340, 0x348, 'second_service'))
     text = '\n'.join(lines) + '\n'
     (target / 'spu_pm_services_call.h').write_text(text, encoding='utf-8')
     return text
@@ -74,7 +84,13 @@ def build(out, label, mutations=()):
     header_text = lifted_header(target)
     handoff = HANDOFF.read_text(encoding='utf-8').replace('#include "../spu_', '#include "spu_')
     (target / 'spu_interpreter_handoff.c').write_text(handoff, encoding='utf-8')
-    sources = [FIXTURE, *[SPU / n for n in NAMES], *[SDK / p for p in EXTRA]]
+    # Each unit includes the header copy of the target directory, so the units
+    # are copies too. A mutant of the header text must reach every unit: the
+    # admission word is one word of the process, and a unit with the production
+    # header would take the word without the mutant.
+    for name in NAMES + ['spu_dispatch_mt.c']:
+        shutil.copy(SPU / name, target / name)
+    sources = [FIXTURE, *[target / n for n in NAMES], *[SDK / p for p in EXTRA]]
     header = (SPU / 'spu_native_owned.h').read_text(encoding='utf-8')
     if mutations:
         text = (SPU / 'spu_channels.c').read_text(encoding='utf-8')
@@ -83,9 +99,7 @@ def build(out, label, mutations=()):
             assert hits == 1, (label, old, hits)
             text = text.replace(old, new)
             header = header.replace(old, new)
-        mutated = target / 'spu_channels.c'
-        mutated.write_text(text, encoding='utf-8')
-        sources[sources.index(SPU / 'spu_channels.c')] = mutated
+        (target / 'spu_channels.c').write_text(text, encoding='utf-8')
     (target / 'spu_native_owned.h').write_text(header, encoding='utf-8')
     if os.name == 'nt':
         env = os.environ.copy()
@@ -97,7 +111,7 @@ def build(out, label, mutations=()):
         compiler = env.get('CC') or shutil.which('cc')
     clang = 'clang' in subprocess.run([compiler, '--version'], capture_output=True, text=True, timeout=10).stdout.lower()
     if clang:
-        sources.append(SPU / 'spu_dispatch_mt.c')
+        sources.append(target / 'spu_dispatch_mt.c')
     includes = [target, SDK / 'include', SPU, SDK / 'runtime/platform']
     binary = target / ('test.exe' if os.name == 'nt' else 'test')
     if os.name == 'nt':
