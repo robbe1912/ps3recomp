@@ -396,6 +396,10 @@ typedef struct spu_context {
 
     /* Host-visible contexts use ordinary DMA before execution starts. */
     uint32_t ipm_ls_exposed;
+    /* In-place merge: the image the eligibility flag was read for (0 = none)
+     * and whether that image is in SPU_INPLACE_MERGE_IMAGES. */
+    int ipm_image;
+    int ipm_image_ok;
 } spu_context;
 
 /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module
