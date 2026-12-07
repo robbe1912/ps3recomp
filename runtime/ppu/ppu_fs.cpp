@@ -412,10 +412,14 @@ static void cellFsRead(ppu_context* ctx)
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     uint64_t raw_nbytes = ctx->gpr[5];
     long fpos_before = ftell(g_files[fd]);
+    fprintf(stderr, "[fsstep] ftell=%ld errno=%d\n", fpos_before, errno);   /* DIAG (temporary) */
     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
     fs_prefault(buf, nbytes);
+    fprintf(stderr, "[fsstep] prefault %llu\n", (unsigned long long)nbytes);   /* DIAG (temporary) */
     vm_note_write(buf, (size_t)nbytes);
+    fprintf(stderr, "[fsstep] note done\n");   /* DIAG (temporary) */
     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);   /* raw bytes, no swap */
+    fprintf(stderr, "[fsstep] fread n=%zu ferror=%d errno=%d\n", n, ferror(g_files[fd]), errno);   /* DIAG (temporary) */
     vm_note_write_check(ferror(g_files[fd]) && errno == EFAULT, "cellFsRead");
     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
      * The intro cinematic is 28 seconds and this port renders it at a few frames
