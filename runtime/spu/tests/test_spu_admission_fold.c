@@ -227,10 +227,12 @@ static void check_hop_lockstep(void) {
     free(c->ls); free(c);
 }
 
-/* The stack-reset calls that spu_task_launch_check makes for a context: the
- * slow path makes one on each call, the fast path (SPU_FAST_DISPATCH=1) only
- * inside a lifted call of a job. */
+/* The stack-reset calls that spu_task_launch_check makes for a context. None
+ * while the word holds SPU_ADM_NO_STACK_RESET (no entry is registered). Else
+ * the slow path makes one on each call, and the fast path
+ * (SPU_FAST_DISPATCH=1) only inside a lifted call of a job. */
 static unsigned expect_stack_calls(int policy, uint32_t pc, int host_depth, int flow) {
+    if (g_spu_admission & SPU_ADM_NO_STACK_RESET) return 0;
     if (s_fast_dispatch == 1 && (pc & SPU_LS_MASK) && !flow) return (!policy && host_depth) ? 1u : 0u;
     return 1u;
 }
@@ -460,16 +462,22 @@ static int check_env_fast(void) {
                         SPU_ADM_LAUNCH_QUIET_JOB)) == (SPU_ADM_NO_LOCKSTEP | SPU_ADM_NO_STACK_RESET | SPU_ADM_LAUNCH_QUIET_POLICY));
     CHECK((admission & SPU_ADM_UNRESOLVED) != 0);
     /* A job context reaches the fast path without a trace option: the hop
-     * makes the call, and the call makes no stack-reset call without a
-     * lifted caller frame. */
+     * makes the call. No entry is registered: the call makes no stack-reset
+     * scan. With an entry, the scan runs inside a lifted call of a job. */
     CHECK((admission & SPU_ADM_LAUNCH_QUIET_JOB) == 0);
+    CHECK((admission & SPU_ADM_NO_STACK_RESET) != 0);
     b->pc = 0x1234;                              /* LS 0 is not on the fast path */
     stacks = stack_calls;
     spu_hop_launch(b, 0);
-    CHECK(stack_calls - stacks == 1 && b->steps == 1003);
-    b->host_depth = 0;
+    CHECK(stack_calls - stacks == 0 && b->steps == 1003);
+    g_spu_stack_reset_n = 1; spu_admission_retake();
+    CHECK((spu_admission() & SPU_ADM_NO_STACK_RESET) == 0);
     spu_hop_launch(b, 0);
     CHECK(stack_calls - stacks == 1 && b->steps == 1004);
+    b->host_depth = 0;
+    spu_hop_launch(b, 0);
+    CHECK(stack_calls - stacks == 1 && b->steps == 1005);
+    g_spu_stack_reset_n = 0; spu_admission_retake();
     CHECK(getenv_calls == 13);
     free(b->ls); free(b);
     puts("PASS the fast switch is read one time and the fast path keeps the LS-0 job end");

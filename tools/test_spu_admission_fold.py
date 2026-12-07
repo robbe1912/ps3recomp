@@ -62,10 +62,12 @@ KEPT = {
         'spu_owned_image()', 'g_spu_pm_svc_on', 'ctx->resident_code[i].image_id'],
     (DRAIN, 'spu_task_launch_slow'): [
         'spu_launch_flags()', 'ctx->steps++', '(ctx->pc & SPU_LS_MASK) == 0', '!ctx->policy_mode && ctx->image_id > 0',
-        'ctx->image_id == s_t', 'g_pm_flow_ctx == (void*)ctx'],
+        'ctx->image_id == s_t', 'g_pm_flow_ctx == (void*)ctx',
+        'if (!(g_spu_admission & SPU_ADM_NO_STACK_RESET)) spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);'],
     (DRAIN, 'spu_task_launch_check'): [
         'if (fast < 0) fast = spu_fast_dispatch_init();', 'fast && (ctx->pc & SPU_LS_MASK) && g_pm_flow_ctx != (void*)ctx',
-        'if (!ctx->policy_mode && ctx->host_depth)', 'spu_check_stack_reset(ctx, (void (*)(spu_context*))fn)', '++ctx->steps',
+        'if (!ctx->policy_mode && ctx->host_depth && !(g_spu_admission & SPU_ADM_NO_STACK_RESET))',
+        'spu_check_stack_reset(ctx, (void (*)(spu_context*))fn)', '++ctx->steps',
         'spu_task_launch_slow(ctx, fn)'],
     (HOP, 'spu_hop_launch'): ['ctx->policy_mode ? SPU_ADM_LAUNCH_QUIET_POLICY', 'g_pm_flow_ctx != (void*)ctx', '++ctx->steps',
                               'spu_task_launch_check(ctx, fn);'],
@@ -80,7 +82,7 @@ HOT = [(GATE, ['spu_native_owned_run_ok', 'spu_native_owned_can_run', 'spu_admis
        (HOP, ['spu_hop_lockstep', 'spu_hop_launch']), (DRAIN, ['spu_task_launch_check', 'spu_task_launch_slow']),
        (CHANNELS, ['spu_check_stack_reset', 'spu_pm_svc_can_run']), (LOCK, ['yz_lockstep_tick', 'ls_hot'])]
 LAUNCH_SKIP = '@launch_skip@'   # the skip block of spu_hop_launch
-FAST_STACK_RESET = ('        if (!ctx->policy_mode && ctx->host_depth) {\n'
+FAST_STACK_RESET = ('        if (!ctx->policy_mode && ctx->host_depth && !(g_spu_admission & SPU_ADM_NO_STACK_RESET)) {\n'
                     '            extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));\n'
                     '            spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);\n'
                     '        }\n')
@@ -119,6 +121,13 @@ MUTANTS = {
     'flow-record-not-per-hop': [(HOP, '        g_pm_flow_ctx != (void*)ctx) {\n', '        1) {\n')],
     'steps-not-counted': [(HOP, '        if (!(admission & SPU_ADM_NO_LS0_END)) ++ctx->steps;\n', '')],
     'fast-path-stack-reset-dropped': [(DRAIN, FAST_STACK_RESET, '')],
+    # The stack-reset scan runs while an entry is registered, and only then.
+    'launch-stack-reset-always-skipped': [(DRAIN, '    if (!(g_spu_admission & SPU_ADM_NO_STACK_RESET)) spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);\n',
+                                         '    if (0) spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);\n')],
+    'launch-stack-reset-always-called': [(DRAIN, '    if (!(g_spu_admission & SPU_ADM_NO_STACK_RESET)) spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);\n',
+                                        '    if (1) spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);\n')],
+    'fast-stack-reset-always-skipped': [(DRAIN, '        if (!ctx->policy_mode && ctx->host_depth && !(g_spu_admission & SPU_ADM_NO_STACK_RESET)) {\n', '        if (0) {\n')],
+    'fast-stack-reset-always-called': [(DRAIN, '        if (!ctx->policy_mode && ctx->host_depth && !(g_spu_admission & SPU_ADM_NO_STACK_RESET)) {\n', '        if (!ctx->policy_mode && ctx->host_depth) {\n')],
     'fast-path-does-not-count-steps': [(DRAIN, '        ++ctx->steps;\n        return;\n    }\n    spu_task_launch_slow(ctx, fn);\n',
                                        '        return;\n    }\n    spu_task_launch_slow(ctx, fn);\n')],
     'fast-path-skips-ls0-end': [(DRAIN, '    if (fast && (ctx->pc & SPU_LS_MASK) && g_pm_flow_ctx != (void*)ctx) {\n',
