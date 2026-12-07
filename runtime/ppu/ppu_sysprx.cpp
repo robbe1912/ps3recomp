@@ -269,7 +269,11 @@ static void sys_lwmutex_trylock(ppu_context* ctx)
             ctx->gpr[3] = 0;
             return;
         }
-        if (WaitForSingleObject(s, 0) != WAIT_OBJECT_0) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu; return; } // EBUSY
+        /* Held by another thread: lv2 answers CELL_EBUSY (0x8001000A). 0x8001000B is
+         * CELL_ETIMEDOUT, which only sys_lwmutex_lock returns when its timeout
+         * expires. A title that polls with trylock and blocks only on EBUSY takes
+         * any other code as success and enters without the lock. */
+        if (WaitForSingleObject(s, 0) != WAIT_OBJECT_0) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Au; return; } /* CELL_EBUSY */
     }
     if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm); if (sl) { sl->holder = (long)self; sl->acq_us = lwm_now_us(); sl->acq_fences = g_gcm_ref_pub_count; sl->acq_cpu_us = ppu_thread_cpu_us(self); } }
     vm_write32(lwm + LWM_OWNER, self);
