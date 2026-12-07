@@ -152,7 +152,7 @@ jobs:
       # the platform most contributors build on.
       - name: Run self-contained SPU helper tests
         run: |
-          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /I runtime/spu /Fe:test_spu_helpers.exe runtime/spu/tests/test_spu_helpers.c runtime/spu/spu_float_simd.c runtime/memory/guest_read_sync.c
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /I runtime/spu /Fe:test_spu_helpers.exe runtime/spu/tests/test_spu_helpers.c runtime/spu/spu_float_simd.c runtime/memory/guest_read_sync.c runtime/spu/tests/spu_ls_watch_stub.c
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\test_spu_helpers.exe
 
