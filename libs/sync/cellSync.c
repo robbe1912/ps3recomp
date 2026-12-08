@@ -16,13 +16,25 @@
 #include <stdlib.h>   /* getenv -- sync_trace(); pulled in transitively by windows.h, absent on POSIX */
 #include <string.h>
 
-/* Yield hint for spin-wait loops */
+/* Yield and pause hints for spin-wait loops */
 #ifdef _WIN32
 #include <windows.h>
 #define SYNC_YIELD() SwitchToThread()
+#ifndef SYNC_PAUSE
+#define SYNC_PAUSE() YieldProcessor()
+#endif
 #else
 #include <sched.h>
 #define SYNC_YIELD() sched_yield()
+#ifndef SYNC_PAUSE
+#if defined(__x86_64__) || defined(__i386__)
+#define SYNC_PAUSE() __builtin_ia32_pause()
+#elif defined(__aarch64__)
+#define SYNC_PAUSE() __asm__ __volatile__("yield" ::: "memory")
+#else
+#define SYNC_PAUSE() ((void)0)
+#endif
+#endif
 #endif
 
 /* =========================================================================
@@ -124,7 +136,8 @@ s32 cellSyncMutexLock(CellSyncMutex* mutex)
                                       _ea, SYNC_TID(), ticket);
             return CELL_OK;
         }
-        if (++spins > 1000) { SYNC_YIELD(); spins = 0; }
+        SYNC_PAUSE();
+        if (++spins >= 256) { SYNC_YIELD(); spins = 0; }
     }
 }
 
@@ -518,7 +531,7 @@ s32 cellSyncQueuePush(CellSyncQueue* queue, const void* data)
 {
     s32 rc;
     int spins = 0;
-    while ((rc = cellSyncQueueTryPush(queue, data)) == CELL_SYNC_ERROR_BUSY)
+    while ((rc = cellSyncQueueTryPush(queue, data)) == (s32)CELL_SYNC_ERROR_BUSY)
         if (++spins > 100) { SYNC_YIELD(); spins = 0; }
     return rc;
 }
@@ -543,7 +556,7 @@ s32 cellSyncQueuePop(CellSyncQueue* queue, void* data)
 {
     s32 rc;
     int spins = 0;
-    while ((rc = sq_take(queue, data, sq_pop_begin)) == CELL_SYNC_ERROR_BUSY)
+    while ((rc = sq_take(queue, data, sq_pop_begin)) == (s32)CELL_SYNC_ERROR_BUSY)
         if (++spins > 100) { SYNC_YIELD(); spins = 0; }
     return rc;
 }
@@ -552,7 +565,7 @@ s32 cellSyncQueuePeek(CellSyncQueue* queue, void* data)
 {
     s32 rc;
     int spins = 0;
-    while ((rc = sq_take(queue, data, sq_peek_begin)) == CELL_SYNC_ERROR_BUSY)
+    while ((rc = sq_take(queue, data, sq_peek_begin)) == (s32)CELL_SYNC_ERROR_BUSY)
         if (++spins > 100) { SYNC_YIELD(); spins = 0; }
     return rc;
 }

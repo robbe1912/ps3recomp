@@ -13,11 +13,17 @@ int main(int argc, char** argv)
 {
     spu_context* ctx = calloc(1, sizeof(*ctx));
     if (!ctx || argc != 2) return 2;
-    fail_allocation = 1;
-    if (!strcmp(argv[1], "mfc")) (void)mfc_for(ctx);
-    else {
+    if (!strcmp(argv[1], "mfc")) {
+        fail_allocation = 1;
+        (void)mfc_for(ctx);
+    } else {
+        spu_context* inline_ctxs = calloc(SPU_COH_MAX_CTX, sizeof(*inline_ctxs));
+        if (!inline_ctxs) return 2;
         spu_lockline_lock();
-        spu_coh_reserve(ctx, 0x10000);
+        for (int i = 0; i < SPU_COH_MAX_CTX; i++)
+            spu_coh_reserve(&inline_ctxs[i], 0x10000u + (uint32_t)i * 128u);
+        fail_allocation = 1;
+        spu_coh_reserve(ctx, 0x20000u);
         spu_lockline_unlock();
     }
     return 0; /* surviving allocation failure would fabricate working state */
