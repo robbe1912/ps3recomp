@@ -303,8 +303,9 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
          * calls drain inside their own call brackets (see the lifter). */
         if (spu_native_owned_policy(ctx)) spu_indirect_branch(ctx);
         else entry(ctx);
-        { static int _e = 0;
-          if (getenv("SPU_ARGWATCH") && _e < 8) { _e++;
+        { static int s_aw = -1, _e = 0;
+          if (s_aw < 0) s_aw = getenv("SPU_ARGWATCH") ? 1 : 0;
+          if (s_aw && _e < 8) { _e++;
               fprintf(stderr, "[argwatch] after entry(): img=%d pc=0x%05X "
                       "r2=0x%08X r3=0x%08X r4=0x%08X\n", ctx->image_id,
                       (uint32_t)ctx->pc & SPU_LS_MASK, ctx->gpr[2]._u32[0],
