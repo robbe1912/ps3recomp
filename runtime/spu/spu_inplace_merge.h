@@ -55,9 +55,32 @@ static inline int spu_ipm_issuing_image(const spu_context* spu)
     return spu->image_id;
 }
 
+/* One flag per context: can a PUT of this context merge or teach at all?
+ * Only an image of SPU_INPLACE_MERGE_IMAGES merges or teaches (see
+ * spu_ipm_put_snap_mode). A context keeps the old path when its issuer image
+ * can change: a policy module, a persistent module, a resident task, a legacy
+ * overlay, image zero, or a resident code span. Any other context keeps its
+ * image for its whole run. When that image is not in the filter, its records
+ * were filled and cleared without an effect, so the merge helpers leave the
+ * context alone. The image part is read once per image of the context. */
+static inline int spu_ipm_context_eligible(spu_context* spu)
+{
+    if (spu->policy_mode || spu->module_img_a00 || spu->resident_task || spu->resident_ovl ||
+        spu->image_id == 0)
+        return 1;
+    for (unsigned r = 0; r < 4; ++r)
+        if (spu->resident_code[r].image_id) return 1;
+    if (spu->ipm_image != spu->image_id) {
+        spu->ipm_image = spu->image_id;
+        spu->ipm_image_ok = spu_ipm_image_allowed(spu->image_id);
+    }
+    return spu->ipm_image_ok;
+}
+
 static inline void spu_ipm_invalidate(spu_context* spu, uint32_t lsa, uint32_t size)
 {
     if (!spu_ipm_on() || spu->ls != spu->ls_store) return;
+    if (!spu_ipm_context_eligible(spu)) return;
     spu_ipm_state* state = spu_ipm_for(spu);
     for (uint32_t i = 0; i < SPU_IPM_RING; ++i) {
         spu_ipm_record* r = &state->records[i];
@@ -70,6 +93,7 @@ static inline void spu_ipm_invalidate(spu_context* spu, uint32_t lsa, uint32_t s
 static inline void spu_ipm_invalidate_ea(spu_context* spu, uint32_t ea, uint32_t size)
 {
     if (!spu_ipm_on() || spu->ls != spu->ls_store) return;
+    if (!spu_ipm_context_eligible(spu)) return;
     spu_ipm_state* state = spu_ipm_for(spu);
     for (uint32_t i = 0; i < SPU_IPM_RING; ++i) {
         spu_ipm_record* r = &state->records[i];
@@ -84,6 +108,7 @@ static inline void spu_ipm_invalidate_ea(spu_context* spu, uint32_t ea, uint32_t
 static inline void spu_ipm_note_get(spu_context* spu, uint32_t lsa, uint32_t ea,
                                     uint32_t size, const uint8_t* ls)
 {
+    if (!spu_ipm_context_eligible(spu)) return;
     spu_ipm_invalidate(spu, lsa, size);
     if (!spu_ipm_on() || spu->ls != spu->ls_store || size < 16 || size > 0x10000u ||
         __atomic_load_n(&spu->ipm_ls_exposed, __ATOMIC_ACQUIRE)) return;
@@ -112,6 +137,7 @@ static inline uint8_t* spu_ipm_put_snap_mode(spu_context* spu, uint32_t lsa, uin
 {
     if (!spu_ipm_on() || spu->ls != spu->ls_store ||
         __atomic_load_n(&spu->ipm_ls_exposed, __ATOMIC_ACQUIRE)) return NULL;
+    if (!spu_ipm_context_eligible(spu)) return NULL;
     int image = allow_merge ? spu_ipm_issuing_image(spu) : -1;
     int allowed = allow_merge && spu_ipm_image_allowed(image);
     spu_ipm_state* state = spu_ipm_for(spu);
