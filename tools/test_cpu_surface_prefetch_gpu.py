@@ -18,7 +18,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", choices=["warp", "hardware"], default="warp")
     args = parser.parse_args()
-    assert os.name == "nt", "Actual D3D12 validation requires Windows"
+    if os.name != "nt":
+        print("SKIP: actual D3D12 validation requires Windows")
+        return
     tasks = subprocess.check_output(
         ["tasklist", "/FI", "IMAGENAME eq ms1_recomp.exe", "/FO", "CSV", "/NH"],
         text=True,

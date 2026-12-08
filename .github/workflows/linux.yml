@@ -128,9 +128,12 @@ jobs:
 
       - name: Run self-contained SPU helper tests
         run: |
+          # spu_context.h reads the LS watch switch in inline code, and gcc emits those
+          # readers into this fixture, so it links the repository stub unit instead of
+          # writing one with printf.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} \
             -std=gnu17 -I include -I runtime/spu \
-            -o /tmp/test_spu_helpers runtime/spu/tests/test_spu_helpers.c runtime/spu/spu_float_simd.c -lm runtime/memory/guest_read_sync.c
+            -o /tmp/test_spu_helpers runtime/spu/tests/test_spu_helpers.c runtime/spu/spu_float_simd.c -lm runtime/memory/guest_read_sync.c runtime/spu/tests/spu_ls_watch_stub.c
           /tmp/test_spu_helpers
 
       # cellFontInitializeWithRevision initialises the library the way cellFontInit does.
@@ -362,7 +365,7 @@ jobs:
       - name: Run the PPU/SPU lock-line coherence tests
         run: |
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -I runtime/spu \
-                -o /tmp/test_spu_coherency runtime/spu/tests/test_spu_coherency.c runtime/memory/guest_read_sync.c
+                -o /tmp/test_spu_coherency runtime/spu/tests/test_spu_coherency.c runtime/memory/guest_read_sync.c runtime/spu/tests/spu_ls_watch_stub.c
           /tmp/test_spu_coherency
 
       # The other writer: an SPU. Five SPURS kernels share one management line,

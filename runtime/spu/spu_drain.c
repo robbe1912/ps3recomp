@@ -80,12 +80,40 @@ unsigned spu_recent_pcs(uint32_t* out, unsigned max)
  *   SPU_LAUNCH_EXITTRACE  = SPU_EXITTRACE selects a nonnegative image ID;
  *   SPU_LAUNCH_NO_LS0_END = SPU_NO_LS0_END suppresses LS-0 job completion;
  *   SPU_LAUNCH_STEPTRACE  = SPU_STEPTRACE selects an image ID;
- *   SPU_LAUNCH_JOBDRAIN   = SPU_JOBDRAIN. */
+ *   SPU_LAUNCH_JOBDRAIN   = SPU_JOBDRAIN;
+ *   SPU_LAUNCH_QUIET_IMAGES = SPU_LAUNCH_QUIET_IMAGES names one image or more. */
 static int s_et = -1;
 static uint32_t s_ring[64];
 static uint32_t s_ri;
 static int64_t s_t = -1, s_from = -1;   /* SPU_STEPTRACE, SPU_STEPTRACE_FROM */
 static int s_on = 0;                    /* SPU_JOBDRAIN */
+/* SPU_LAUNCH_QUIET_IMAGES=<id>[,<id>...]: the job images whose lifted entries
+ * skip the LS-0 job end (spu_hop_launch of spu_context.h). One bit per image
+ * id, 0 to SPU_LAUNCH_QUIET_MAX - 1, with a comma or a space between two ids.
+ * A value that is not a number, or an id outside that range, stops the
+ * process, as an invalid SPU_NATIVE_OWNED_IMAGE does. Returns 1 when the list
+ * names one image or more. */
+static __attribute__((noinline, cold)) int spu_launch_quiet_read(const char* list)
+{
+    uint64_t bits[SPU_LAUNCH_QUIET_MAX / 64] = {0, 0, 0, 0};
+    int any = 0;
+    while (list && *list) {
+        while (*list == ',' || *list == ' ') list++;
+        if (!*list) break;
+        char* end;
+        long id = strtol(list, &end, 0);
+        if (end == list || id < 0 || id >= SPU_LAUNCH_QUIET_MAX) {
+            fprintf(stderr, "invalid SPU_LAUNCH_QUIET_IMAGES: expected image IDs 0 to %d\n",
+                    SPU_LAUNCH_QUIET_MAX - 1);
+            abort();
+        }
+        bits[id >> 6] |= 1ull << (id & 63);
+        any = 1;
+        list = end;
+    }
+    for (unsigned i = 0; i < SPU_LAUNCH_QUIET_MAX / 64; i++) spu_launch_quiet_store(&g_spu_launch_quiet[i], bits[i]);
+    return any;
+}
 static __attribute__((noinline, cold)) int spu_launch_flags_init(void)
 {
     const char* e = getenv("SPU_EXITTRACE");
@@ -104,6 +132,7 @@ static __attribute__((noinline, cold)) int spu_launch_flags_init(void)
     s_on = getenv("SPU_JOBDRAIN") ? 1 : 0;
     if (s_t >= 0) flags |= SPU_LAUNCH_STEPTRACE;
     if (s_on) flags |= SPU_LAUNCH_JOBDRAIN;
+    if (spu_launch_quiet_read(getenv("SPU_LAUNCH_QUIET_IMAGES"))) flags |= SPU_LAUNCH_QUIET_IMAGES;
     /* The option values are written first. A reader that loads the word with
      * acquire sees them. */
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -134,7 +163,9 @@ static void spu_task_launch_slow(spu_context* ctx, void* fn)
             s_ring[s_ri++ & 63] = (uint32_t)ctx->pc & SPU_LS_MASK;
     }
     extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
-    spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
+    /* The word holds SPU_ADM_NO_STACK_RESET while no entry is registered: the
+     * scan has nothing to test. The word is 0 until the next take: the scan runs. */
+    if (!(g_spu_admission & SPU_ADM_NO_STACK_RESET)) spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
     /* A SPURS job returning to LS 0 is finished -- its crt tail-jumps to the
      * resident job manager, and with the job loaded at 0 that lands on its own
      * entry. Planting a return address in r0 catches the jobs that get there
@@ -207,7 +238,7 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
     int fast = __atomic_load_n(&s_fast_dispatch, __ATOMIC_RELAXED);
     if (fast < 0) fast = spu_fast_dispatch_init();
     if (fast && (ctx->pc & SPU_LS_MASK) && g_pm_flow_ctx != (void*)ctx) {
-        if (!ctx->policy_mode && ctx->host_depth) {
+        if (!ctx->policy_mode && ctx->host_depth && !(g_spu_admission & SPU_ADM_NO_STACK_RESET)) {
             extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
             spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
         }
