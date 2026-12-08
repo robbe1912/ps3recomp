@@ -166,7 +166,11 @@ jobs:
 
       - name: Run the interpreter thread-report test
         run: |
-          clang-cl /nologo /O2 /D_CRT_SECURE_NO_WARNINGS /I include /I runtime /Fe:test_spu_interp_thread_state.exe runtime/spu/spu_interp.c runtime/spu/spu_float_simd.c runtime/spu/tests/spu_interp_thread_state_test.c
+          # The interpreter reaches the owned-job option readers of
+          # spu_channels.c. This CPU-only fixture does not link that unit, so it
+          # gets the readers extracted verbatim by the shared harness helper.
+          python tools/spu_owned_options.py --output build/owned-options.c
+          clang-cl /nologo /O2 /D_CRT_SECURE_NO_WARNINGS /I include /I runtime /I runtime/spu /Fe:test_spu_interp_thread_state.exe runtime/spu/spu_interp.c runtime/spu/spu_float_simd.c runtime/spu/tests/spu_interp_thread_state_test.c build/owned-options.c
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\test_spu_interp_thread_state.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
