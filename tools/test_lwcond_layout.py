@@ -40,14 +40,20 @@ static void vm_write64(uint32_t a, uint64_t v) { vm_write32(a, (uint32_t)(v >> 3
 static uint32_t vm_read32(uint32_t a) { return (uint32_t)mem[a] << 24 | mem[a + 1] << 16 | mem[a + 2] << 8 | mem[a + 3]; }
 static uint64_t vm_read64(uint32_t a) { return (uint64_t)vm_read32(a) << 32 | vm_read32(a + 4); }
 struct ppu_context { uint64_t gpr[32]; uint32_t thread_id; };
-/* The lwmutex side of sys_lwcond_wait: record which lwmutex it asked for and
- * hand back no semaphore, so the wait returns at once. */
+/* The lwmutex side of sys_lwcond_wait. Windows takes the state word path:
+ * record which lwmutex lwm_slot asked for and hand back no slot. Other hosts
+ * take the semaphore path: record it in lwm_sem and hand back no semaphore.
+ * Either way the wait returns at once. */
 typedef void* HANDLE;
 #define INFINITE 0xFFFFFFFFu
 #define LWM_OWNER 0x00
 #define LWM_RECUR 0x04
 static uint32_t s_asked = 0xFFFFFFFFu;
 static HANDLE lwm_sem(uint32_t lwmutex) { s_asked = lwmutex; return nullptr; }
+struct LwmSlot;
+static struct LwmSlot* lwm_slot(uint32_t lwmutex) { s_asked = lwmutex; return nullptr; }
+static void lwm_release(struct LwmSlot*) {}
+static int lwm_acquire(struct LwmSlot*, uint32_t, ppu_context*, uint64_t) { return 1; }
 static void ReleaseSemaphore(HANDLE, long, void*) {}
 static void Sleep(unsigned) {}
 static unsigned WaitForSingleObject(HANDLE, unsigned) { return 0; }
