@@ -1598,6 +1598,255 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
 }
 
 /* ---------------------------------------------------------------------------
+ * SPU_DMA_FAST=1: short host path for a plain PUT (0x20) or GET (0x40)
+ * -----------------------------------------------------------------------*/
+/* One latch for the switch and for each option that makes mfc_submit or
+ * mfc_do_transfer_mode print, or that changes the result of a plain transfer
+ * (SPU_DMA_LAX, SPU_DSP_IMAGE_EA, LBP_SKIP_NULL_DMA, YDKJ_CRI_CHAIN). The
+ * result is 1 only when the switch is set and none of those options is set.
+ *
+ * The latch is a function of the process environment. The runtime reads an
+ * option once and never changes it, so the latch needs no invalidation. Each
+ * thread holds its own latch and reads the environment at its first use.
+ *
+ * A set option keeps each command on the default path. The default path then
+ * reads each option at first use, as before. A new option of that kind must
+ * be added here, or it does not run with SPU_DMA_FAST=1. */
+static inline int mfc_fast_on(void)
+{
+    /* 0: not read. 1: the short path is on. -1: the default path. */
+    static SPU_THREAD_LOCAL int s_fast;
+    if (!s_fast) {
+        int on = 0;
+        /* SPU_DMA_FAST=1: short host path for a plain PUT or GET. Any other
+         * value keeps the default path. */
+        const char* e = getenv("SPU_DMA_FAST");
+        if (e && *e && strcmp(e, "0") != 0) {
+            static const char* const s_option[] = {
+                /* mfc_submit */
+                "SPU_CMDHIST", "SPU_WATCHEA", "SPU_WATCHLSA", "SPU_ROWCOV",
+                "SPU_VRAMPC", "SPU_H2LSRC", "SPU_PUTEA", "SPU_PUTHIST",
+                "SPU_DMATRACE_ALL", "SPU_DMATRACE", "SPU_DMATRACE_RAW",
+                "SPU_LANE_TRACE", "SPU_CMDDUMP", "YDKJ_CRI_CHAIN",
+                /* mfc_do_transfer_mode */
+                "SPU_DMA_WATCH", "SPU_DMA_RANGE", "SPU_DMA_LAX", "SPU_DMACHK",
+                "SPU_GETHIST", "SPU_MFC_TRACE", "SPU_STACKEA_WATCH",
+                "YDKJ_DMA_IMG", "SPU_DUMP_GET", "SPU_DSP_IMAGE_EA",
+                "LBP_SKIP_NULL_DMA", "SPU_OVL_DIAG", "SPU_SMC_WATCH",
+                "SPU_DMA_POISON_SCAN"
+            };
+            on = 1;
+            for (unsigned i = 0; i < sizeof s_option / sizeof s_option[0]; ++i)
+                if (getenv(s_option[i])) { on = 0; break; }
+#ifdef SPU_DMA_LOG
+            on = 0;
+#endif
+        }
+        s_fast = on ? 1 : -1;
+    }
+    return s_fast == 1;
+}
+
+/* Run one plain PUT or GET on the short path. The caller tests mfc_fast_on
+ * first. The function reads the same command fields as mfc_submit and keeps
+ * each check that reads state a command can change: the repeat bound, the
+ * tag status, the list park, the cri flag, the job dump, the merge helpers,
+ * the overlay note, the LS watch, the lock guard, the reservations of the
+ * lines, the put hook and the barrier watch.
+ *
+ * Returns 1 when the command ran here. Returns 0 when the caller must run
+ * mfc_submit: the command is not 0x20 or 0x40, or mfc_do_transfer_mode
+ * refuses it (malformed form, LS overrun, EA not committed). The function
+ * has then changed no state, and the default path prints its own report. */
+static inline int mfc_submit_fast(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+{
+    /* Lists, storage controls, barriers and the atomic commands are not
+     * plain transfers. */
+    if (cmd != MFC_PUT_CMD && cmd != MFC_GET_CMD)
+        return 0;
+    const uint32_t lsa_in = spu->mfc_lsa;
+    const uint64_t ea = ((uint64_t)spu->mfc_eah << 32) | spu->mfc_eal;
+    const uint32_t size = spu->mfc_size;
+    const uint32_t tag = spu->mfc_tag & 0x1F;
+    const uint32_t ea32 = (uint32_t)ea;
+    const int get = cmd == MFC_GET_CMD;
+
+    /* The malformed form of mfc_do_transfer_mode (SPU_DMA_LAX is not set on
+     * this path). */
+    if (size == 0 || size > 0x4000 || (size >= 16 && (size & 15)) ||
+        ((lsa_in ^ ea32) & 15) || (!get && ea32 < 0x10000u))
+        return 0;
+    const uint32_t lsa = lsa_in & SPU_LS_MASK;
+    /* The two ranges that mfc_do_transfer_mode refuses. */
+    if ((uint64_t)lsa + (uint64_t)size > (uint64_t)SPU_LS_SIZE)
+        return 0;
+    if (!mfc_ea_range_committed(ea, size))
+        return 0;
+
+    /* The repeat bound of mfc_submit. Keep the two copies equal. */
+    { static SPU_THREAD_LOCAL uint32_t limit;
+      static SPU_THREAD_LOCAL int limit_explicit;
+      static SPU_THREAD_LOCAL int limit_initialized;
+      if (!limit_initialized) {
+          const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
+          limit_explicit = (e && *e) ? 1 : 0;
+          limit = limit_explicit ? (uint32_t)strtoul(e, 0, 0) : 256u;
+          limit_initialized = 1;
+      }
+      if (mfc->has_last_command && ea == mfc->last_ea && lsa_in == mfc->last_lsa &&
+          size == mfc->last_size && cmd == mfc->last_cmd) {
+          /* A GET that polls a committed page makes progress. With the default
+           * limit it may repeat 256 times the limit, and it yields every 256. */
+          const int valid_get_poll = !limit_explicit && get
+              && ea32 >= 0x10000u && mfc_ea_range_committed(ea, size);
+          const uint32_t halt_limit = valid_get_poll ? (limit * 256u) : limit;
+          if (++mfc->repeats >= halt_limit) {
+              mfc->repeats = 0;
+              extern void spu_halt(spu_context*);
+              fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: %u identical "
+                      "transfers to ea=0x%016llX lsa=0x%05X size=0x%X "
+                      "cmd=0x%08X -- halting the SPU\n",
+                      spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, halt_limit,
+                      (unsigned long long)ea, lsa_in, size, cmd);
+              fflush(stderr);
+              spu_halt(spu);
+          } else if (valid_get_poll && (mfc->repeats & 0xFFu) == 0u) {
+#ifdef _WIN32
+              SwitchToThread();
+#endif
+          }
+      } else {
+          mfc->has_last_command = 1;
+          mfc->last_ea = ea;
+          mfc->last_lsa = lsa_in;
+          mfc->last_size = size;
+          mfc->last_cmd = cmd;
+          mfc->repeats = 0;
+      } }
+
+    /* Mark tag as in-progress */
+    mfc->tag_completed &= ~(1u << tag);
+
+    /* cri decode flag of mfc_do_transfer_mode */
+    { extern int g_cri_video_dma;
+      if (spu->image_id == 22 && get && size > 0x100)
+          g_cri_video_dma = 1; }
+
+    uint8_t* ls_ptr = &spu->ls[lsa];
+    uint8_t* ea_ptr = vm_base + (uint32_t)ea;
+    if (g_spu_job_dump >= 0)
+        spu_job_dump_dma(spu, lsa, ea32, size, cmd, get, get ? ea_ptr : ls_ptr);
+    if (get) {
+        /* GET: main memory -> local store. The merge note tests the merge
+         * option first, so the outer spu_ipm_on() of the default path is not
+         * here. */
+        memcpy(ls_ptr, ea_ptr, size);
+        spu_ipm_note_get(spu, lsa, ea32, size, ls_ptr);
+        /* Swappable-overlay tracking of mfc_do_transfer_mode. */
+        { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+          spu_overlay_note_get(spu, ea32, (const uint8_t*)ls_ptr, size); }
+        /* SPU_LS_WATCH: a DMA GET landing on a watched LS line is how the PPU
+         * delivers commands into the SPU's queue. */
+        { int _n; unsigned* _w = spu_ls_watch_list(&_n);
+          for (int _i = 0; _i < _n; _i++) {
+              if (_w[_i] >= lsa && _w[_i] < lsa + size) {
+                  const uint8_t* q = &spu->ls[_w[_i] & (SPU_LS_MASK & ~0xFu)];
+                  fprintf(stderr, "[spu-watch DMA-GET 0x%05X <- ea=0x%08X sz=%u img=%d] "
+                          "%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
+                          _w[_i], ea32, size, spu->image_id,
+                          q[0],q[1],q[2],q[3], q[4],q[5],q[6],q[7],
+                          q[8],q[9],q[10],q[11], q[12],q[13],q[14],q[15]);
+                  fflush(stderr);
+              }
+          } }
+    } else {
+        /* PUT: local store -> main memory. The reservation contract of
+         * mfc_do_transfer_mode: when the span touches a reserved line, the
+         * copy and the notify run under the lock-line lock. A span that
+         * touches no reserved line keeps the lock-free copy and re-checks. */
+        { extern int  spu_coh_is_reserved(uint32_t);
+          extern void spu_coh_notify_write_except(uint32_t, const void*);
+          extern void spu_lockline_lock(void);
+          extern void spu_lockline_unlock(void);
+          extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+          spu_lockguard_check(spu, ea32, (const uint8_t*)ls_ptr, size, "PUT");
+            uint32_t a0 = ea32 & ~127u;
+            uint32_t a1 = (ea32 + size - 1u) & ~127u;
+            int span_reserved = 0;
+            for (uint32_t a = a0; ; a += 128u) {
+                if (spu_coh_is_reserved(a)) { span_reserved = 1; break; }
+                if (a == a1) break;
+            }
+            /* spu_ipm_put_snap_mode tests the merge option first and returns
+             * NULL without it. */
+            uint8_t* ipm_snap = spu_ipm_put_snap_mode(spu, lsa, ea32, size, 1);
+            if (span_reserved) {
+                spu_lockline_lock();
+                spu_ipm_copy(ea_ptr, ls_ptr, size, ipm_snap);
+                for (uint32_t a = a0; ; a += 128u) {
+                    if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
+                    if (a == a1) break;
+                }
+                spu_lockline_unlock();
+            } else {
+                spu_ipm_copy(ea_ptr, ls_ptr, size, ipm_snap);
+                for (uint32_t a = a0; ; a += 128u) {
+                    if (spu_coh_is_reserved(a)) {
+                        spu_lockline_lock();
+                        spu_coh_notify_write_except(a, spu);
+                        spu_lockline_unlock();
+                    }
+                    if (a == a1) break;
+                }
+            }
+        }
+        /* The put hook of libgcm. */
+        { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+          if (g_spu_put_hook) g_spu_put_hook(ea32, size); }
+        /* Bink sync-area watch (armed by the PPU barrier probe at run time):
+         * log SPU PUTs that touch the per-SPU lane counters. */
+        { extern uint32_t g_barrier_sync_watch;
+          uint32_t b = g_barrier_sync_watch;
+          if (b && ea32 < b + 0xC0 && ea32 + size > b + 0x40) {
+              static int _n = 0;
+              if (_n++ < 64) {
+                  /* spuNum lives in the kernel context at LS 0x1C8 (BE u32). */
+                  uint32_t sn = ((uint32_t)spu->ls[0x1C8]<<24)|((uint32_t)spu->ls[0x1C9]<<16)|
+                                ((uint32_t)spu->ls[0x1CA]<<8)|spu->ls[0x1CB];
+                  const uint8_t* lp = (const uint8_t*)ls_ptr;   /* the 16B being PUT */
+                  fprintf(stderr, "[sync-PUT] spuNum=%u pc=0x%05X ea=0x%08X (sync+0x%X) row={%02X%02X %02X%02X %02X%02X %02X%02X %02X%02X %02X%02X %02X%02X %02X%02X}\n",
+                          sn, (uint32_t)spu->pc, ea32, ea32 - b,
+                          lp[0],lp[1],lp[2],lp[3],lp[4],lp[5],lp[6],lp[7],
+                          lp[8],lp[9],lp[10],lp[11],lp[12],lp[13],lp[14],lp[15]);
+              }
+          } }
+    }
+
+    /* wwsjob batch-fetch probe of mfc_submit: the claim path GETs the
+     * batch's command data to LS 0xC00. The count feeds the per-run
+     * claim-vs-stage summary in spurs_policy.c. */
+    if (spu->image_id == 2 && lsa_in == 0xC00 && cmd == 0x40) {
+        g_wws_batch_gets++;
+        static int _n = 0;
+        if (_n++ < 8) {
+            const uint8_t* p = spu->ls + 0xC00;
+            fprintf(stderr, "[wws-batch] GET 0xC00 ea=0x%09llX size=0x%X:",
+                    (unsigned long long)ea, size);
+            for (uint32_t i = 0; i < size && i < 0x40; i += 4)
+                fprintf(stderr, " %02X%02X%02X%02X", p[i], p[i+1], p[i+2], p[i+3]);
+            fprintf(stderr, "\n"); fflush(stderr);
+        }
+    }
+
+    /* Mark tag as completed. A list parked at a stall-and-notify element
+     * keeps its tag group incomplete until MFC_WrListStallAck. */
+    if (!(spu->list_stall_mask & (1u << tag)))
+        mfc->tag_completed |= (1u << tag);
+
+    return 1;
+}
+
+/* ---------------------------------------------------------------------------
  * Tag group synchronization
  * -----------------------------------------------------------------------*/
 
