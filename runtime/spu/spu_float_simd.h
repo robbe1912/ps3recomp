@@ -26,6 +26,17 @@ int spu_sf_simd_fused(uint32_t *out,const uint32_t *a,const uint32_t *b,
 #if defined(__SSE2__) || defined(_M_X64)
 #define SPU_SF_X86_SIMD 1
 #include <emmintrin.h>
+#if defined(SPU_HOST_FLOAT) && SPU_HOST_FLOAT
+#define SPU_SF_HOST_FLOAT 1
+#ifdef __FMA__
+#include <immintrin.h>
+#endif
+#else
+#define SPU_SF_HOST_FLOAT 0
+#endif
+static inline int spu_sf_csr_is_spu(uint32_t csr) {
+    return (csr & 0xffc0u) == 0xffc0u;
+}
 /* Change rounding only around the optimized arithmetic itself. Other SPU
  * helpers and host services keep their existing FP environment. */
 static inline uint32_t spu_sf_simd_round_begin(void) {
@@ -67,6 +78,58 @@ static inline int spu_sf_simd_binary(uint32_t *out,const uint32_t *a,
     _mm_setcsr(saved);
     return result;
 }
+#if SPU_SF_HOST_FLOAT
+/* Opt-in host IEEE-754 SIMD arithmetic for SPU single-precision operations.
+ * Not bit-identical to SPU extended-range truncation. */
+static inline void spu_sf_host_fa(uint32_t *out, const uint32_t *a, const uint32_t *b) {
+    __m128 av = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)a));
+    __m128 bv = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)b));
+    _mm_storeu_si128((__m128i *)out, _mm_castps_si128(_mm_add_ps(av, bv)));
+}
+static inline void spu_sf_host_fs(uint32_t *out, const uint32_t *a, const uint32_t *b) {
+    __m128 av = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)a));
+    __m128 bv = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)b));
+    _mm_storeu_si128((__m128i *)out, _mm_castps_si128(_mm_sub_ps(av, bv)));
+}
+static inline void spu_sf_host_fm(uint32_t *out, const uint32_t *a, const uint32_t *b) {
+    __m128 av = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)a));
+    __m128 bv = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)b));
+    _mm_storeu_si128((__m128i *)out, _mm_castps_si128(_mm_mul_ps(av, bv)));
+}
+static inline void spu_sf_host_fma(uint32_t *out, const uint32_t *a, const uint32_t *b, const uint32_t *c) {
+    __m128 av = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)a));
+    __m128 bv = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)b));
+    __m128 cv = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)c));
+#ifdef __FMA__
+    __m128 r = _mm_fmadd_ps(av, bv, cv);
+#else
+    __m128 r = _mm_add_ps(_mm_mul_ps(av, bv), cv);
+#endif
+    _mm_storeu_si128((__m128i *)out, _mm_castps_si128(r));
+}
+static inline void spu_sf_host_fms(uint32_t *out, const uint32_t *a, const uint32_t *b, const uint32_t *c) {
+    __m128 av = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)a));
+    __m128 bv = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)b));
+    __m128 cv = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)c));
+#ifdef __FMA__
+    __m128 r = _mm_fmsub_ps(av, bv, cv);
+#else
+    __m128 r = _mm_sub_ps(_mm_mul_ps(av, bv), cv);
+#endif
+    _mm_storeu_si128((__m128i *)out, _mm_castps_si128(r));
+}
+static inline void spu_sf_host_fnms(uint32_t *out, const uint32_t *a, const uint32_t *b, const uint32_t *c) {
+    __m128 av = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)a));
+    __m128 bv = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)b));
+    __m128 cv = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)c));
+#ifdef __FMA__
+    __m128 r = _mm_fnmadd_ps(av, bv, cv);
+#else
+    __m128 r = _mm_sub_ps(cv, _mm_mul_ps(av, bv));
+#endif
+    _mm_storeu_si128((__m128i *)out, _mm_castps_si128(r));
+}
+#endif
 /* ---- Fast forms of the float helpers ----------------------------------------------
  * Inside a scope the default path is one x86 operation and no MXCSR access. It
  * applies when all of these hold:
@@ -88,7 +151,7 @@ static inline int spu_sf_simd_binary(uint32_t *out,const uint32_t *a,
  * The fused family needs FMA3 in the host, admitted by CPUID and XGETBV
  * (scope == 2). The FMA3 instruction is inline assembly: a unit compiled
  * without FMA cannot inline a function with a target attribute. */
-#if (defined(__clang__) || defined(__GNUC__)) && !(defined(SPU_FLOAT_FAST) && !SPU_FLOAT_FAST)
+#if (defined(__clang__) || defined(__GNUC__)) && !(defined(SPU_FLOAT_FAST) && !SPU_FLOAT_FAST) && !SPU_SF_HOST_FLOAT
 #define SPU_SF_FAST 1
 #else
 #define SPU_SF_FAST 0
@@ -193,6 +256,7 @@ static inline int spu_sf_in_held_spu_mode(void) {
 #endif
 #else
 #define SPU_SF_X86_SIMD 0
+#define SPU_SF_HOST_FLOAT 0
 #define SPU_SF_FAST 0
 static inline int spu_sf_fast_binary(uint32_t *out,const uint32_t *a,const uint32_t *b,int operation) {
     (void)out;(void)a;(void)b;(void)operation;return 0;
