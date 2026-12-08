@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,8 +25,39 @@ typedef struct spu_ipm_record {
 } spu_ipm_record;
 typedef struct spu_ipm_state {
     spu_ipm_record records[SPU_IPM_RING];
+    uint64_t active_mask;
     uint32_t next;
 } spu_ipm_state;
+
+static inline uint32_t spu_ipm_ctz64(uint64_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctzll(x);
+#elif defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return (uint32_t)idx;
+#else
+    uint32_t idx = 0;
+    while ((x & 1u) == 0) { x >>= 1; ++idx; }
+    return idx;
+#endif
+}
+
+static inline uint32_t spu_ipm_clz64(uint64_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_clzll(x);
+#elif defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanReverse64(&idx, x);
+    return 63u - (uint32_t)idx;
+#else
+    uint32_t n = 0;
+    while ((x & (1ULL << 63)) == 0) { x <<= 1; ++n; }
+    return n;
+#endif
+}
 
 /* The private MFC registry owns this state, including abandoned-stack cleanup.
  * Its single execution owner must stop before release or range cleanup. */
@@ -82,10 +116,15 @@ static inline void spu_ipm_invalidate(spu_context* spu, uint32_t lsa, uint32_t s
     if (!spu_ipm_on() || spu->ls != spu->ls_store) return;
     if (!spu_ipm_context_eligible(spu)) return;
     spu_ipm_state* state = spu_ipm_for(spu);
-    for (uint32_t i = 0; i < SPU_IPM_RING; ++i) {
+    uint64_t mask = state->active_mask;
+    while (mask) {
+        uint32_t i = spu_ipm_ctz64(mask);
+        mask &= mask - 1u;
         spu_ipm_record* r = &state->records[i];
-        if (r->has && lsa < r->lsa + r->size && r->lsa < lsa + size)
+        if (r->has && lsa < r->lsa + r->size && r->lsa < lsa + size) {
             r->has = 0;
+            state->active_mask &= ~(1ULL << i);
+        }
     }
 }
 
@@ -95,11 +134,16 @@ static inline void spu_ipm_invalidate_ea(spu_context* spu, uint32_t ea, uint32_t
     if (!spu_ipm_on() || spu->ls != spu->ls_store) return;
     if (!spu_ipm_context_eligible(spu)) return;
     spu_ipm_state* state = spu_ipm_for(spu);
-    for (uint32_t i = 0; i < SPU_IPM_RING; ++i) {
+    uint64_t mask = state->active_mask;
+    while (mask) {
+        uint32_t i = spu_ipm_ctz64(mask);
+        mask &= mask - 1u;
         spu_ipm_record* r = &state->records[i];
         if (r->has && (uint64_t)ea < (uint64_t)r->ea + r->size &&
-            (uint64_t)r->ea < (uint64_t)ea + size)
+            (uint64_t)r->ea < (uint64_t)ea + size) {
             r->has = 0;
+            state->active_mask &= ~(1ULL << i);
+        }
     }
 }
 
@@ -113,8 +157,10 @@ static inline void spu_ipm_note_get(spu_context* spu, uint32_t lsa, uint32_t ea,
     if (!spu_ipm_on() || spu->ls != spu->ls_store || size < 16 || size > 0x10000u ||
         __atomic_load_n(&spu->ipm_ls_exposed, __ATOMIC_ACQUIRE)) return;
     spu_ipm_state* state = spu_ipm_for(spu);
-    spu_ipm_record* r = &state->records[state->next++ & (SPU_IPM_RING - 1u)];
+    uint32_t idx = state->next++ & (SPU_IPM_RING - 1u);
+    spu_ipm_record* r = &state->records[idx];
     r->ea = ea; r->lsa = lsa; r->size = size; r->has = 1;
+    state->active_mask |= (1ULL << idx);
     if (!spu_ipm_learned(((uint64_t)ea << 32) | size, 0, 1)) return;
     if (r->cap < size) {
         free(r->snap);
@@ -138,20 +184,33 @@ static inline uint8_t* spu_ipm_put_snap_mode(spu_context* spu, uint32_t lsa, uin
     if (!spu_ipm_on() || spu->ls != spu->ls_store ||
         __atomic_load_n(&spu->ipm_ls_exposed, __ATOMIC_ACQUIRE)) return NULL;
     if (!spu_ipm_context_eligible(spu)) return NULL;
+    spu_ipm_state* state = spu_ipm_for(spu);
+    uint64_t mask = state->active_mask;
+    if (!mask) return NULL;
     int image = allow_merge ? spu_ipm_issuing_image(spu) : -1;
     int allowed = allow_merge && spu_ipm_image_allowed(image);
-    spu_ipm_state* state = spu_ipm_for(spu);
+    uint32_t newest = (state->next - 1u) & (SPU_IPM_RING - 1u);
+    uint32_t shift = 63u - newest;
+    uint64_t rot = shift ? ((mask << shift) | (mask >> (64u - shift))) : mask;
     spu_ipm_record* match = NULL;
-    for (uint32_t k = 0; k < SPU_IPM_RING; ++k) {
-        spu_ipm_record* r = &state->records[(state->next - 1u - k) & (SPU_IPM_RING - 1u)];
-        if (!r->has) continue;
+    uint32_t match_idx = 0;
+    while (rot) {
+        uint32_t k = spu_ipm_clz64(rot);
+        rot &= ~(1ULL << (63u - k));
+        uint32_t idx = (newest - k) & (SPU_IPM_RING - 1u);
+        spu_ipm_record* r = &state->records[idx];
+        if (!r->has) {
+            state->active_mask &= ~(1ULL << idx);
+            continue;
+        }
         if (lsa >= r->lsa && lsa + size <= r->lsa + r->size &&
             ea - r->ea == lsa - r->lsa) {
-            if (!match) match = r;
+            if (!match) { match = r; match_idx = idx; }
         } else if ((lsa < r->lsa + r->size && r->lsa < lsa + size) ||
                    ((uint64_t)ea < (uint64_t)r->ea + r->size &&
                     (uint64_t)r->ea < (uint64_t)ea + size)) {
             r->has = 0;
+            state->active_mask &= ~(1ULL << idx);
         }
     }
     if (match) {
@@ -175,6 +234,7 @@ static inline uint8_t* spu_ipm_put_snap_mode(spu_context* spu, uint32_t lsa, uin
             memcpy(r->snap + offset, spu->ls + lsa, size);
         } else {
             r->has = 0;
+            state->active_mask &= ~(1ULL << match_idx);
         }
         return NULL;
     }
