@@ -64,6 +64,33 @@ static void cpu_surface_profile_emit(CpuSurfaceRequest *request) {
             (unsigned long)s_cpu_surface_thread,(unsigned long long)p->queued,
             (unsigned long long)p->started,(unsigned long long)p->finished);
 }
+/* Switches of the RSX flip pipeline. Each is off by default; cpu_surface_init
+ * reads it once. With a switch off, its site takes the old path and reads one
+ * static. A switch counts ran (the new path completed), fell_back (the switch
+ * is on and the old path ran) and wait_ticks (host time of the waits of the
+ * new path). cpu_surface_shutdown prints the counts of each switch in one
+ * [RSX_FLIP_PIPELINE] line. The renderer thread owns them. */
+typedef struct RsxFlipSwitch {
+    int on;
+    unsigned long long ran, fell_back, wait_ticks;
+} RsxFlipSwitch;
+/* RSX_HEAD_HINT=1: the pump takes no lock while the request queue is empty.
+ * cpu_surface_flush_wanted reads the same unlocked hint. The client queues a
+ * request before it sets the kick event, so a request queued after the hint
+ * load wakes the next pump. */
+static RsxFlipSwitch s_rsx_flip_head_hint;
+static u64 s_rsx_flip_frequency;   /* ticks per second; 0 until a switch is on */
+/* The switch is on for the value "1". */
+static int rsx_flip_switch(RsxFlipSwitch *s,const char *value) {
+    s->on=value&&value[0]=='1'&&!value[1];
+    return s->on;
+}
+static void rsx_flip_pipeline_print(void) {
+    const struct { const char *name;const RsxFlipSwitch *s; } switches[]={{"RSX_HEAD_HINT",&s_rsx_flip_head_hint}};
+    for(unsigned i=0;i<sizeof switches/sizeof switches[0];i++)
+        fprintf(stderr,"[RSX_FLIP_PIPELINE] switch=%s on=%d ran=%llu fell_back=%llu wait_ms=%.3f\n",switches[i].name,switches[i].s->on,
+            switches[i].s->ran,switches[i].s->fell_back,switches[i].s->wait_ticks*1000.0/(double)(s_rsx_flip_frequency?s_rsx_flip_frequency:1));
+}
 static void cpu_surface_fence_wait(void) {
     if(s_cpu_surface_fence_value==UINT64_MAX)cpu_surface_fail("GPU fence counter overflow",E_FAIL);
     u64 value=++s_cpu_surface_fence_value;
@@ -497,6 +524,12 @@ static void cpu_surface_service(int snapshot_boundary) {
     LONG thread=(LONG)GetCurrentThreadId();
     LONG owner=InterlockedCompareExchange(&s_cpu_surface_thread,thread,0);
     if(owner && owner!=thread)cpu_surface_fail("renderer service thread changed",E_FAIL);
+    /* RSX_HEAD_HINT=1: an empty hint needs no lock. The owner registration
+     * above stays first: the other services return until it is done. */
+    if(s_rsx_flip_head_hint.on) {
+        if(!s_cpu_surface_head) { s_rsx_flip_head_hint.ran++; return; }   /* unlocked hint, as in flush_wanted */
+        s_rsx_flip_head_hint.fell_back++;
+    }
     AcquireSRWLockExclusive(&s_cpu_surface_lock);
     CpuSurfaceRequest *request=s_cpu_surface_head;
     if(snapshot_boundary)s_cpu_surface_head=s_cpu_surface_tail=NULL;
@@ -545,6 +578,11 @@ static int cpu_surface_snapshot_boundary(void *opaque) {
     cpu_surface_service(1);return 1;
 }
 static int cpu_surface_snapshot_pending(void) {
+    /* RSX_HEAD_HINT=1: an empty queue holds no snapshot. */
+    if(s_rsx_flip_head_hint.on) {
+        if(!s_cpu_surface_head) { s_rsx_flip_head_hint.ran++; return 0; }   /* unlocked hint, as in flush_wanted */
+        s_rsx_flip_head_hint.fell_back++;
+    }
     int pending=0;AcquireSRWLockShared(&s_cpu_surface_lock);
     for(CpuSurfaceRequest *r=s_cpu_surface_head;r;r=r->next)if(r->snapshot_ranges){pending=1;break;}
     ReleaseSRWLockShared(&s_cpu_surface_lock);return pending;
@@ -778,6 +816,12 @@ static void cpu_surface_init(void) {
     s_cpu_surface_prompt=!(prompt&&prompt[0]=='0'&&!prompt[1]);
     const char *flush=getenv("RSX_CPU_SURFACE_FLUSH");
     s_cpu_surface_flush=!(flush&&flush[0]=='0'&&!flush[1]);
+    /* RSX flip pipeline switches: read once here, fixed for the process. */
+    int flip=rsx_flip_switch(&s_rsx_flip_head_hint,getenv("RSX_HEAD_HINT"));
+    if(flip) {
+        LARGE_INTEGER f;if(!QueryPerformanceFrequency(&f)||f.QuadPart<=0)cpu_surface_fail("flip pipeline frequency",E_FAIL);
+        s_rsx_flip_frequency=(u64)f.QuadPart;
+    }
     cpu_surface_batch_submitted();
     cpu_surface_eager_configure(getenv("RSX_CPU_SURFACE_EAGER"));
     if(s_cpu_surface_profile) {
@@ -802,6 +846,7 @@ static void cpu_surface_retire(OffRT *r) {
     r->cpu_address=r->cpu_pitch=0;r->gpu_generation=r->cpu_generation=0;
 }
 static void cpu_surface_shutdown(void) {
+    rsx_flip_pipeline_print();
     vm_read_sync_set_handler(NULL,NULL);
     vm_read_snapshot_set_handler(NULL,NULL);
     cpu_surface_prefetch_shutdown();
