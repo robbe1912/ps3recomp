@@ -1567,6 +1567,17 @@ int cellGcm_with_fifo_boundary(CellGcmFifoBoundaryHandler handler, void *opaque)
     return result;
 }
 
+/* Drain boundary handler (RSX_SERVICE_AT_BOUNDARY). The walker calls it once
+ * at the normal end of a drain, under the FIFO lock, on the walking thread.
+ * The handler must return normally and must not reenter the FIFO. */
+static _Atomic(CellGcmFifoBoundaryHandler) s_gcm_drain_boundary;
+static void *s_gcm_drain_boundary_opaque;
+void cellGcm_set_drain_boundary(CellGcmFifoBoundaryHandler handler, void *opaque)
+{
+    s_gcm_drain_boundary_opaque = opaque;
+    atomic_store_explicit(&s_gcm_drain_boundary, handler, memory_order_release);
+}
+
 static void gcm_rsx_process_fifo_unlocked(void)
 {
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
@@ -2209,6 +2220,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
     { static int eq = -1;
       if (eq < 0) { const char* e = getenv("GCM_GET_EQ_PUT"); eq = e ? atoi(e) : 0; }
       vm_write32(GCM_CONTROL_GUEST_ADDR + 4, eq ? put : s_fifo_getoff); }
+
+    { CellGcmFifoBoundaryHandler boundary = atomic_load_explicit(&s_gcm_drain_boundary, memory_order_acquire);
+      if (boundary) (void)boundary(s_gcm_drain_boundary_opaque); }
 
     AcquireSRWLockExclusive(&s_ref_pub_lock);                           /* ref */
     gcm_ref_publish_one();

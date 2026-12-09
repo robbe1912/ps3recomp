@@ -21,6 +21,12 @@ typedef int (*CellGcmFifoBoundaryHandler)(void *opaque);
  */
 int cellGcm_with_fifo_boundary(CellGcmFifoBoundaryHandler handler, void *opaque);
 
+/* Drain boundary handler. The FIFO walker calls it once at the normal end of
+ * every drain, with the FIFO lock held and on the thread that walks. The
+ * handler must return normally and must not reenter the FIFO. A null handler
+ * clears it. */
+void cellGcm_set_drain_boundary(CellGcmFifoBoundaryHandler handler, void *opaque);
+
 #ifdef __cplusplus
 }
 #endif

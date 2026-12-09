@@ -79,6 +79,11 @@ typedef struct RsxFlipSwitch {
  * request before it sets the kick event, so a request queued after the hint
  * load wakes the next pump. */
 static RsxFlipSwitch s_rsx_flip_head_hint;
+/* RSX_SERVICE_AT_BOUNDARY=1: a recorded draw no longer serves the prompt
+ * queue. The end of the FIFO drain and the idle pump serve it, once per
+ * boundary. A disjoint read then waits for the next boundary, not for the
+ * next recorded draw. */
+static RsxFlipSwitch s_rsx_flip_service_boundary;
 static u64 s_rsx_flip_frequency;   /* ticks per second; 0 until a switch is on */
 /* The switch is on for the value "1". */
 static int rsx_flip_switch(RsxFlipSwitch *s,const char *value) {
@@ -86,7 +91,8 @@ static int rsx_flip_switch(RsxFlipSwitch *s,const char *value) {
     return s->on;
 }
 static void rsx_flip_pipeline_print(void) {
-    const struct { const char *name;const RsxFlipSwitch *s; } switches[]={{"RSX_HEAD_HINT",&s_rsx_flip_head_hint}};
+    const struct { const char *name;const RsxFlipSwitch *s; } switches[]={{"RSX_HEAD_HINT",&s_rsx_flip_head_hint},
+        {"RSX_SERVICE_AT_BOUNDARY",&s_rsx_flip_service_boundary}};
     for(unsigned i=0;i<sizeof switches/sizeof switches[0];i++)
         fprintf(stderr,"[RSX_FLIP_PIPELINE] switch=%s on=%d ran=%llu fell_back=%llu wait_ms=%.3f\n",switches[i].name,switches[i].s->on,
             switches[i].s->ran,switches[i].s->fell_back,switches[i].s->wait_ticks*1000.0/(double)(s_rsx_flip_frequency?s_rsx_flip_frequency:1));
@@ -782,6 +788,14 @@ static void cpu_surface_service_ready(void) {
         ready=next;
     }
 }
+/* The FIFO drain calls this handler once at its end: the drain boundary of
+ * RSX_SERVICE_AT_BOUNDARY. It runs on the renderer thread, outside
+ * render_frame, and it does not reenter the FIFO. */
+static int cpu_surface_drain_boundary(void *opaque) {
+    (void)opaque;
+    if(s_rsx_flip_service_boundary.on)cpu_surface_service_ready();
+    return 1;
+}
 /* Early submission for reads that need a recorded write. A queued read that
  * overlaps a pending colour target would otherwise wait while the renderer
  * records the rest of the frame (~26 ms per MotorStorm deformation-depth
@@ -817,7 +831,8 @@ static void cpu_surface_init(void) {
     const char *flush=getenv("RSX_CPU_SURFACE_FLUSH");
     s_cpu_surface_flush=!(flush&&flush[0]=='0'&&!flush[1]);
     /* RSX flip pipeline switches: read once here, fixed for the process. */
-    int flip=rsx_flip_switch(&s_rsx_flip_head_hint,getenv("RSX_HEAD_HINT"));
+    int flip=rsx_flip_switch(&s_rsx_flip_head_hint,getenv("RSX_HEAD_HINT"))
+        |rsx_flip_switch(&s_rsx_flip_service_boundary,getenv("RSX_SERVICE_AT_BOUNDARY"));
     if(flip) {
         LARGE_INTEGER f;if(!QueryPerformanceFrequency(&f)||f.QuadPart<=0)cpu_surface_fail("flip pipeline frequency",E_FAIL);
         s_rsx_flip_frequency=(u64)f.QuadPart;
@@ -877,7 +892,8 @@ static void cpu_surface_capture(D3D12DrawRecord *draw) {
             cpu_surface_eager_note(recorded_offset,draw->cpu_address[i]);
     }
     for(unsigned i=0;i<4;i++)cpu_surface_pending_add(draw->cpu_address[i],draw->cpu_pitch[i],draw->rt_h);
-    cpu_surface_service_ready();
+    /* RSX_SERVICE_AT_BOUNDARY=1: the drain boundary and the pump serve the queue. */
+    if(s_rsx_flip_service_boundary.on)s_rsx_flip_service_boundary.ran++;else cpu_surface_service_ready();
 }
 static void cpu_surface_bind(int index,const D3D12DrawRecord *draw,unsigned target) {
     if(index<0)return;OffRT *r=&s_d3d.off_rt[index];
