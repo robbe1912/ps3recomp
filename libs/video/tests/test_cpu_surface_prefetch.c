@@ -471,6 +471,7 @@ typedef struct {
   int st;
   u32 cpu_address, cpu_pitch, cpu_format;
   u64 gpu_generation, cpu_generation;
+  u64 gpu_fence;
   ID3D12Resource *cpu_readback;
 } OffRT;
 #define CPU_SURFACE_CAPACITY 4
