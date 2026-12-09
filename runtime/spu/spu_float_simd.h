@@ -95,6 +95,33 @@ static inline int spu_sf_simd_binary(uint32_t *out,const uint32_t *a,
 #endif
 #if SPU_SF_FAST
 typedef union { uint32_t u[4]; __m128i v; } spu_sf_vec4;
+/* Opt-in switch, off by default: SPU_FLOAT_TRUST_SCOPE=1 makes the fast forms
+ * trust g_spu_sf_simd_scope as the proof of the host mode.
+ * spu_sf_probe() is a live re-verification, not a cached flag: it runs addps
+ * and mulps over denormal test vectors and compares the results, so it proves
+ * for every call that MXCSR still holds rounding toward zero, FTZ and DAZ. A
+ * scope sets that mode at enter and restores the MXCSR of its caller at leave,
+ * but nothing in a scope keeps it there: a host call between two float helpers
+ * can change MXCSR and the helpers would not notice. Trusting the scope is
+ * therefore safe only where no host call between two operations can change
+ * MXCSR -- that is, where the thread holds the mode of a scope for the whole
+ * run, or where every host call inside a scope keeps MXCSR itself. The cost of
+ * a wrong assumption is silent: with FTZ or DAZ off, the operation answers IEEE
+ * denormals and IEEE rounding, so the float bits are wrong with no trap and no
+ * diagnostic. Values that wrong are the same class of fault as the Havok
+ * hk4dGskCollideCalcToi Inf/NaN hang: an arithmetic pattern the game cannot
+ * produce, found only downstream.
+ * The switch costs that re-verification only. The result test of
+ * spu_sf_fast_bad (a host result of exponent field 254 or 255, where the host
+ * overflow value lies) and the "+ (+0)" behind every operation stay in place on
+ * the trust path: they hold the SPU values lane for lane and are not under the
+ * switch. With the switch off or 0 the code is the code without it. */
+#if defined(SPU_FLOAT_TRUST_SCOPE) && SPU_FLOAT_TRUST_SCOPE
+#define SPU_SF_TRUST_SCOPE 1
+#else
+#define SPU_SF_TRUST_SCOPE 0
+#endif
+#if !SPU_SF_TRUST_SCOPE
 /* The tables of the probe are volatile: the compiler executes the probe for
  * every call and does not move a probe operation out of its branch.
  * Step A (addps): RTZ on both signs (lanes 0 and 1) and FTZ on an exact
@@ -117,6 +144,7 @@ static __attribute__((always_inline)) inline int spu_sf_probe(void) {
     const __m128i product = _mm_castps_si128(_mm_mul_ps(input, _mm_castsi128_ps(spu_sf_probe_mul.v)));
     return _mm_movemask_epi8(_mm_cmpeq_epi32(product, _mm_setzero_si128())) == 0xffff;
 }
+#endif /* !SPU_SF_TRUST_SCOPE: the tables and the probe of the host mode */
 /* The operation, then "+ (+0)". Inline assembly: the compiler cannot fold a call
  * with constant operands, cannot move the operation across an MXCSR write, and
  * takes it as a dependence on the rounding mode it does not model. */
@@ -153,7 +181,11 @@ static __attribute__((always_inline)) inline __m128i spu_sf_fast_bad(__m128i res
  * need scalar SPU recomputation. */
 static __attribute__((always_inline)) inline int spu_sf_fast_binary(uint32_t *out, const uint32_t *a,
                                                                    const uint32_t *b, int operation) {
+#if SPU_SF_TRUST_SCOPE
+    if (!g_spu_sf_simd_scope) return 0;
+#else
     if (!g_spu_sf_simd_scope || !spu_sf_probe()) return 0;
+#endif
     __m128i av = _mm_loadu_si128((const __m128i *)a), bv = _mm_loadu_si128((const __m128i *)b);
     av = operation == 2 ? spu_sf_fast_mul(av, bv) : operation == 1 ? spu_sf_fast_sub(av, bv) : spu_sf_fast_add(av, bv);
     _mm_storeu_si128((__m128i *)out, av);
@@ -166,7 +198,11 @@ static __attribute__((always_inline)) inline int spu_sf_fast_binary(uint32_t *ou
 static __attribute__((always_inline)) inline int spu_sf_fast_fused(uint32_t *out, const uint32_t *a,
                                                                   const uint32_t *b, const uint32_t *c,
                                                                   uint32_t negate_product, uint32_t negate_c) {
+#if SPU_SF_TRUST_SCOPE
+    if (g_spu_sf_simd_scope != 2) return 0;
+#else
     if (g_spu_sf_simd_scope != 2 || !spu_sf_probe()) return 0;
+#endif
     __m128i av = _mm_loadu_si128((const __m128i *)a), bv = _mm_loadu_si128((const __m128i *)b),
             cv = _mm_loadu_si128((const __m128i *)c);
     if (negate_c) cv = _mm_xor_si128(cv, _mm_set1_epi32((int)0x80000000u));
@@ -177,7 +213,11 @@ static __attribute__((always_inline)) inline int spu_sf_fast_fused(uint32_t *out
     return 1;
 }
 static __attribute__((always_inline)) inline int spu_sf_in_held_spu_mode(void) {
+#if SPU_SF_TRUST_SCOPE
+    return g_spu_sf_simd_scope != 0;
+#else
     return g_spu_sf_simd_scope && spu_sf_probe();
+#endif
 }
 #else
 static inline int spu_sf_fast_binary(uint32_t *out, const uint32_t *a, const uint32_t *b, int operation) {
