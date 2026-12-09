@@ -23,6 +23,7 @@ typedef void *HANDLE;
 #define E_INVALIDARG ((HRESULT)0x80070057L)
 #define DEVICE_REMOVED ((HRESULT)0x887A0005L)
 #define FALSE 0
+#define TRUE 1
 #define WAIT_OBJECT_0 0u
 #define WAIT_TIMEOUT 0x102u
 typedef struct {
@@ -267,6 +268,8 @@ typedef struct ListVtbl {
   void (*CopyTextureRegion)(ID3D12GraphicsCommandList *,
                             const D3D12_TEXTURE_COPY_LOCATION *, u32, u32, u32,
                             const D3D12_TEXTURE_COPY_LOCATION *, const void *);
+  void (*OMSetRenderTargets)(ID3D12GraphicsCommandList *, u32, const void *,
+                             int, const void *);
   unsigned (*Release)(ID3D12GraphicsCommandList *);
 } ListVtbl;
 struct ID3D12GraphicsCommandList {
@@ -329,8 +332,18 @@ static unsigned list_release(ID3D12GraphicsCommandList *l) {
   (void)l;
   return 0;
 }
+static unsigned s_list_unbinds;
+static void list_unbind_targets(ID3D12GraphicsCommandList *l, u32 count,
+                                const void *targets, int single,
+                                const void *depth) {
+  (void)targets;
+  (void)single;
+  (void)depth;
+  REQUIRE(l->open && !count, "unbind the render targets in an open list");
+  s_list_unbinds++;
+}
 static const ListVtbl s_list_vtbl = {list_reset, list_close, list_barrier,
-                                     list_copy, list_release};
+                                     list_copy, list_unbind_targets, list_release};
 
 typedef struct ID3D12CommandQueue ID3D12CommandQueue;
 typedef struct QueueVtbl {
