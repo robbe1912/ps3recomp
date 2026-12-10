@@ -2028,8 +2028,8 @@ static int spurs_pick(struct SpursInst* si, struct SpursPmSlot* slot, int wanted
         trace_events[trace_count++]=trace;
         *trace_count_out = trace_count;
 #endif
-        if ((int)wid == wanted) spurs_wait_priority_job();
         spurs_lane_trace(sn, SPURS_LANE_PICK, wid, (unsigned)mode | ((unsigned)(wanted & 0xFF) << 8));
+        if ((int)wid == wanted) spurs_wait_priority_job();
         slot->busy = 1;
         return 1;
     }
