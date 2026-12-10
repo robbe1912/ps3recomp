@@ -655,6 +655,46 @@ static void spurs_kick_wake(struct SpursInst* si)
     WakeConditionVariable(&si->kick);
 }
 
+/* SPURS_WAIT_KICK=1 of a port: a PPU thread calls this during a wait on a
+ * job list, at the start of the wait and before each timed step. The guest
+ * publishes some demand with inline stores only. The coordinator of an
+ * instance sees them in its next timed pass. This kick ends that wait early.
+ * Each live instance gets what a lane that returns gives it: one mark under
+ * the instance lock, one wake outside it. Any thread may call this at any
+ * time. With SPURS_KERNEL_NOTIFY off, a mark does nothing. */
+static uint64_t s_spurs_wait_kicks;
+void spurs_kick_all(void)
+{
+    if (!spurs_kernel_notify()) return;
+    for (int i = 0; i < MAX_SPURS_INST; i++) {
+        struct SpursInst* si = &s_inst[i];
+        u32 ea = __atomic_load_n(&si->ea, __ATOMIC_ACQUIRE);
+        if (!ea) continue;
+        AcquireSRWLockExclusive(&si->lock);
+        /* The slot may have gone to another instance before the lock. */
+        int kick = si->ea == ea && si->kernel_live && !si->stopping && !si->starting;
+        kick = kick ? spurs_kick_mark(si) : 0;
+        ReleaseSRWLockExclusive(&si->lock);
+        if (!kick) continue;
+        __atomic_fetch_add(&s_spurs_wait_kicks, 1, __ATOMIC_RELAXED);
+        spurs_kick_wake(si);
+    }
+}
+
+/* [SPURS_WAIT_KICK]: the kicks that spurs_kick_all() gave, at most one line
+ * per second, and none before the first kick. */
+#define SPURS_WAIT_KICK_LINE_MS 1000
+static void spurs_wait_kick_report(unsigned long now_ms)
+{
+    static uint64_t shown;
+    static unsigned long last_line;
+    if (!spurs_kernel_notify()) return;
+    uint64_t kicks = __atomic_load_n(&s_spurs_wait_kicks, __ATOMIC_RELAXED);
+    if (kicks == shown || (shown && now_ms - last_line < SPURS_WAIT_KICK_LINE_MS)) return;
+    shown = kicks; last_line = now_ms;
+    fprintf(stderr, "[SPURS_WAIT_KICK] kicks=%llu\n", (unsigned long long)kicks);
+}
+
 /* SPU lock-line commit publication wake (upstream 84a8cddf). Runs outside
  * si->lock when an SPU PUTLLC/PUTLLUC commits a write to the request line
  * (offset 0x00..0x7F of a live SPURS instance). */
@@ -2183,6 +2223,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         }
         ReleaseSRWLockExclusive(&s_workload_registry_lock);
         spurs_wait_priority_report(GetTickCount());
+        spurs_wait_kick_report(GetTickCount());
     }
     ReleaseSRWLockExclusive(&si->lock);
     if (wake_mask) spurs_wake_mask(si, wake_mask);

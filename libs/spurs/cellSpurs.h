@@ -317,6 +317,12 @@ s32 cellSpursEventFlagGetDirection(CellSpursEventFlag* eventFlag,
                                    u32* direction);
 
 #ifdef __cplusplus
+/* SPURS_WAIT_KICK=1 of a port: a thread that waits on guest work calls this
+ * before each timed step of its wait. Every live SPURS instance gets one
+ * coordinator kick. Safe from any thread at any time. Does nothing unless
+ * SPURS_KERNEL_NOTIFY=1. */
+void spurs_kick_all(void);
+
 }
 #endif
 
