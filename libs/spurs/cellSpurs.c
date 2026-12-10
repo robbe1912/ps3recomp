@@ -633,6 +633,37 @@ static void spurs_api_unlock(struct SpursInst* si)
 #ifndef SPURS_KERNEL_POLL_MS
 #define SPURS_KERNEL_POLL_MS 1
 #endif
+/* SPURS_KERNEL_NOTIFY=1 only: SPURS_KERNEL_POLL_US sets the fallback period
+ * of a timed pass in microseconds, 50 to 10000. The default is the period of
+ * SPURS_KERNEL_POLL_MS. An empty or invalid value keeps the default and
+ * prints one line. */
+#define SPURS_KERNEL_POLL_US_MIN 50
+#define SPURS_KERNEL_POLL_US_MAX 10000
+static u64 spurs_kernel_poll_us(void)
+{
+    static u64 period;
+    static int read;
+    if (!read) {
+        read = 1;
+        period = (u64)SPURS_KERNEL_POLL_MS * 1000;
+        const char* e = getenv("SPURS_KERNEL_POLL_US");
+        char* end = NULL;
+        unsigned long long n = e && *e ? strtoull(e, &end, 10) : 0;
+        if (e && *e && end && !*end && n >= SPURS_KERNEL_POLL_US_MIN && n <= SPURS_KERNEL_POLL_US_MAX)
+            period = (u64)n;
+        else if (e && *e)
+            fprintf(stderr, "[SPURS_KERNEL_POLL] SPURS_KERNEL_POLL_US=%s is not %d to %d; the period stays %llu us\n",
+                    e, SPURS_KERNEL_POLL_US_MIN, SPURS_KERNEL_POLL_US_MAX, (unsigned long long)period);
+    }
+    return period;
+}
+static u64 spurs_kernel_now_us(void)
+{
+    LARGE_INTEGER c, f;
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    return (u64)c.QuadPart * 1000000ull / (u64)f.QuadPart;
+}
 static int spurs_kernel_notify(void)
 {
     static int v = -1;
@@ -2161,7 +2192,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
     unsigned trace_count=0;
 #endif
     const int notify = spurs_kernel_notify();
-    ULONGLONG next_poll = notify ? GetTickCount64() + SPURS_KERNEL_POLL_MS : 0;
+    const u64 poll_us = notify ? spurs_kernel_poll_us() : 0;
+    u64 next_poll = notify ? spurs_kernel_now_us() + poll_us : 0;
     u32 wake_mask = 0;
     AcquireSRWLockExclusive(&si->lock);
     while (!si->stopping) {
@@ -2184,15 +2216,24 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         if (notify) {
             /* kicks is checked under the lock: a publication made while this
              * thread scanned is never lost, it just skips the wait. */
-            ULONGLONG now = GetTickCount64();
+            u64 now = spurs_kernel_now_us();
             if (!__atomic_load_n(&si->kicks, __ATOMIC_ACQUIRE) && !si->stopping && now < next_poll) {
-                DWORD remaining = (DWORD)(next_poll - now);
-                SleepConditionVariableSRW(&si->kick, &si->lock, remaining, 0);
-                now = GetTickCount64();
+                if (poll_us >= 1000) {
+                    /* The condition-variable wait takes whole milliseconds. */
+                    SleepConditionVariableSRW(&si->kick, &si->lock, (DWORD)((next_poll - now + 999) / 1000), 0);
+                } else {
+                    /* A period below 1 ms has no blocking wait. The thread
+                     * yields until the deadline or a kick, without the lock. */
+                    ReleaseSRWLockExclusive(&si->lock);
+                    while (!__atomic_load_n(&si->kicks, __ATOMIC_ACQUIRE) && spurs_kernel_now_us() < next_poll)
+                        Sleep(0);
+                    AcquireSRWLockExclusive(&si->lock);
+                }
+                now = spurs_kernel_now_us();
             }
             /* Publication never postpones the periodic fallback deadline. */
             timed = now >= next_poll;
-            if (timed) next_poll = now + SPURS_KERNEL_POLL_MS;
+            if (timed) next_poll = now + poll_us;
             __atomic_exchange_n(&si->kicks, 0, __ATOMIC_ACQ_REL);
 #if PS3_SPURS_SCHEDULER_OBSERVATION
             /* Observer clocks never run under the instance lock. */

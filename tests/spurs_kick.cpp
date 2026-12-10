@@ -11,8 +11,8 @@
  * real function. Real host threads prove that a kick during a pass returns.
  * No game input. No performance measurement. */
 #include "../runtime/platform/win32_compat.h"   /* <windows.h> on Windows, the POSIX shims elsewhere */
-#undef WakeConditionVariable
 #include <stdint.h>
+typedef uint64_t u64;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

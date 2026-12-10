@@ -36,7 +36,7 @@ MUTANTS = {
 STARTS = ('static int spurs_kernel_notify(void)', 'static int spurs_kick_mark(struct SpursInst* si)',
           'static void spurs_kick_wake(struct SpursInst* si)', 'void spurs_kick_all(void)',
           'static void spurs_wait_kick_report(unsigned long now_ms)')
-LINES = ('#define MAX_SPURS_INST ', 'static uint64_t s_spurs_wait_kicks;')
+LINES = ('#define MAX_SPURS_INST ', 'static uint64_t s_spurs_wait_kicks;', '#define SPURS_WAIT_KICK_LINE_MS ')
 
 def extract(source):
     lines = [line(source, prefix) for prefix in LINES]
