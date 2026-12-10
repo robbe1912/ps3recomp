@@ -648,8 +648,6 @@ static int spurs_kick_mark(struct SpursInst* si)
     __atomic_fetch_add(&si->kicks, 1, __ATOMIC_RELEASE);
     return 1;
 }
-void (*spurs_lane_trace_hook)(unsigned lane, unsigned kind, unsigned wid, unsigned value);
-
 
 /* Wake a coordinator that waits on the kick condition variable. The fork has
  * no waitable timer, so the wake needs no handle and no timer_lock. */

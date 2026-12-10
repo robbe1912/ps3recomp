@@ -29,7 +29,14 @@ enum {
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Set by the game before the SPURS scheduler starts. Default 0: no hook. */
+/* Set by the game before the SPURS scheduler starts. Default 0: no hook.
+ * The header holds the zero definition, so a build links the users of the
+ * hook (cellSpurs.c, spu_channels.c) in any combination. */
+#if defined(_MSC_VER)
+__declspec(selectany)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
 extern void (*spurs_lane_trace_hook)(unsigned lane, unsigned kind, unsigned wid, unsigned value);
 #ifdef __cplusplus
 }
