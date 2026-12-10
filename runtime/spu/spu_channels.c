@@ -2803,7 +2803,7 @@ void spu_indirect_branch(spu_context* ctx)
             unsigned n = ++g_spurs_pm_polls;
             {   /* cellSpursModulePoll of a workload; wklCurrentId is at LS 0x1DC */
                 const uint8_t* kls = ctx->ls + 0x1DC;
-                spurs_lane_trace(ctx->spu_num, SPURS_LANE_POLL,
+                spurs_lane_trace(ctx->spu_id & 7u, SPURS_LANE_POLL,
                                  (unsigned)kls[0] << 24 | (unsigned)kls[1] << 16 |
                                  (unsigned)kls[2] << 8 | kls[3], n);
             }
