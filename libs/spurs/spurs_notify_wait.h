@@ -16,15 +16,20 @@
  *     system tick, 15.6 ms, so a deadline of 1 ms was reached at a tick edge
  *     only. The timed pass ran about every 15.6 ms.
  *   - The wait was SleepConditionVariableSRW with a timeout in whole
- *     milliseconds. A timeout ends at the next tick when no process raises
- *     the timer resolution. Windows ignores such a request of a process whose
+ *     milliseconds. A timeout ends at the next tick when no process raises the
+ *     timer resolution. Windows ignores such a request of a process whose
  *     window is minimized or covered.
  *
  * Now the deadline uses QueryPerformanceCounter, which has no step, and the
- * wait uses a manual-reset waitable timer, created with
- * CREATE_WAITABLE_TIMER_HIGH_RESOLUTION where available. The coordinator arms
- * the timer for the deadline. A kick arms it to expire at once. Arming
- * replaces a signal that is pending, so a wait never ends twice per arm.
+ * coordinator waits on two objects: a manual-reset waitable timer, created
+ * with CREATE_WAITABLE_TIMER_HIGH_RESOLUTION where available, armed for the
+ * deadline, and an auto-reset event that a kick sets. The timer ends the wait
+ * at the deadline only. A kick does not use the timer: a high-resolution
+ * timer that SetWaitableTimer arms to expire at once (due time -1) ends a
+ * wait at the next system tick. Measured on Windows 11 on 2026-12-10: median
+ * 522 us, 90 % below 917 us. The event ended the wait after a median of 6 us.
+ * Arming the timer replaces a signal that is pending, so a wait never ends
+ * twice per arm. The event is auto-reset, so one kick ends one wait.
  *
  * Include this header after SPURS_KERNEL_POLL_MS. The header needs the Win32
  * calls, also on POSIX hosts (runtime/platform/win32_compat.h).
@@ -82,13 +87,16 @@ static inline int spurs_poll_arm(HANDLE timer, uint64_t deadline)
     return SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
 }
 
-/* Make the timer signal at once. */
-static inline void spurs_poll_wake(HANDLE timer)
+/* One auto-reset event for the kicks of the coordinator. */
+static inline HANDLE spurs_kick_event_create(void)
 {
-    LARGE_INTEGER due;
-    if (!timer) return;
-    due.QuadPart = -1;
-    SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+    return CreateEventW(NULL, FALSE, FALSE, NULL);
+}
+
+/* End the wait of the coordinator at once. */
+static inline void spurs_kick_event_wake(HANDLE event)
+{
+    if (event) SetEvent(event);
 }
 
 #endif

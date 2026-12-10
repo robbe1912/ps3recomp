@@ -475,8 +475,10 @@ static struct SpursInst {
     SRWLOCK lock;
     CONDITION_VARIABLE wake;
     /* SPURS_KERNEL_NOTIFY=1 only: the coordinator waits on this timer between
-     * passes, and `kicks` counts publications it has not yet scanned for. */
+     * passes, `kicks` counts publications it has not yet scanned for, and a kick
+     * sets kick_event, which ends that wait at once. */
     HANDLE poll_timer;
+    HANDLE kick_event;
     u32 kicks;
     HANDLE coordinator;
     struct SpursPmSlot slots[6];
@@ -576,18 +578,20 @@ static void spurs_kick(struct SpursInst* si)
 {
     if (!spurs_kernel_notify()) return;
     si->kicks++;
-    spurs_poll_wake(si->poll_timer);
+    spurs_kick_event_wake(si->kick_event);
 }
 
 /* End the notify wait. The coordinator has ended. A kick reads the handle
  * under si->lock, so the handle is cleared under it. */
 static void spurs_poll_timer_close(struct SpursInst* si)
 {
-    HANDLE timer;
+    HANDLE timer, event;
     AcquireSRWLockExclusive(&si->lock);
     timer = si->poll_timer; si->poll_timer = NULL;
+    event = si->kick_event; si->kick_event = NULL;
     ReleaseSRWLockExclusive(&si->lock);
     if (timer) CloseHandle(timer);
+    if (event) CloseHandle(event);
 }
 
 static DWORD WINAPI spurs_kernel_thread(LPVOID p);
@@ -1844,15 +1848,15 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
     ps3_spurs_scheduler_event trace_events[6];
     unsigned trace_count=0;
 #endif
-    const int notify = spurs_kernel_notify() && si->poll_timer != NULL;
+    const int notify = spurs_kernel_notify() && si->poll_timer != NULL && si->kick_event != NULL;
     uint64_t next_poll = notify ? spurs_kernel_now() + SPURS_KERNEL_POLL_100NS : 0;
     AcquireSRWLockExclusive(&si->lock);
     while (!si->stopping) {
         /* Reference mode keeps the periodic poller's native Sleep(1) cadence.
          * With SPURS_KERNEL_NOTIFY=1 the same period is the fallback deadline
-         * of a waitable timer, and an explicit publication (spurs_kick) makes
-         * the timer expire at once. Neither sleeping nor guest execution may
-         * hold the instance lock; the timer wait runs with the lock released. */
+         * of a waitable timer, and an explicit publication (spurs_kick) sets an
+         * event that ends the wait at once. Neither sleeping nor guest execution
+         * may hold the instance lock; the wait runs with the lock released. */
         int timed = 1;
         ReleaseSRWLockExclusive(&si->lock);
 #if PS3_SPURS_SCHEDULER_OBSERVATION
@@ -1868,12 +1872,15 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
              * thread scanned is never lost, it just skips the wait. */
             uint64_t now = spurs_kernel_now();
             if (!si->kicks && !si->stopping && now < next_poll) {
-                /* The lock is free during the wait: spurs_kick needs it. A
-                 * kick between the arm and the wait is not lost; it armed the
-                 * timer to expire at once. */
+                /* The lock is free during the wait: spurs_kick needs it. A kick
+                 * between the arm and the wait is not lost; its event stays set.
+                 * The timer ends the wait at the fallback deadline only. A timer
+                 * that is armed to expire at once ends a wait at the next system
+                 * tick, so a kick does not use it. */
                 spurs_poll_arm(si->poll_timer, next_poll);
                 ReleaseSRWLockExclusive(&si->lock);
-                WaitForSingleObject(si->poll_timer, INFINITE);
+                HANDLE waits[2] = { si->poll_timer, si->kick_event };
+                WaitForMultipleObjects(2, waits, FALSE, INFINITE);
                 AcquireSRWLockExclusive(&si->lock);
                 now = spurs_kernel_now();
             }
@@ -1972,9 +1979,10 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 static s32 spurs_scheduler_start(struct SpursInst* si)
 {
     si->stopping = 0; si->cursor = si->pass_no = 0; si->kicks = 0;
-    /* The notify wait needs its timer. Without one the coordinator keeps the
-     * reference cadence of Sleep(1). */
+    /* The notify wait needs its timer and its kick event. Without them the
+     * coordinator keeps the reference cadence of Sleep(1). */
     si->poll_timer = spurs_kernel_notify() ? spurs_poll_timer_create() : NULL;
+    si->kick_event = si->poll_timer ? spurs_kick_event_create() : NULL;
     memset(si->active, 0, sizeof(si->active));
     memset(si->idle, 0, sizeof(si->idle));
     for (u32 sn = 0; sn < si->nspus; sn++) {
@@ -1989,7 +1997,7 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
     return CELL_OK;
 failed:
     AcquireSRWLockExclusive(&si->lock);
-    si->stopping = 1; WakeAllConditionVariable(&si->wake); spurs_poll_wake(si->poll_timer);
+    si->stopping = 1; WakeAllConditionVariable(&si->wake); spurs_kick_event_wake(si->kick_event);
     ReleaseSRWLockExclusive(&si->lock);
     for (u32 sn = 0; sn < si->nspus; sn++) {
         HANDLE h = si->slots[sn].thread;
@@ -2009,7 +2017,7 @@ static s32 spurs_scheduler_stop(struct SpursInst* si, u32 ea)
     if (si->stopping || si->starting) { ReleaseSRWLockExclusive(&si->lock); return CELL_SPURS_CORE_ERROR_BUSY; }
     for (u32 wid = 0; wid < 16; wid++)
         if (si->active[wid]) { ReleaseSRWLockExclusive(&si->lock); return CELL_SPURS_CORE_ERROR_BUSY; }
-    si->stopping = 1; WakeAllConditionVariable(&si->wake); spurs_poll_wake(si->poll_timer);
+    si->stopping = 1; WakeAllConditionVariable(&si->wake); spurs_kick_event_wake(si->kick_event);
     ReleaseSRWLockExclusive(&si->lock);
     if (si->coordinator) { WaitForSingleObject(si->coordinator, INFINITE); CloseHandle(si->coordinator); si->coordinator = NULL; }
     spurs_poll_timer_close(si);
