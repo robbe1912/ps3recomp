@@ -37,7 +37,7 @@ __declspec(selectany)
 #elif defined(__GNUC__) || defined(__clang__)
 __attribute__((weak))
 #endif
-extern void (*spurs_lane_trace_hook)(unsigned lane, unsigned kind, unsigned wid, unsigned value) = 0;
+void (*spurs_lane_trace_hook)(unsigned lane, unsigned kind, unsigned wid, unsigned value) = 0;
 #ifdef __cplusplus
 }
 #endif

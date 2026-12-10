@@ -2066,11 +2066,11 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         if (slot->busy) spurs_lane_trace(slot->spu_num, SPURS_LANE_WAKE, slot->wid, 0);
         if (si->stopping && !slot->busy) break;
         ReleaseSRWLockExclusive(&si->lock);
+        spurs_lane_trace(slot->spu_num, SPURS_LANE_RUN_BEGIN, slot->wid, 0);
 #if PS3_SPURS_SCHEDULER_OBSERVATION
         spurs_trace_flush(&self_trace, &self_trace_count);
         ps3_spurs_scheduler_worker_begin(&slot->trace);
         int trace_result=
-        spurs_lane_trace(slot->spu_num, SPURS_LANE_RUN_BEGIN, slot->wid, 0);
 #endif
         spu_run_policy_module(slot->fn, slot->image_id, slot->pm, slot->pm_size,
                               slot->data, slot->wid, slot->ea, slot->spu_num);
