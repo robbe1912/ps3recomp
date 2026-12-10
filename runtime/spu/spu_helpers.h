@@ -659,7 +659,7 @@ static inline uint32_t spu__fm_lane(uint32_t x, uint32_t y) {
 }
 /* (+-a*b) + (+-c), the product exact and unbounded (fma page), one truncation. */
 static inline uint32_t spu__fma_lane(uint32_t x, uint32_t y, uint32_t z, uint32_t negp, uint32_t negc) {
-    uint32_t mx, my, mz; int ex, ey, ez;
+    uint32_t mx = 0, my = 0, mz = 0; int ex = 0, ey = 0, ez = 0;
     const int np = spu__sf_split(x, &mx, &ex) & spu__sf_split(y, &my, &ey);
     const int nz = spu__sf_split(z, &mz, &ez);
     const uint32_t sp = ((x ^ y) & 0x80000000u) ^ negp, sz = (z & 0x80000000u) ^ negc;
@@ -930,7 +930,14 @@ SPU__NV_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__nv_fma(a, b, 
 SPU__NV_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__nv_fma(a, b, c, 0, 0x80000000u); }  /* a*b - c */
 SPU__NV_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__nv_fma(a, b, c, 0x80000000u, 0); }  /* c - a*b */
 #else
-#if SPU_SF_FAST
+#if SPU_SF_HOST_FLOAT
+static inline u128 spu_fa(u128 a, u128 b) { u128 r; spu_sf_host_fa(r._u32, a._u32, b._u32); return r; }
+static inline u128 spu_fs(u128 a, u128 b) { u128 r; spu_sf_host_fs(r._u32, a._u32, b._u32); return r; }
+static inline u128 spu_fm(u128 a, u128 b) { u128 r; spu_sf_host_fm(r._u32, a._u32, b._u32); return r; }
+static inline u128 spu_fma(u128 a, u128 b, u128 c)  { u128 r; spu_sf_host_fma(r._u32, a._u32, b._u32, c._u32); return r; }
+static inline u128 spu_fms(u128 a, u128 b, u128 c)  { u128 r; spu_sf_host_fms(r._u32, a._u32, b._u32, c._u32); return r; }
+static inline u128 spu_fnms(u128 a, u128 b, u128 c) { u128 r; spu_sf_host_fnms(r._u32, a._u32, b._u32, c._u32); return r; }
+#elif SPU_SF_FAST
 static inline __m128i spu__sf_ld(u128 a) { __m128i v; memcpy(&v, &a, 16); return v; }
 static inline u128 spu__sf_st(__m128i v) { u128 r; memcpy(&r, &v, 16); return r; }
 /* Cold per-lane fixup when spu_sf_fast_binary returns -bad: valid lanes are
