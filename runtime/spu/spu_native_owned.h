@@ -184,6 +184,18 @@ static inline int spu_native_owned_run_ok(const spu_context* ctx, uint32_t pc) {
      * is read here without the call. */
     return (admission & SPU_ADM_SVC) && g_spu_svc_scope.ctx == ctx && spu_pm_svc_can_run(ctx,pc);
 }
+/* 1 when a call of spu_native_owned_run_ok has an effect that the resolver of a
+ * hop does not make again. The drain loop asks this for a hop that names the
+ * resolver: the resolver runs the admission of a policy context again
+ * (spu_native_owned_miss), so the result of the call decides nothing on that
+ * hop. The effects are: the probe of the job dump, the stop list before the
+ * admission word holds the switches, and the call of the policy service in a
+ * service scope of this context. */
+static inline int spu_owned_gate_effects(const spu_context* ctx) {
+    const unsigned admission = spu_admission();
+    return (admission & (SPU_ADM_UNRESOLVED | SPU_ADM_PROBE)) != 0 ||
+           ((admission & SPU_ADM_SVC) && g_spu_svc_scope.ctx == ctx);
+}
 static inline int spu_native_owned_can_run(const spu_context* ctx, uint32_t pc) {
     return spu_native_owned_policy(ctx) && spu_native_owned_run_ok(ctx, pc);
 }

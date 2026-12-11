@@ -534,7 +534,13 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
             }
             void (*fn)(spu_context*) = g_spu_trampoline_fn;
             g_spu_trampoline_fn = 0;
-            if (owned && !spu_native_owned_run_ok(ctx,ctx->pc))
+            /* A hop that names the resolver: the resolver runs the admission of a
+             * policy context again (spu_native_owned_miss) before it looks up the
+             * target, so the gate decides nothing on this hop. The gate stays when its
+             * call has an effect (spu_owned_gate_effects). */
+            if (owned && fn == spu_indirect_branch && !spu_owned_gate_effects(ctx)) {
+                /* The resolver makes the admission. */
+            } else if (owned && !spu_native_owned_run_ok(ctx,ctx->pc))
                 fn=spu_indirect_branch;
             PS3_SPU_DISPATCH_BASE(fn);
             ctx->drain_ret_pc = (return_pc & SPU_LS_MASK) ? (return_pc & SPU_LS_MASK) : SPU_LS_SIZE;   /* re-set: a nested drain changed it */
