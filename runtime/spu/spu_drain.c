@@ -446,20 +446,18 @@ static inline uint32_t spu_depth_limit(void)
     return __builtin_expect(s_depth_max_init, 1) ? s_depth_max : spu_depth_limit_init();
 }
 
-void spu_depth_guard(spu_context* ctx)
+/* Ring of recent drain sites. When the depth trips, the useful question is
+ * not "where are we" but "what cycle got us here" -- one pc names a point,
+ * a ring names the loop. */
+enum { SPU_DEPTH_RING = 24 };
+static SPU_THREAD_LOCAL uint32_t s_depth_ring[SPU_DEPTH_RING];
+static SPU_THREAD_LOCAL uint32_t s_depth_n;
+
+/* The report of a tripped depth guard, then the halt. The report prints one
+ * time in the process. It is a separate function: the guard keeps a small
+ * stack frame, and the report has a frame of its own. */
+static __attribute__((noinline, cold)) void spu_depth_trip(spu_context* ctx)
 {
-    uint32_t s_max = spu_depth_limit();
-
-    /* Ring of recent drain sites. When the depth trips, the useful question is
-     * not "where are we" but "what cycle got us here" -- one pc names a point,
-     * a ring names the loop. */
-    enum { RING = 24 };
-    static SPU_THREAD_LOCAL uint32_t s_ring[RING];
-    static SPU_THREAD_LOCAL uint32_t s_n;
-    s_ring[s_n % RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
-    s_n++;
-
-    if (ctx->host_depth < s_max) return;
     static atomic_flag s_reported = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set_explicit(&s_reported, memory_order_relaxed)) {
         fprintf(stderr, "[spu-depth] img=%d pc=0x%05X lr=0x%05X host_depth=%u"
@@ -467,13 +465,22 @@ void spu_depth_guard(spu_context* ctx)
                 ctx->image_id, (uint32_t)ctx->pc & SPU_LS_MASK,
                 ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->host_depth);
         fprintf(stderr, "[spu-depth] recent drain sites (oldest first):");
-        uint32_t start = (s_n > RING) ? (s_n - RING) : 0;
-        for (uint32_t k = start; k < s_n; k++)
-            fprintf(stderr, " %05X", s_ring[k % RING]);
+        uint32_t start = (s_depth_n > SPU_DEPTH_RING) ? (s_depth_n - SPU_DEPTH_RING) : 0;
+        for (uint32_t k = start; k < s_depth_n; k++)
+            fprintf(stderr, " %05X", s_depth_ring[k % SPU_DEPTH_RING]);
         fprintf(stderr, "\n");
         fflush(stderr);
     }
     { extern void spu_halt(spu_context*); spu_halt(ctx); }
+}
+
+void spu_depth_guard(spu_context* ctx)
+{
+    s_depth_ring[s_depth_n % SPU_DEPTH_RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
+    s_depth_n++;
+
+    if (ctx->host_depth < spu_depth_limit()) return;
+    spu_depth_trip(ctx);
 }
 
 /* See spu_context.h. Env-gated: SPU_TAILRET=1. */
