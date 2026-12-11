@@ -247,6 +247,7 @@ static inline int spu_sf_fast_fused(uint32_t *out,const uint32_t *a,const uint32
                                     const uint32_t *c,uint32_t negate_product,uint32_t negate_c) {
     (void)out;(void)a;(void)b;(void)c;(void)negate_product;(void)negate_c;return 0;
 }
+static inline int spu_sf_csr_is_spu(uint32_t csr) { (void)csr; return 0; }
 static inline int spu_sf_in_held_spu_mode(void) { return 0; }
 static inline int spu_sf_simd_binary(uint32_t *out,const uint32_t *a,
                                      const uint32_t *b,int operation) {
