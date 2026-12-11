@@ -510,8 +510,8 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
      * after the handler's first host function returns -- the handler keeps
      * running as trampolines of this loop -- until its iret fires or the
      * loop exits, whichever first. */
+    /* The three fields are written when an interrupt links the frame. */
     spu_irq_frame f;
-    f.prev = 0; f.depth = 0; f.image_id = 0;
 #define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = 0; } while (0)
     for (;;) {
         while (g_spu_trampoline_fn) {
@@ -607,8 +607,17 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc) {
             spu_pm_svc_drain_done(ctx, return_pc);
         return;
     }
+    /* The body runs in the SIMD scope of the thread. A scope that is held at
+     * the entry makes the enter and the leave an identity: the enter stores
+     * the same scope value, and the MXCSR is already in SPU mode. The leave
+     * is skipped then. The token holds the scope in its high word and the
+     * MXCSR of the entry in its low word. When the MXCSR is not in SPU mode
+     * at the entry, the enter sets the mode and the leave gives the mode of
+     * the caller back: the leave runs then. The sticky exception flags that
+     * the body sets stay set, as they stay set on the fast return. */
     uint64_t saved=spu_sf_simd_enter();
     spu_drain_call_scoped_body(ctx,return_pc);
-    spu_sf_simd_leave(saved);
+    if (!(saved >> 32) || !spu_sf_csr_is_spu((uint32_t)saved))
+        spu_sf_simd_leave(saved);
     if (g_spu_pm_svc_on) spu_pm_svc_drain_done(ctx,return_pc);
 }
