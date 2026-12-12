@@ -7439,7 +7439,7 @@ void rsx_d3d12_backend_shutdown(void)
 {
     if (!s_d3d.initialized) return;
     cpu_surface_shutdown();
-    if (s_d3d.cmd_queue && s_d3d.fence && s_d3d.fence_event) (void)wait_for_gpu();
+    if (s_d3d.cmd_queue && s_d3d.fence && s_d3d.fence_event) wait_for_gpu_required();
 
     address_retire();
     texture_retention_begin_batch();
