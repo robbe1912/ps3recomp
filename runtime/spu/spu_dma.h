@@ -196,6 +196,7 @@ static inline int mfc_is_fence(uint32_t cmd)
 static inline int mfc_do_transfer_mode(spu_context* spu, uint32_t lsa, uint64_t ea,
                                       uint32_t size, uint32_t cmd, int allow_merge)
 {
+    const uint32_t ea_hi = (uint32_t)(ea >> 32);
     /* Upper16 command-channel bits carry replacement/transfer class IDs. */
     if ((cmd & 0xFFFFu) == MFC_SDCRZ_CMD) {
         /* CBEA 1.02 section 7.7.3: SDCRZ writes zeros in EA space, without an
@@ -228,6 +229,18 @@ static inline int mfc_do_transfer_mode(spu_context* spu, uint32_t lsa, uint64_t 
         for (uint32_t offset = 0; offset < size; offset += 128u)
             spu_coh_notify_write_except((uint32_t)ea + offset, spu);
         spu_lockline_unlock();
+        return 0;
+    }
+    /* #468: consume an image-200 policy GET with the M49 FF-composite EA.
+     * Success lets the list walker process later elements and stall flags. */
+    if (__builtin_expect(spu->policy_mode && spu->image_id == 200 &&
+                         ea_hi == 0xFFFFFFFFu && mfc_is_get(cmd), 0)) {
+        static int _n = 0;
+        if (_n++ < 8)
+            fprintf(stderr, "[mfc] FF-composite table GET consumed: pc=0x%05X"
+                            " lsa=0x%05X ea=0x%08X%08X size=%u\n",
+                    (uint32_t)spu->pc & SPU_LS_MASK, lsa,
+                    ea_hi, (uint32_t)ea, size);
         return 0;
     }
     /* SPU_DMA_WATCH=<hex>: report any transfer whose destination RANGE covers
