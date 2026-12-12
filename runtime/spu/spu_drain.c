@@ -446,20 +446,18 @@ static inline uint32_t spu_depth_limit(void)
     return __builtin_expect(s_depth_max_init, 1) ? s_depth_max : spu_depth_limit_init();
 }
 
-void spu_depth_guard(spu_context* ctx)
+/* Ring of recent drain sites. When the depth trips, the useful question is
+ * not "where are we" but "what cycle got us here" -- one pc names a point,
+ * a ring names the loop. */
+enum { SPU_DEPTH_RING = 24 };
+static SPU_THREAD_LOCAL uint32_t s_depth_ring[SPU_DEPTH_RING];
+static SPU_THREAD_LOCAL uint32_t s_depth_n;
+
+/* The report of a tripped depth guard, then the halt. The report prints one
+ * time in the process. It is a separate function: the guard keeps a small
+ * stack frame, and the report has a frame of its own. */
+static __attribute__((noinline, cold)) void spu_depth_trip(spu_context* ctx)
 {
-    uint32_t s_max = spu_depth_limit();
-
-    /* Ring of recent drain sites. When the depth trips, the useful question is
-     * not "where are we" but "what cycle got us here" -- one pc names a point,
-     * a ring names the loop. */
-    enum { RING = 24 };
-    static SPU_THREAD_LOCAL uint32_t s_ring[RING];
-    static SPU_THREAD_LOCAL uint32_t s_n;
-    s_ring[s_n % RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
-    s_n++;
-
-    if (ctx->host_depth < s_max) return;
     static atomic_flag s_reported = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set_explicit(&s_reported, memory_order_relaxed)) {
         fprintf(stderr, "[spu-depth] img=%d pc=0x%05X lr=0x%05X host_depth=%u"
@@ -467,13 +465,22 @@ void spu_depth_guard(spu_context* ctx)
                 ctx->image_id, (uint32_t)ctx->pc & SPU_LS_MASK,
                 ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->host_depth);
         fprintf(stderr, "[spu-depth] recent drain sites (oldest first):");
-        uint32_t start = (s_n > RING) ? (s_n - RING) : 0;
-        for (uint32_t k = start; k < s_n; k++)
-            fprintf(stderr, " %05X", s_ring[k % RING]);
+        uint32_t start = (s_depth_n > SPU_DEPTH_RING) ? (s_depth_n - SPU_DEPTH_RING) : 0;
+        for (uint32_t k = start; k < s_depth_n; k++)
+            fprintf(stderr, " %05X", s_depth_ring[k % SPU_DEPTH_RING]);
         fprintf(stderr, "\n");
         fflush(stderr);
     }
     { extern void spu_halt(spu_context*); spu_halt(ctx); }
+}
+
+void spu_depth_guard(spu_context* ctx)
+{
+    s_depth_ring[s_depth_n % SPU_DEPTH_RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
+    s_depth_n++;
+
+    if (ctx->host_depth < spu_depth_limit()) return;
+    spu_depth_trip(ctx);
 }
 
 /* See spu_context.h. Env-gated: SPU_TAILRET=1. */
@@ -510,8 +517,8 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
      * after the handler's first host function returns -- the handler keeps
      * running as trampolines of this loop -- until its iret fires or the
      * loop exits, whichever first. */
+    /* The three fields are written when an interrupt links the frame. */
     spu_irq_frame f;
-    f.prev = 0; f.depth = 0; f.image_id = 0;
 #define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = 0; } while (0)
     for (;;) {
         while (g_spu_trampoline_fn) {
@@ -527,7 +534,13 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
             }
             void (*fn)(spu_context*) = g_spu_trampoline_fn;
             g_spu_trampoline_fn = 0;
-            if (owned && !spu_native_owned_run_ok(ctx,ctx->pc))
+            /* A hop that names the resolver: the resolver runs the admission of a
+             * policy context again (spu_native_owned_miss) before it looks up the
+             * target, so the gate decides nothing on this hop. The gate stays when its
+             * call has an effect (spu_owned_gate_effects). */
+            if (owned && fn == spu_indirect_branch && !spu_owned_gate_effects(ctx)) {
+                /* The resolver makes the admission. */
+            } else if (owned && !spu_native_owned_run_ok(ctx,ctx->pc))
                 fn=spu_indirect_branch;
             PS3_SPU_DISPATCH_BASE(fn);
             ctx->drain_ret_pc = (return_pc & SPU_LS_MASK) ? (return_pc & SPU_LS_MASK) : SPU_LS_SIZE;   /* re-set: a nested drain changed it */
@@ -607,8 +620,17 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc) {
             spu_pm_svc_drain_done(ctx, return_pc);
         return;
     }
+    /* The body runs in the SIMD scope of the thread. A scope that is held at
+     * the entry makes the enter and the leave an identity: the enter stores
+     * the same scope value, and the MXCSR is already in SPU mode. The leave
+     * is skipped then. The token holds the scope in its high word and the
+     * MXCSR of the entry in its low word. When the MXCSR is not in SPU mode
+     * at the entry, the enter sets the mode and the leave gives the mode of
+     * the caller back: the leave runs then. The sticky exception flags that
+     * the body sets stay set, as they stay set on the fast return. */
     uint64_t saved=spu_sf_simd_enter();
     spu_drain_call_scoped_body(ctx,return_pc);
-    spu_sf_simd_leave(saved);
+    if (!(saved >> 32) || !spu_sf_csr_is_spu((uint32_t)saved))
+        spu_sf_simd_leave(saved);
     if (g_spu_pm_svc_on) spu_pm_svc_drain_done(ctx,return_pc);
 }

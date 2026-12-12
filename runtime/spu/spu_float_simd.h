@@ -26,6 +26,12 @@ int spu_sf_simd_fused(uint32_t *out,const uint32_t *a,const uint32_t *b,
 #if defined(__SSE2__) || defined(_M_X64)
 #define SPU_SF_X86_SIMD 1
 #include <emmintrin.h>
+/* MXCSR control bits of SPU mode: RC=11 (truncate), FTZ, DAZ and all six
+ * exception masks. The low six bits are sticky status flags. */
+#define SPU_SF_CSR_SPU 0xffc0u
+static inline int spu_sf_csr_is_spu(uint32_t csr) {
+    return (csr & SPU_SF_CSR_SPU)==SPU_SF_CSR_SPU;
+}
 /* Change rounding only around the optimized arithmetic itself. Other SPU
  * helpers and host services keep their existing FP environment. */
 static inline uint32_t spu_sf_simd_round_begin(void) {
@@ -241,6 +247,7 @@ static inline int spu_sf_fast_fused(uint32_t *out,const uint32_t *a,const uint32
                                     const uint32_t *c,uint32_t negate_product,uint32_t negate_c) {
     (void)out;(void)a;(void)b;(void)c;(void)negate_product;(void)negate_c;return 0;
 }
+static inline int spu_sf_csr_is_spu(uint32_t csr) { (void)csr; return 0; }
 static inline int spu_sf_in_held_spu_mode(void) { return 0; }
 static inline int spu_sf_simd_binary(uint32_t *out,const uint32_t *a,
                                      const uint32_t *b,int operation) {
