@@ -3,23 +3,39 @@
 #include <stdint.h>
 static int fail_allocation;
 static void* registry_malloc(size_t n) { return fail_allocation ? NULL : malloc(n); }
+static void* registry_calloc(size_t n, size_t sz)
+{
+    return fail_allocation ? NULL : calloc(n, sz);
+}
 #define malloc registry_malloc
+#define calloc registry_calloc
 #include "../spu_channels.c"
 #include "../spu_coherency.c"
 #undef malloc
+#undef calloc
 uint8_t* vm_base;
 uint32_t ppu_vm_size;
 int main(int argc, char** argv)
 {
     spu_context* ctx = calloc(1, sizeof(*ctx));
     if (!ctx || argc != 2) return 2;
-    fail_allocation = 1;
-    if (!strcmp(argv[1], "mfc")) (void)mfc_for(ctx);
-    else {
-        spu_lockline_lock();
-        spu_coh_reserve(ctx, 0x10000);
-        spu_lockline_unlock();
+    if (!strcmp(argv[1], "mfc")) {
+        /* The compact registry holds SPU_MAX_CONTEXTS inline owner slots and
+         * claims them without allocating. Fill them so the next claim must
+         * allocate a private engine, then make that allocation fail. */
+        for (int i = 0; i < SPU_MAX_CONTEXTS; ++i) {
+            spu_context* fill = calloc(1, sizeof(*fill));
+            if (!fill) return 2;
+            (void)mfc_for(fill);
+        }
+        fail_allocation = 1;
+        (void)mfc_for(ctx);
+        return 0; /* surviving allocation failure would fabricate working state */
     }
+    fail_allocation = 1;
+    spu_lockline_lock();
+    spu_coh_reserve(ctx, 0x10000);
+    spu_lockline_unlock();
     return 0; /* surviving allocation failure would fabricate working state */
 }
 void ppu_resv_break_store(uint64_t ea)                 { (void)ea; }
