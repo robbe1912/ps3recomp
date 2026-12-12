@@ -7361,6 +7361,40 @@ static rsx_backend s_d3d12_backend = {0};
  * Public API
  * -----------------------------------------------------------------------*/
 
+static void release_d3d12_core_resources(void)
+{
+    if (s_d3d.vertex_buffer) {
+        if (s_d3d.vb_mapped) {
+            s_d3d.vertex_buffer->lpVtbl->Unmap(s_d3d.vertex_buffer, 0, NULL);
+            s_d3d.vb_mapped = NULL;
+        }
+        s_d3d.vertex_buffer->lpVtbl->Release(s_d3d.vertex_buffer);
+        s_d3d.vertex_buffer = NULL;
+    }
+    if (s_d3d.pipeline_state)        { s_d3d.pipeline_state->lpVtbl->Release(s_d3d.pipeline_state); s_d3d.pipeline_state = NULL; }
+    if (s_d3d.pipeline_state_lines)  { s_d3d.pipeline_state_lines->lpVtbl->Release(s_d3d.pipeline_state_lines); s_d3d.pipeline_state_lines = NULL; }
+    if (s_d3d.pipeline_state_points) { s_d3d.pipeline_state_points->lpVtbl->Release(s_d3d.pipeline_state_points); s_d3d.pipeline_state_points = NULL; }
+    if (s_d3d.pipeline_state_vp)     { s_d3d.pipeline_state_vp->lpVtbl->Release(s_d3d.pipeline_state_vp); s_d3d.pipeline_state_vp = NULL; }
+    if (s_d3d.pipeline_state_vp_color) { s_d3d.pipeline_state_vp_color->lpVtbl->Release(s_d3d.pipeline_state_vp_color); s_d3d.pipeline_state_vp_color = NULL; }
+    if (s_d3d.pipeline_state_vp_no_depth) { s_d3d.pipeline_state_vp_no_depth->lpVtbl->Release(s_d3d.pipeline_state_vp_no_depth); s_d3d.pipeline_state_vp_no_depth = NULL; }
+    if (s_d3d.pipeline_state_vp_color_no_depth) { s_d3d.pipeline_state_vp_color_no_depth->lpVtbl->Release(s_d3d.pipeline_state_vp_color_no_depth); s_d3d.pipeline_state_vp_color_no_depth = NULL; }
+    if (s_d3d.depth_buffer) { s_d3d.depth_buffer->lpVtbl->Release(s_d3d.depth_buffer); s_d3d.depth_buffer = NULL; }
+    if (s_d3d.dsv_heap)     { s_d3d.dsv_heap->lpVtbl->Release(s_d3d.dsv_heap); s_d3d.dsv_heap = NULL; }
+    if (s_d3d.root_signature) { s_d3d.root_signature->lpVtbl->Release(s_d3d.root_signature); s_d3d.root_signature = NULL; }
+    if (s_d3d.fence) { s_d3d.fence->lpVtbl->Release(s_d3d.fence); s_d3d.fence = NULL; }
+    if (s_d3d.fence_event) { CloseHandle(s_d3d.fence_event); s_d3d.fence_event = NULL; }
+    if (s_d3d.cmd_list) { s_d3d.cmd_list->lpVtbl->Release(s_d3d.cmd_list); s_d3d.cmd_list = NULL; }
+    for (u32 i = 0; i < FRAME_COUNT; i++) {
+        if (s_d3d.cmd_allocators[i]) { s_d3d.cmd_allocators[i]->lpVtbl->Release(s_d3d.cmd_allocators[i]); s_d3d.cmd_allocators[i] = NULL; }
+        if (s_d3d.render_targets[i]) { s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]); s_d3d.render_targets[i] = NULL; }
+    }
+    if (s_d3d.rtv_heap) { s_d3d.rtv_heap->lpVtbl->Release(s_d3d.rtv_heap); s_d3d.rtv_heap = NULL; }
+    if (s_d3d.swap_chain) { s_d3d.swap_chain->lpVtbl->Release(s_d3d.swap_chain); s_d3d.swap_chain = NULL; }
+    if (s_d3d.cmd_queue) { s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue); s_d3d.cmd_queue = NULL; }
+    if (s_d3d.device) { s_d3d.device->lpVtbl->Release(s_d3d.device); s_d3d.device = NULL; }
+    if (s_d3d.hwnd) { DestroyWindow(s_d3d.hwnd); s_d3d.hwnd = NULL; }
+}
+
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
     memset(&s_d3d, 0, sizeof(s_d3d));
@@ -7404,6 +7438,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     /* Initialize D3D12 */
     if (init_d3d12(width, height) != 0) {
         printf("[D3D12] ERROR: D3D12 initialization failed\n");
+        release_d3d12_core_resources();
         return -1;
     }
 
@@ -7465,33 +7500,7 @@ void rsx_d3d12_backend_shutdown(void)
     free(s_d3d.vp_tex);s_d3d.vp_tex=NULL;s_d3d.vp_tex_capacity=0;
 
     /* Release D3D12 resources */
-    if (s_d3d.vertex_buffer) {
-        s_d3d.vertex_buffer->lpVtbl->Unmap(s_d3d.vertex_buffer, 0, NULL);
-        s_d3d.vertex_buffer->lpVtbl->Release(s_d3d.vertex_buffer);
-    }
-    if (s_d3d.pipeline_state)        s_d3d.pipeline_state->lpVtbl->Release(s_d3d.pipeline_state);
-    if (s_d3d.pipeline_state_lines)  s_d3d.pipeline_state_lines->lpVtbl->Release(s_d3d.pipeline_state_lines);
-    if (s_d3d.pipeline_state_points) s_d3d.pipeline_state_points->lpVtbl->Release(s_d3d.pipeline_state_points);
-    if (s_d3d.pipeline_state_vp) s_d3d.pipeline_state_vp->lpVtbl->Release(s_d3d.pipeline_state_vp);
-    if (s_d3d.pipeline_state_vp_color) s_d3d.pipeline_state_vp_color->lpVtbl->Release(s_d3d.pipeline_state_vp_color);
-    if (s_d3d.pipeline_state_vp_no_depth) s_d3d.pipeline_state_vp_no_depth->lpVtbl->Release(s_d3d.pipeline_state_vp_no_depth);
-    if (s_d3d.pipeline_state_vp_color_no_depth) s_d3d.pipeline_state_vp_color_no_depth->lpVtbl->Release(s_d3d.pipeline_state_vp_color_no_depth);
-    if (s_d3d.depth_buffer) s_d3d.depth_buffer->lpVtbl->Release(s_d3d.depth_buffer);
-    if (s_d3d.dsv_heap)     s_d3d.dsv_heap->lpVtbl->Release(s_d3d.dsv_heap);
-    if (s_d3d.root_signature) s_d3d.root_signature->lpVtbl->Release(s_d3d.root_signature);
-    if (s_d3d.fence) s_d3d.fence->lpVtbl->Release(s_d3d.fence);
-    if (s_d3d.fence_event) CloseHandle(s_d3d.fence_event);
-    if (s_d3d.cmd_list) s_d3d.cmd_list->lpVtbl->Release(s_d3d.cmd_list);
-    for (u32 i = 0; i < FRAME_COUNT; i++) {
-        if (s_d3d.cmd_allocators[i]) s_d3d.cmd_allocators[i]->lpVtbl->Release(s_d3d.cmd_allocators[i]);
-        if (s_d3d.render_targets[i]) s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]);
-    }
-    if (s_d3d.rtv_heap) s_d3d.rtv_heap->lpVtbl->Release(s_d3d.rtv_heap);
-    if (s_d3d.swap_chain) s_d3d.swap_chain->lpVtbl->Release(s_d3d.swap_chain);
-    if (s_d3d.cmd_queue) s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue);
-    if (s_d3d.device) s_d3d.device->lpVtbl->Release(s_d3d.device);
-
-    if (s_d3d.hwnd) DestroyWindow(s_d3d.hwnd);
+    release_d3d12_core_resources();
 
     rsx_set_backend(NULL);
     s_d3d.initialized = 0;
