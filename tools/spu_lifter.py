@@ -44,6 +44,7 @@ Usage:
 """
 
 import argparse
+import bisect
 import json
 import os
 import re
@@ -375,6 +376,106 @@ def merge_chunk_groups(insns, bounds, max_insns, entry_points=()) -> dict:
     return groups
 
 
+# Instructions after which a chunk never runs into the next one. Lifted code
+# chains into the next chunk only after anything else (SPULifter.lift_function).
+_TERMINATORS = {"br", "bra", "bi", "iret", "stop", "stopd"}
+
+
+def falls_through(last_insn, end, func_starts) -> bool:
+    """lift_function ends a chunk with a tail call to the chunk at `end` when
+    its last instruction does not end the basic block and a chunk starts there.
+    A `stop` that holds an LV2 syscall code resumes at the next instruction."""
+    return (last_insn is not None
+            and (last_insn.mnemonic not in _TERMINATORS
+                 or (last_insn.mnemonic == "stop"
+                     and (last_insn.raw & 0x3FFF) in LV2_RESUMING_STOPS))
+            and end in func_starts)
+
+
+def chunk_transfers(insns, bounds, func_starts, keep=()) -> set:
+    """Direct transfers that leave a chunk for a LATER chunk, as a set of
+    (chunk start, target chunk start). These are the transfers that
+    --local-branches can turn into gotos.
+
+    Only a transfer to a later chunk qualifies. Every guest loop therefore
+    keeps a backward or indirect transfer, and with it the drain-loop hop:
+    the interrupt check, the step count and the stack-reset check run at
+    least once per iteration, as before.
+
+    `keep` holds guest PCs that the host must see at a hop (stack-reset
+    entries registered with spu_register_stack_reset_entry)."""
+    keep = set(keep)
+    ends = dict(bounds)
+    starts = sorted(ends)
+    chunks = {s: [] for s in ends}
+    for insn in insns:
+        i = bisect.bisect_right(starts, insn.addr) - 1
+        if i >= 0 and insn.addr < ends[starts[i]]:
+            chunks[starts[i]].append(insn)
+    later = set()
+    for s, e in bounds:
+        body = chunks[s]
+        for insn in body:
+            mn = insn.mnemonic
+            # A brsl to the next instruction is a PC getter, not a call.
+            pc_getter = (mn in ("brsl", "brasl")
+                         and SPULifter._branch_target(insn) == insn.addr + 4)
+            if mn not in ("br", "bra") and mn not in _COND_BR and not pc_getter:
+                continue
+            tgt = SPULifter._branch_target(insn)
+            if tgt is not None and s < tgt and tgt not in keep and tgt in chunks:
+                later.add((s, tgt))
+        # lift_function adds a tail call to the chunk at `e` when the chunk
+        # runs into it.
+        if e not in keep and falls_through(body[-1] if body else None, e, chunks):
+            later.add((s, e))
+    return later
+
+
+def plan_local_regions(bounds, later, max_insns) -> dict:
+    """Group chunks into regions for --local-branches.
+
+    A region holds the two ends of the transfers in `later`: chunks joined
+    by a forward transfer go into one region, and two regions are merged
+    while the result holds at most `max_insns` guest instructions. A chunk
+    that is neither a source nor a target of a transfer stays one C function.
+    Returns {lowest chunk start: [chunk starts in address order]} for the
+    regions that hold two or more chunks."""
+    counts = {s: (e - s) // 4 for s, e in bounds}
+    neighbours: dict[int, list[int]] = {}
+    for s, t in later:
+        neighbours.setdefault(s, []).append(t)
+        neighbours.setdefault(t, []).append(s)
+    region_of: dict[int, int] = {}
+    sizes: list[int] = []
+    members: list[list[int]] = []
+    for s, _ in bounds:
+        if s not in neighbours:
+            continue
+        # Join every region around `s` that fits together with `s`.
+        joined, size = [], counts[s]
+        for r in sorted({region_of[n] for n in neighbours[s] if n in region_of}):
+            if size + sizes[r] <= max_insns:
+                joined.append(r)
+                size += sizes[r]
+        if joined:
+            r = joined[0]
+            for other in joined[1:]:
+                for c in members[other]:
+                    region_of[c] = r
+                members[r].extend(members[other])
+                members[other] = []
+        else:
+            r = len(members)
+            members.append([])
+            sizes.append(0)
+        members[r].append(s)
+        sizes[r] = size
+        region_of[s] = r
+    live = [sorted(m) for m in members if len(m) > 1]
+    return {m[0]: m for m in sorted(live)}
+
+
 def compute_link_returns(insns, bounds) -> set:
     """A `bi $rN` / conditional `bi{z,nz,hz,hnz} $rC,$rN` with N != 0 is emitted
     as a generic indirect branch, but Sony's SPU compiler also uses a NON-r0
@@ -529,6 +630,22 @@ class SPULifter:
         # compute_link_returns(). Emitted as `return;` so they compose with the
         # brsl->C-call nesting instead of branching to an unregistered PC.
         self.link_return: set = set()
+        # --local-branches: chunk start -> the LATER chunk starts lifted into
+        # the same C function (see plan_local_regions). A direct transfer to
+        # one of them is a goto. Empty: each chunk is its own C function and a
+        # transfer to another chunk is a drain-loop hop.
+        self.regions: dict[int, list[int]] = {}
+        self.region_members: dict[int, set[int]] = {}
+
+    def plan_regions(self, insns, bounds, max_insns, keep=()) -> int:
+        """--local-branches: lift each region of plan_local_regions as one C
+        function that the chunk functions of the region enter. Returns the
+        number of transfers between chunks that become gotos."""
+        later = chunk_transfers(insns, bounds, self.func_starts, keep)
+        self.regions = plan_local_regions(bounds, later, max_insns)
+        self.region_members = {s: {t for t in members if t > s}
+                               for members in self.regions.values() for s in members}
+        return sum(1 for s, t in later if t in self.region_members.get(s, ()))
 
     # ------------------------------------------------------------------ #
     def lift_function(self, insns: list[SPUInstruction],
@@ -543,6 +660,10 @@ class SPULifter:
             tgt = self._branch_target(insn)
             if tgt is not None and start <= tgt < end:
                 internal.add(tgt)
+        if start in self.region_members:
+            # A chunk of a region starts at a label: the region's entry switch
+            # and the gotos of the other chunks name it.
+            internal.add(start)
 
         last_insn = None
         for insn in insns:
@@ -565,15 +686,14 @@ class SPULifter:
         # conditional branch whose not-taken path continues), execution proceeds
         # into the next sequential function. Emit a tail-call so the chain isn't
         # truncated (this was silently dropping execution mid-job).
-        _TERMINATORS = {"br", "bra", "bi", "iret", "stop", "stopd"}
-        if (last_insn is not None
-                and (last_insn.mnemonic not in _TERMINATORS
-                     or (last_insn.mnemonic == "stop"
-                         and (last_insn.raw & 0x3FFF) in LV2_RESUMING_STOPS))
-                and end in getattr(self, "func_starts", set())):
-            func.body_lines.append(
-                f"    {{ ctx->pc = 0x{end:X}; "
-                f"g_spu_trampoline_fn = {self.prefix}spu_func_{end:08X}; return; }}")
+        if falls_through(last_insn, end, getattr(self, "func_starts", set())):
+            if end in self.region_members.get(start, ()):
+                # The next chunk follows inside the same C function.
+                func.body_lines.append(f"    {{ ctx->pc = 0x{end:X}; }}")
+            else:
+                func.body_lines.append(
+                    f"    {{ ctx->pc = 0x{end:X}; "
+                    f"g_spu_trampoline_fn = {self.prefix}spu_func_{end:08X}; return; }}")
 
         # Infinite no-op self-loop (the SPU `br .` halt idiom): a function whose
         # whole body is nops + an unconditional branch back into itself does
@@ -588,7 +708,8 @@ class SPULifter:
             ltgt = self._branch_target(last)
             if (last.mnemonic in ("br", "bra") and ltgt is not None
                     and start <= ltgt < end):
-                func.body_lines = [
+                func.body_lines = [f"loc_{start:08X}:"] if start in self.region_members else []
+                func.body_lines += [
                     "    /* infinite no-op self-loop (SPU halt idiom) -> abort */",
                     "    spu_halt(ctx); return;",
                 ]
@@ -931,6 +1052,11 @@ class SPULifter:
                         f'spu_unsupported(0x{insn.addr:X}, "{mn}");')
             if func.start_addr <= tgt < func.end_addr:
                 return f"if ({cond}) goto loc_{tgt:08X};"
+            if tgt in self.region_members.get(func.start_addr, ()):
+                # --local-branches: the target chunk follows in the same C
+                # function. ctx->pc keeps the chunk start, as the hop did.
+                return (f"if ({cond}) {{ ctx->pc = 0x{tgt:X}; "
+                        f"goto loc_{tgt:08X}; }}")
             self.branch_targets.add(tgt)
             # Cross-function conditional branch = conditional tail: hand the
             # target to the trampoline and unwind (enclosing SPU_DRAIN re-enters).
@@ -1044,6 +1170,9 @@ class SPULifter:
             return "/* TODO spu: unresolved branch */;"
         if func.start_addr <= tgt < func.end_addr:
             return f"goto loc_{tgt:08X};"
+        if tgt in self.region_members.get(func.start_addr, ()):
+            # --local-branches: the target chunk follows in the same C function.
+            return f"{{ ctx->pc = 0x{tgt:X}; goto loc_{tgt:08X}; }}"
         self.branch_targets.add(tgt)
         # Cross-function unconditional tail: hand the target to the trampoline
         # and unwind so the enclosing SPU_DRAIN re-enters (no host-stack growth).
@@ -1071,7 +1200,16 @@ class SPULifter:
     def emit_source(self,header_name: str) -> str:
         lines = [SOURCE_PREAMBLE.format(header_name=header_name), ""]
         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
+        by_start = {c.start_addr: c for c in self.functions}
+        written: set[int] = set()     # chunks already written inside their region
         for f in self.functions:
+            if f.start_addr in written:
+                continue
+            members = self.regions.get(f.start_addr)
+            if members:
+                self._emit_region(lines, weak, [by_start[s] for s in members])
+                written.update(members)
+                continue
             lines.append(f"void {weak}{f.name}(spu_context* ctx) {{")
             for b in f.body_lines:
                 lines.append(b if b.endswith(":") else f"    {b}")
@@ -1111,6 +1249,30 @@ class SPULifter:
         lines.append("}")
         lines.append("")
         return "\n".join(lines)
+
+
+    def _emit_region(self, lines, weak: str, chunks: list[LiftedFunction]) -> None:
+        """--local-branches: the chunks of one region as one C function, then
+        the chunk functions that enter it at their chunk."""
+        region = f"{self.prefix}spu_region_{chunks[0].start_addr:08X}"
+        count = sum((c.end_addr - c.start_addr) // 4 for c in chunks)
+        lines.append(f"/* --local-branches region: {len(chunks)} chunk(s), "
+                     f"{count} guest instructions */")
+        lines.append(f"static void {region}(spu_context* ctx, unsigned entry) {{")
+        lines.append("    switch (entry) {")
+        for k, c in enumerate(chunks):
+            lines.append(f"    case {k}: goto loc_{c.start_addr:08X};")
+        lines.append("    }")
+        for c in chunks:
+            for b in c.body_lines:
+                lines.append(b if b.endswith(":") else f"    {b}")
+        lines.append("}")
+        lines.append("")
+        for k, c in enumerate(chunks):
+            lines.append(f"void {weak}{c.name}(spu_context* ctx) {{")
+            lines.append(f"    {region}(ctx, {k});")
+            lines.append("}")
+            lines.append("")
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -1178,7 +1340,21 @@ def main() -> None:
                         "registered on its own for indirect entry, so this only "
                         "changes speed, not which code can be reached.")
     p.add_argument("--max-group-insns", type=int, default=4000,
-                   help="Cap on instructions per merged group (keeps clang fast).")
+                   help="Cap on guest instructions per merged group or "
+                        "--local-branches region (keeps clang fast).")
+    p.add_argument("--local-branches", action="store_true",
+                   help="Lift the chunks that a direct forward transfer joins "
+                        "into shared C functions: such a transfer is a goto, "
+                        "not a return to the drain loop. The statement "
+                        "of each guest instruction does not change, and every "
+                        "chunk keeps its entry function. Backward and indirect "
+                        "transfers stay drain hops, so each guest loop keeps its "
+                        "hop: interrupt check, step count, stack-reset check.")
+    p.add_argument("--keep-hops", default="",
+                   help="Comma-separated guest PCs that a direct branch must "
+                        "still reach through the drain loop with "
+                        "--local-branches: the stack-reset entries of the image "
+                        "(spu_register_stack_reset_entry).")
     p.add_argument("--force-indirect", default="",
                    help="Comma-separated `bi $rN` addresses to emit as GENERIC "
                         "indirect dispatch, overriding the link-register-return "
@@ -1189,6 +1365,8 @@ def main() -> None:
                         "dispatched blocks later -- classified as a return, which "
                         "silently skipped every job-command handler).")
     args = p.parse_args()
+    if args.local_branches and args.merge_chunks:
+        p.error("--local-branches replaces --merge-chunks; give one of them")
 
     if args.auto_functions:
         from find_spu_functions import detect_functions, parse_elf, pick_text
@@ -1323,6 +1501,12 @@ def main() -> None:
               f"(`bi $rN` where rN is a brsl/bisl link reg): "
               f"{', '.join(f'0x{a:X}' for a in sorted(lifter.link_return))}")
     lifter.func_starts = {s for s, e in bounds}  # for fall-through tail-call chaining
+    if args.local_branches:
+        keep = {int(x, 0) for x in args.keep_hops.split(",") if x.strip()}
+        local = lifter.plan_regions(insns, bounds, args.max_group_insns, keep)
+        print(f"  {len(lifter.regions)} local-branch region(s), {local} direct "
+              f"transfer(s) between chunks lifted as gotos "
+              f"(--local-branches, max {args.max_group_insns} insns)")
     groups = {}
     if args.merge_chunks:
         seeds = {base}
