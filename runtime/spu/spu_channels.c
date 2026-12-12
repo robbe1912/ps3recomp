@@ -23,6 +23,7 @@ void spu_halt(spu_context*); /* Policy trampolines can precede its definition. *
 #include "spu_lockstep.h"
 #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
 #include "ps3emu/spu_host_line_commit.h"
+#include "../../libs/spurs/spurs_lane_trace.h"   /* diagnostic lane trace hook; default off */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2800,6 +2801,12 @@ void spu_indirect_branch(spu_context* ctx)
             /* cellSpursModulePoll: report "no contention — keep running".
              * (The host scheduler admits bounded workers; this service does not preempt.) */
             unsigned n = ++g_spurs_pm_polls;
+            {   /* cellSpursModulePoll of a workload; wklCurrentId is at LS 0x1DC */
+                const uint8_t* kls = ctx->ls + 0x1DC;
+                spurs_lane_trace(ctx->spu_id & 7u, SPURS_LANE_POLL,
+                                 (unsigned)kls[0] << 24 | (unsigned)kls[1] << 16 |
+                                 (unsigned)kls[2] << 8 | kls[3], n);
+            }
             if (spu_lane_trace() && (n <= 4 || (n % 4096) == 0))
                 fprintf(stderr, "[spurs-pm] poll #%u (r3=0x%08X) -> continue\n",
                         n, ctx->gpr[3]._u32[0]);
