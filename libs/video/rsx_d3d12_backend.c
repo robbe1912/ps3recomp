@@ -271,6 +271,7 @@ typedef struct {
     u32  width;
     u32  height;
     int  window_closed;
+    int  headless;
 
     /* D3D12 core */
     ID3D12Device*              device;
@@ -618,6 +619,40 @@ static HWND create_window(u32 width, u32 height, const char* title)
  * D3D12 initialization
  * -----------------------------------------------------------------------*/
 
+/* RSX_HEADLESS: offscreen rendering without a Win32 window or DXGI swap chain.
+ * Unset, empty, or "0" keeps the windowed default; exact "1" selects headless
+ * offscreen mode; any other nonempty value is rejected during initialization. */
+static int rsx_headless_parse(const char* value, int* out_headless)
+{
+    if (!value || !value[0] || strcmp(value, "0") == 0) {
+        *out_headless = 0;
+        return 0;
+    }
+    if (strcmp(value, "1") == 0) {
+        *out_headless = 1;
+        return 0;
+    }
+    return -1;
+}
+
+static int rsx_headless_read_once(int* out_headless)
+{
+    static int s_headless = -2;
+    if (s_headless == -2) {
+        const char* raw = getenv("RSX_HEADLESS");
+        int parsed = 0;
+        if (rsx_headless_parse(raw, &parsed) != 0) {
+            fprintf(stderr, "[D3D12] ERROR: invalid RSX_HEADLESS='%s' (expected 0 or 1)\n", raw);
+            s_headless = -1;
+        } else {
+            s_headless = parsed;
+        }
+    }
+    if (s_headless < 0) return -1;
+    *out_headless = s_headless;
+    return 0;
+}
+
 static int init_d3d12(u32 width, u32 height)
 {
     HRESULT hr;
@@ -659,11 +694,35 @@ static int init_d3d12(u32 width, u32 height)
         return -1;
     }
 
-    /* Create D3D12 device. On a dual-GPU laptop a NULL adapter usually lands on
-     * the integrated GPU; explicitly pick the high-performance (discrete)
-     * adapter via IDXGIFactory6. Set CELLMARK_IGPU to force the low-power one
-     * (for A/B testing a suspected iGPU-driver stall). */
+    /* Create D3D12 device. Set RSX_D3D12_WARP=1 to select the DXGI WARP
+     * software adapter explicitly (used by headless/CI validation when no
+     * hardware GPU is available or the host GPU is busy). Otherwise pick the
+     * high-performance (discrete) adapter via IDXGIFactory6, or the low-power
+     * adapter when CELLMARK_IGPU is set. */
     {
+        const char* warp_env = getenv("RSX_D3D12_WARP");
+        if (warp_env && strcmp(warp_env, "1") == 0) {
+            IDXGIAdapter1* warp_adapter = NULL;
+            hr = factory->lpVtbl->EnumWarpAdapter(
+                factory, &IID_IDXGIAdapter1, (void**)&warp_adapter);
+            if (FAILED(hr) || !warp_adapter) {
+                printf("[D3D12] ERROR: EnumWarpAdapter failed (0x%08lX)\n", hr);
+                factory->lpVtbl->Release(factory);
+                return -1;
+            }
+            hr = D3D12CreateDevice((IUnknown*)warp_adapter,
+                D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
+                (void**)&s_d3d.device);
+            warp_adapter->lpVtbl->Release(warp_adapter);
+            if (FAILED(hr)) {
+                printf("[D3D12] ERROR: D3D12CreateDevice on WARP failed (0x%08lX)\n", hr);
+                factory->lpVtbl->Release(factory);
+                return -1;
+            }
+            printf("[D3D12] adapter: WARP software adapter (RSX_D3D12_WARP=1)\n");
+        }
+    }
+    if (!s_d3d.device) {
         IDXGIFactory6* factory6 = NULL;
         if (SUCCEEDED(factory->lpVtbl->QueryInterface(
                 factory, &IID_IDXGIFactory6, (void**)&factory6))) {
@@ -714,40 +773,46 @@ static int init_d3d12(u32 width, u32 height)
         return -1;
     }
 
-    /* Create swap chain */
-    DXGI_SWAP_CHAIN_DESC1 sc_desc = {0};
-    sc_desc.Width = width;
-    sc_desc.Height = height;
-    sc_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sc_desc.SampleDesc.Count = 1;
-    sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sc_desc.BufferCount = FRAME_COUNT;
-    sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    if (!s_d3d.headless) {
+        /* Create swap chain */
+        DXGI_SWAP_CHAIN_DESC1 sc_desc = {0};
+        sc_desc.Width = width;
+        sc_desc.Height = height;
+        sc_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sc_desc.SampleDesc.Count = 1;
+        sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sc_desc.BufferCount = FRAME_COUNT;
+        sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
-    IDXGISwapChain1* swap_chain1 = NULL;
-    hr = factory->lpVtbl->CreateSwapChainForHwnd(
-        factory, (IUnknown*)s_d3d.cmd_queue,
-        s_d3d.hwnd, &sc_desc, NULL, NULL, &swap_chain1);
-    if (FAILED(hr)) {
-        printf("[D3D12] ERROR: CreateSwapChainForHwnd failed (0x%08lX)\n", hr);
+        IDXGISwapChain1* swap_chain1 = NULL;
+        hr = factory->lpVtbl->CreateSwapChainForHwnd(
+            factory, (IUnknown*)s_d3d.cmd_queue,
+            s_d3d.hwnd, &sc_desc, NULL, NULL, &swap_chain1);
+        if (FAILED(hr)) {
+            printf("[D3D12] ERROR: CreateSwapChainForHwnd failed (0x%08lX)\n", hr);
+            factory->lpVtbl->Release(factory);
+            return -1;
+        }
+
+        /* Disable Alt+Enter fullscreen toggle */
+        factory->lpVtbl->MakeWindowAssociation(factory, s_d3d.hwnd, DXGI_MWA_NO_ALT_ENTER);
         factory->lpVtbl->Release(factory);
-        return -1;
+
+        /* Query SwapChain3 interface */
+        hr = swap_chain1->lpVtbl->QueryInterface(
+            swap_chain1, &IID_IDXGISwapChain3, (void**)&s_d3d.swap_chain);
+        swap_chain1->lpVtbl->Release(swap_chain1);
+        if (FAILED(hr)) {
+            printf("[D3D12] ERROR: QueryInterface for SwapChain3 failed\n");
+            return -1;
+        }
+
+        s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+    } else {
+        factory->lpVtbl->Release(factory);
+        s_d3d.swap_chain = NULL;
+        s_d3d.frame_index = 0;
     }
-
-    /* Disable Alt+Enter fullscreen toggle */
-    factory->lpVtbl->MakeWindowAssociation(factory, s_d3d.hwnd, DXGI_MWA_NO_ALT_ENTER);
-    factory->lpVtbl->Release(factory);
-
-    /* Query SwapChain3 interface */
-    hr = swap_chain1->lpVtbl->QueryInterface(
-        swap_chain1, &IID_IDXGISwapChain3, (void**)&s_d3d.swap_chain);
-    swap_chain1->lpVtbl->Release(swap_chain1);
-    if (FAILED(hr)) {
-        printf("[D3D12] ERROR: QueryInterface for SwapChain3 failed\n");
-        return -1;
-    }
-
-    s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
 
     /* Create RTV descriptor heap */
     D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc = {0};
@@ -765,13 +830,42 @@ static int init_d3d12(u32 width, u32 height)
     s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &rtv_handle);
 
     for (u32 i = 0; i < FRAME_COUNT; i++) {
-        hr = s_d3d.swap_chain->lpVtbl->GetBuffer(
-            s_d3d.swap_chain, i, &IID_ID3D12Resource, (void**)&s_d3d.render_targets[i]);
-        if (FAILED(hr)) return -1;
+        if (!s_d3d.headless) {
+            hr = s_d3d.swap_chain->lpVtbl->GetBuffer(
+                s_d3d.swap_chain, i, &IID_ID3D12Resource, (void**)&s_d3d.render_targets[i]);
+            if (FAILED(hr)) return -1;
+        } else {
+            D3D12_HEAP_PROPERTIES rt_heap = {0};
+            rt_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC rt_desc = {0};
+            rt_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rt_desc.Width = width;
+            rt_desc.Height = height;
+            rt_desc.DepthOrArraySize = 1;
+            rt_desc.MipLevels = 1;
+            rt_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            rt_desc.SampleDesc.Count = 1;
+            rt_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            rt_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            hr = s_d3d.device->lpVtbl->CreateCommittedResource(
+                s_d3d.device, &rt_heap, D3D12_HEAP_FLAG_NONE, &rt_desc,
+                D3D12_RESOURCE_STATE_PRESENT, NULL,
+                &IID_ID3D12Resource, (void**)&s_d3d.render_targets[i]);
+            if (FAILED(hr)) {
+                printf("[D3D12] ERROR: CreateCommittedResource for headless RT %u failed (0x%08lX)\n",
+                       i, hr);
+                return -1;
+            }
+        }
 
         s_d3d.device->lpVtbl->CreateRenderTargetView(
             s_d3d.device, s_d3d.render_targets[i], NULL, rtv_handle);
         rtv_handle.ptr += s_d3d.rtv_descriptor_size;
+    }
+
+    if (s_d3d.headless) {
+        printf("[D3D12] Headless mode: %ux%u offscreen render targets (%u buffers, no swap chain)\n",
+               width, height, (unsigned)FRAME_COUNT);
     }
 
     /* ---------------------------------------------------------------
@@ -863,6 +957,7 @@ static int init_d3d12(u32 width, u32 height)
 
     s_d3d.fence_event = CreateEvent(NULL, FALSE, FALSE, NULL);
     memset(s_d3d.fence_values, 0, sizeof(s_d3d.fence_values));
+    s_d3d.fence_values[s_d3d.frame_index] = 1;
 
     /* ---------------------------------------------------------------
      * Create root signature with 16 root constants (one mat4 MVP at b0).
@@ -1427,12 +1522,16 @@ static void vp_upload_reserve(u64 vertices)
         fprintf(stderr, "[VPVB] grew per-parity capacity %u -> %u vertices\n", old_capacity, b.capacity);
 }
 
-static void move_to_next_frame(void)
+static void move_to_next_frame(int presented)
 {
     u64 current_fence = s_d3d.fence_values[s_d3d.frame_index];
     s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue, s_d3d.fence, current_fence);
 
-    s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+    if (s_d3d.swap_chain) {
+        s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+    } else if (presented) {
+        s_d3d.frame_index = (s_d3d.frame_index + 1) % FRAME_COUNT;
+    }
 
     if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < s_d3d.fence_values[s_d3d.frame_index]) {
         s_d3d.fence->lpVtbl->SetEventOnCompletion(
@@ -5629,17 +5728,19 @@ skip_dump_consider: ;
 
     /* Present */
     if (s_present_this_frame) {
-        HRESULT present_hr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
-        if (FAILED(present_hr)) {
-            fprintf(stderr, "[D3D12] Present failed: 0x%08X\n", (unsigned)present_hr);
-            abort();
+        if (!s_d3d.headless) {
+            HRESULT present_hr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
+            if (FAILED(present_hr)) {
+                fprintf(stderr, "[D3D12] Present failed: 0x%08X\n", (unsigned)present_hr);
+                abort();
+            }
+            rdoc_present(s_d3d.device,s_d3d.hwnd);
         }
-        rdoc_present(s_d3d.device,s_d3d.hwnd);
         rsx_record_batch_presented(&s_record_batch);
         vc_frame();
     }
 
-    move_to_next_frame();
+    move_to_next_frame(s_present_this_frame);
 
     s_d3d.frame_count++;
 
@@ -7260,6 +7361,40 @@ static rsx_backend s_d3d12_backend = {0};
  * Public API
  * -----------------------------------------------------------------------*/
 
+static void release_d3d12_core_resources(void)
+{
+    if (s_d3d.vertex_buffer) {
+        if (s_d3d.vb_mapped) {
+            s_d3d.vertex_buffer->lpVtbl->Unmap(s_d3d.vertex_buffer, 0, NULL);
+            s_d3d.vb_mapped = NULL;
+        }
+        s_d3d.vertex_buffer->lpVtbl->Release(s_d3d.vertex_buffer);
+        s_d3d.vertex_buffer = NULL;
+    }
+    if (s_d3d.pipeline_state)        { s_d3d.pipeline_state->lpVtbl->Release(s_d3d.pipeline_state); s_d3d.pipeline_state = NULL; }
+    if (s_d3d.pipeline_state_lines)  { s_d3d.pipeline_state_lines->lpVtbl->Release(s_d3d.pipeline_state_lines); s_d3d.pipeline_state_lines = NULL; }
+    if (s_d3d.pipeline_state_points) { s_d3d.pipeline_state_points->lpVtbl->Release(s_d3d.pipeline_state_points); s_d3d.pipeline_state_points = NULL; }
+    if (s_d3d.pipeline_state_vp)     { s_d3d.pipeline_state_vp->lpVtbl->Release(s_d3d.pipeline_state_vp); s_d3d.pipeline_state_vp = NULL; }
+    if (s_d3d.pipeline_state_vp_color) { s_d3d.pipeline_state_vp_color->lpVtbl->Release(s_d3d.pipeline_state_vp_color); s_d3d.pipeline_state_vp_color = NULL; }
+    if (s_d3d.pipeline_state_vp_no_depth) { s_d3d.pipeline_state_vp_no_depth->lpVtbl->Release(s_d3d.pipeline_state_vp_no_depth); s_d3d.pipeline_state_vp_no_depth = NULL; }
+    if (s_d3d.pipeline_state_vp_color_no_depth) { s_d3d.pipeline_state_vp_color_no_depth->lpVtbl->Release(s_d3d.pipeline_state_vp_color_no_depth); s_d3d.pipeline_state_vp_color_no_depth = NULL; }
+    if (s_d3d.depth_buffer) { s_d3d.depth_buffer->lpVtbl->Release(s_d3d.depth_buffer); s_d3d.depth_buffer = NULL; }
+    if (s_d3d.dsv_heap)     { s_d3d.dsv_heap->lpVtbl->Release(s_d3d.dsv_heap); s_d3d.dsv_heap = NULL; }
+    if (s_d3d.root_signature) { s_d3d.root_signature->lpVtbl->Release(s_d3d.root_signature); s_d3d.root_signature = NULL; }
+    if (s_d3d.fence) { s_d3d.fence->lpVtbl->Release(s_d3d.fence); s_d3d.fence = NULL; }
+    if (s_d3d.fence_event) { CloseHandle(s_d3d.fence_event); s_d3d.fence_event = NULL; }
+    if (s_d3d.cmd_list) { s_d3d.cmd_list->lpVtbl->Release(s_d3d.cmd_list); s_d3d.cmd_list = NULL; }
+    for (u32 i = 0; i < FRAME_COUNT; i++) {
+        if (s_d3d.cmd_allocators[i]) { s_d3d.cmd_allocators[i]->lpVtbl->Release(s_d3d.cmd_allocators[i]); s_d3d.cmd_allocators[i] = NULL; }
+        if (s_d3d.render_targets[i]) { s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]); s_d3d.render_targets[i] = NULL; }
+    }
+    if (s_d3d.rtv_heap) { s_d3d.rtv_heap->lpVtbl->Release(s_d3d.rtv_heap); s_d3d.rtv_heap = NULL; }
+    if (s_d3d.swap_chain) { s_d3d.swap_chain->lpVtbl->Release(s_d3d.swap_chain); s_d3d.swap_chain = NULL; }
+    if (s_d3d.cmd_queue) { s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue); s_d3d.cmd_queue = NULL; }
+    if (s_d3d.device) { s_d3d.device->lpVtbl->Release(s_d3d.device); s_d3d.device = NULL; }
+    if (s_d3d.hwnd) { DestroyWindow(s_d3d.hwnd); s_d3d.hwnd = NULL; }
+}
+
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
     memset(&s_d3d, 0, sizeof(s_d3d));
@@ -7269,6 +7404,9 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     s_d3d.clear_color[1] = 0.0f;
     s_d3d.clear_color[2] = 0.1f;
     s_d3d.clear_color[3] = 1.0f;
+    if (rsx_headless_read_once(&s_d3d.headless) != 0) {
+        return -1;
+    }
 
     /* Debug: dump the first N presented frames to BMP if CELLMARK_DUMP is set
      * (its numeric value when > 1, else 24). */
@@ -7289,15 +7427,18 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
         snprintf(g_rsx_title_base, sizeof(g_rsx_title_base), "%s",
                  title ? title : "ps3recomp");
     }
-    s_d3d.hwnd = create_window(width, height, title);
-    if (!s_d3d.hwnd) {
-        printf("[D3D12] ERROR: Window creation failed\n");
-        return -1;
+    if (!s_d3d.headless) {
+        s_d3d.hwnd = create_window(width, height, title);
+        if (!s_d3d.hwnd) {
+            printf("[D3D12] ERROR: Window creation failed\n");
+            return -1;
+        }
     }
 
     /* Initialize D3D12 */
     if (init_d3d12(width, height) != 0) {
         printf("[D3D12] ERROR: D3D12 initialization failed\n");
+        release_d3d12_core_resources();
         return -1;
     }
 
@@ -7333,6 +7474,7 @@ void rsx_d3d12_backend_shutdown(void)
 {
     if (!s_d3d.initialized) return;
     cpu_surface_shutdown();
+    if (s_d3d.cmd_queue && s_d3d.fence && s_d3d.fence_event) wait_for_gpu_required();
 
     address_retire();
     texture_retention_begin_batch();
@@ -7358,33 +7500,7 @@ void rsx_d3d12_backend_shutdown(void)
     free(s_d3d.vp_tex);s_d3d.vp_tex=NULL;s_d3d.vp_tex_capacity=0;
 
     /* Release D3D12 resources */
-    if (s_d3d.vertex_buffer) {
-        s_d3d.vertex_buffer->lpVtbl->Unmap(s_d3d.vertex_buffer, 0, NULL);
-        s_d3d.vertex_buffer->lpVtbl->Release(s_d3d.vertex_buffer);
-    }
-    if (s_d3d.pipeline_state)        s_d3d.pipeline_state->lpVtbl->Release(s_d3d.pipeline_state);
-    if (s_d3d.pipeline_state_lines)  s_d3d.pipeline_state_lines->lpVtbl->Release(s_d3d.pipeline_state_lines);
-    if (s_d3d.pipeline_state_points) s_d3d.pipeline_state_points->lpVtbl->Release(s_d3d.pipeline_state_points);
-    if (s_d3d.pipeline_state_vp) s_d3d.pipeline_state_vp->lpVtbl->Release(s_d3d.pipeline_state_vp);
-    if (s_d3d.pipeline_state_vp_color) s_d3d.pipeline_state_vp_color->lpVtbl->Release(s_d3d.pipeline_state_vp_color);
-    if (s_d3d.pipeline_state_vp_no_depth) s_d3d.pipeline_state_vp_no_depth->lpVtbl->Release(s_d3d.pipeline_state_vp_no_depth);
-    if (s_d3d.pipeline_state_vp_color_no_depth) s_d3d.pipeline_state_vp_color_no_depth->lpVtbl->Release(s_d3d.pipeline_state_vp_color_no_depth);
-    if (s_d3d.depth_buffer) s_d3d.depth_buffer->lpVtbl->Release(s_d3d.depth_buffer);
-    if (s_d3d.dsv_heap)     s_d3d.dsv_heap->lpVtbl->Release(s_d3d.dsv_heap);
-    if (s_d3d.root_signature) s_d3d.root_signature->lpVtbl->Release(s_d3d.root_signature);
-    if (s_d3d.fence) s_d3d.fence->lpVtbl->Release(s_d3d.fence);
-    if (s_d3d.fence_event) CloseHandle(s_d3d.fence_event);
-    if (s_d3d.cmd_list) s_d3d.cmd_list->lpVtbl->Release(s_d3d.cmd_list);
-    for (u32 i = 0; i < FRAME_COUNT; i++) {
-        if (s_d3d.cmd_allocators[i]) s_d3d.cmd_allocators[i]->lpVtbl->Release(s_d3d.cmd_allocators[i]);
-        if (s_d3d.render_targets[i]) s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]);
-    }
-    if (s_d3d.rtv_heap) s_d3d.rtv_heap->lpVtbl->Release(s_d3d.rtv_heap);
-    if (s_d3d.swap_chain) s_d3d.swap_chain->lpVtbl->Release(s_d3d.swap_chain);
-    if (s_d3d.cmd_queue) s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue);
-    if (s_d3d.device) s_d3d.device->lpVtbl->Release(s_d3d.device);
-
-    if (s_d3d.hwnd) DestroyWindow(s_d3d.hwnd);
+    release_d3d12_core_resources();
 
     rsx_set_backend(NULL);
     s_d3d.initialized = 0;
@@ -7397,11 +7513,13 @@ int rsx_d3d12_backend_pump_messages(void)
     cpu_surface_flush_recorded(1);
     if(cpu_surface_snapshot_pending())(void)cellGcm_with_fifo_boundary(cpu_surface_snapshot_boundary,NULL);
     cpu_surface_service(0);
-    MSG msg;
-    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
-        if (msg.message == WM_QUIT) return -1;
-        TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+    if (s_d3d.hwnd) {
+        MSG msg;
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) return -1;
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
     }
     return s_d3d.window_closed ? -1 : 0;
 }
