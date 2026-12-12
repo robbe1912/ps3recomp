@@ -28,6 +28,22 @@ extern "C" {
 #  define SPU_ALIGN16 __attribute__((aligned(16)))
 #endif
 
+/* Portable cold/noinline and always-inline qualifiers. */
+#ifndef SPU_NOINLINE_COLD
+#  if defined(_MSC_VER) && !defined(__clang__)
+#    define SPU_NOINLINE_COLD __declspec(noinline)
+#  else
+#    define SPU_NOINLINE_COLD __attribute__((noinline, cold))
+#  endif
+#endif
+#ifndef SPU_ALWAYS_INLINE
+#  if defined(_MSC_VER) && !defined(__clang__)
+#    define SPU_ALWAYS_INLINE static __forceinline
+#  else
+#    define SPU_ALWAYS_INLINE static inline __attribute__((always_inline))
+#  endif
+#endif
+
 /* Local store size: 256 KB */
 #define SPU_LS_SIZE         (256 * 1024)
 #define SPU_LS_MASK         (SPU_LS_SIZE - 1)
@@ -538,7 +554,7 @@ SPU_GATE int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      
 SPU_GATE int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
 SPU_GATE int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
 SPU_GATE int g_wws_read_probe = 0;
-static __attribute__((noinline, cold)) int spu_lane_trace_init(void)
+static SPU_NOINLINE_COLD int spu_lane_trace_init(void)
 {
     const char* e = getenv("SPU_LANE_TRACE");
     g_spu_lane_trace = (e && *e && strcmp(e, "0")) ? 1 : 0;
@@ -556,7 +572,7 @@ static inline int spu_lane_trace(void) {
 #define SPU_LS_PROBES 1
 #endif
 #if SPU_LS_PROBES
-static __attribute__((noinline, cold)) void spu_ls_gate_init(void)
+static SPU_NOINLINE_COLD void spu_ls_gate_init(void)
 {
     const char* watch = getenv("SPU_LS_WATCH");
     g_spu_ls_probe  = getenv("SPU_LS_LOWREAD") ? 1 : 0;
@@ -576,13 +592,13 @@ static __attribute__((noinline, cold)) void spu_ls_gate_init(void)
 /* Host byte i of a quadword of the local store is SPU byte i ^ 3. The same
  * control vector swaps a load and a store. */
 #if SPU_LS_SSSE3
-static inline __m128i spu__ls_swap(void) {
+SPU_ALWAYS_INLINE __m128i spu__ls_swap(void) {
     static const SPU_ALIGN16 unsigned char mask[16] = {
         3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
     return _mm_load_si128((const __m128i*)mask);
 }
 #endif
-static inline u128 spu_ls_load16(const uint8_t* p)
+SPU_ALWAYS_INLINE u128 spu_ls_load16(const uint8_t* p)
 {
     u128 v;
 #if SPU_LS_SSSE3
@@ -605,7 +621,7 @@ static inline u128 spu_ls_load16(const uint8_t* p)
 }
 #if SPU_LS_PROBES
 /* The armed path of spu_ls_read128: the probes, then the load and the watch. */
-static __attribute__((noinline, cold)) u128 spu_ls_read_probes(const spu_context* ctx, uint32_t lsa)
+static SPU_NOINLINE_COLD u128 spu_ls_read_probes(const spu_context* ctx, uint32_t lsa)
 {
     if (g_spu_ls_gate < 0) spu_ls_gate_init();
     /* Both probes use the RAW lsa, before the 16-byte alignment masking. */
@@ -654,7 +670,7 @@ static __attribute__((noinline, cold)) u128 spu_ls_read_probes(const spu_context
 }
 #endif
 
-static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+SPU_ALWAYS_INLINE u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
 {
 #if SPU_LS_PROBES
     if (__builtin_expect(g_spu_ls_gate != 0, 0))
@@ -670,7 +686,7 @@ static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
  * why it resolves to an empty buffer: the resolved address, the whole
  * bufferSetArray (0xDF0), and the live loadCommands (0xC00) whose RunJob
  * command (commandNum==5) names the code buffer set. */
-static __attribute__((noinline, cold)) void spu_ls_write_probe_pre(spu_context* ctx, uint32_t lsa, u128 val)
+static SPU_NOINLINE_COLD void spu_ls_write_probe_pre(spu_context* ctx, uint32_t lsa, u128 val)
 {
     if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode) {
         extern int g_wws_code_probe;   /* defined in spu_channels.c, capped */
@@ -701,7 +717,7 @@ static __attribute__((noinline, cold)) void spu_ls_write_probe_pre(spu_context* 
 }
 /* SPU_SMC_WATCH, out of line: g_spu_smc_watch is -1 until read, then 0/1. */
 extern int g_spu_smc_watch;
-static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context* ctx, uint32_t lsa, const uint8_t* p)
+static SPU_NOINLINE_COLD void spu_ls_write_probe_smc(spu_context* ctx, uint32_t lsa, const uint8_t* p)
 {
     /* SPU_SMC_WATCH=<img>: self-modification detector. Log any store whose
      * target LS line falls inside that image's CODE segment (the segment
@@ -723,7 +739,7 @@ static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context* 
 }
 #endif
 
-static inline void spu_ls_store16(uint8_t* p, u128 val)
+SPU_ALWAYS_INLINE void spu_ls_store16(uint8_t* p, u128 val)
 {
 #if SPU_LS_SSSE3
     __m128i v; memcpy(&v, &val, 16);
@@ -746,7 +762,7 @@ static inline void spu_ls_store16(uint8_t* p, u128 val)
 #if SPU_LS_PROBES
 /* The armed path of spu_ls_write128: the probe before the store, the store,
  * then the watch and the probe after it. */
-static __attribute__((noinline, cold)) void spu_ls_write_probes(spu_context* ctx, uint32_t lsa, u128 val, uint8_t* p)
+static SPU_NOINLINE_COLD void spu_ls_write_probes(spu_context* ctx, uint32_t lsa, u128 val, uint8_t* p)
 {
     if (g_spu_ls_gate < 0) spu_ls_gate_init();
     if (g_spu_ls_gate & SPU_LS_GATE_TRACE) {
@@ -762,7 +778,7 @@ static __attribute__((noinline, cold)) void spu_ls_write_probes(spu_context* ctx
 }
 #endif
 
-static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+SPU_ALWAYS_INLINE void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
 {
     lsa &= SPU_LS_MASK & ~0xFu;
     uint8_t* p = &ctx->ls[lsa];
