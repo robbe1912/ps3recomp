@@ -180,9 +180,8 @@ void spu_stop(spu_context* ctx)
 
 /* Run a lifted SPU entry with a halt landing pad. Returns 1 if the job halted
  * (via spu_halt), 0 if it returned normally. */
-/* The three option readers of spu_native_owned.h. Each reads the process
- * environment once, stores the value plus one into its process-wide global
- * word with an atomic exchange, and returns the cached value on later calls. */
+/* The option readers cache the value plus one in a process-wide atomic word.
+ * The observation reader publishes its result before it prints a notice. */
 int spu_native_owned_enabled(void) {
     int word = spu_owned_word_load(&g_spu_native_owned_mode);
     if (word) return word - 1;
@@ -198,17 +197,23 @@ int spu_native_owned_observed(void) {
     int word = spu_owned_word_load(&g_spu_native_owned_observed);
     if (word) return word - 1;
     int observed;
+    const char* why;
 #if PS3_EXECUTION_OBSERVATION || PS3_ATOMIC_OBSERVATION
     observed=1; /* retain the original interpreter observation granularity */
+    why="execution or atomic observation is compiled in (a job capture build)";
 #else
     static const char* const options[]={"SPU_TRACE_CALLS","SPU_BOUNDARY_DIR",
         "SPU_CALLTRACE","SPU_PCHIST","SPU_LS_LOWREAD","SPU_LS_WATCH",
         "SPU_SMC_WATCH","SPU_STEPCAP","SPU_TRACE","YDKJ_SPU_TRACE","YDKJ_CRI_GATE1TRACE"};
-    observed=0;
+    observed=0; why=NULL;
     for (unsigned i=0;i<sizeof(options)/sizeof(options[0]);++i)
-        observed |= getenv(options[i])!=NULL;
+        if (getenv(options[i])!=NULL) { observed=1; if (!why) why=options[i]; }
 #endif
-    spu_owned_word_store(&g_spu_native_owned_observed, observed + 1);
+    /* Publish the result once. Only the publisher prints the notice. */
+    if (spu_owned_word_claim(&g_spu_native_owned_observed, observed + 1) &&
+        observed && spu_native_owned_enabled())
+        fprintf(stderr,"[spu] SPU_NATIVE_OWNED_JOBS=1 has no effect: %s keeps every"
+                       " SPU job interpreted (#345)\n",why);
     return observed;
 }
 int spu_native_owned_image(void) {
