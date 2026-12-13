@@ -10,6 +10,8 @@
 #include "ps3emu/ps3types.h"
 #include "ps3emu/error_codes.h"
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -59,6 +61,10 @@ extern "C" {
 #define CELL_VIDEO_OUT_DISPLAY_MODE_1920_1080_59_94HZ  0x00000008
 #define CELL_VIDEO_OUT_DISPLAY_MODE_1280_720_50HZ      0x00000040
 #define CELL_VIDEO_OUT_DISPLAY_MODE_1920_1080_50HZ     0x00000080
+
+/* Refresh rate flags of CellVideoOutDisplayMode.refreshRates */
+#define CELL_VIDEO_OUT_REFRESH_RATE_59_94HZ  0x0001
+#define CELL_VIDEO_OUT_REFRESH_RATE_50HZ     0x0002
 
 /* ---------------------------------------------------------------------------
  * Error codes
@@ -117,6 +123,24 @@ typedef struct CellVideoOutDisplayMode {
     u16 refreshRates;
 } CellVideoOutDisplayMode;
 
+/* Chromaticity and gamma of the display, 0x14 bytes. */
+typedef struct CellVideoOutColorInfo {
+    u16 redX;
+    u16 redY;
+    u16 greenX;
+    u16 greenY;
+    u16 blueX;
+    u16 blueY;
+    u16 whiteX;
+    u16 whiteY;
+    u32 gamma;
+} CellVideoOutColorInfo;
+
+/* SDK layout: the colour-info block sits between the header and the modes,
+ * so availableModes starts at +0x20. Without it the modes landed at +0x0C
+ * and a guest that reads them at +0x20 saw shifted entries (sp00nznet #876).
+ * The SDK struct continues with an HDCP KSV list after availableModes; this
+ * HLE writes nothing there, so the struct stops at the modes. */
 typedef struct CellVideoOutDeviceInfo {
     u8  portType;
     u8  colorSpace;
@@ -125,8 +149,17 @@ typedef struct CellVideoOutDeviceInfo {
     u8  state;
     u8  rgbOutputRange;
     u8  reserved[5];
+    CellVideoOutColorInfo colorInfo;
     CellVideoOutDisplayMode availableModes[32];
 } CellVideoOutDeviceInfo;
+
+_Static_assert(sizeof(CellVideoOutColorInfo) == 0x14, "firmware ABI");
+_Static_assert(sizeof(CellVideoOutDisplayMode) == 8, "firmware ABI");
+_Static_assert(offsetof(CellVideoOutDisplayMode, refreshRates) == 6, "firmware ABI");
+_Static_assert(offsetof(CellVideoOutDeviceInfo, availableModeCount) == 4, "firmware ABI");
+_Static_assert(offsetof(CellVideoOutDeviceInfo, colorInfo) == 0x0C, "firmware ABI");
+_Static_assert(offsetof(CellVideoOutDeviceInfo, availableModes) == 0x20, "firmware ABI");
+_Static_assert(sizeof(CellVideoOutDeviceInfo) == 0x120, "firmware ABI");
 
 /* ---------------------------------------------------------------------------
  * Configuration
