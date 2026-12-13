@@ -16,7 +16,12 @@
 #include "spu_workload.h"
 #include "../../runtime/platform/thread_name.h"   /* SPU image -> lifted-entry dispatch (runtime/spu) */
 #include "spurs_taskset.h"  /* REAL BE CellSpursTaskset layout builders (fork Option-B) */
+/* SPURS_WAIT_PRIORITY: the waited workload first. The scan of the job lists in
+ * the header has the name spurs_wait_priority_workload_scan in this file. The
+ * cache with the name spurs_wait_priority_workload is after spurs_pick. */
+#define spurs_wait_priority_workload spurs_wait_priority_workload_scan
 #include "spurs_wait_priority.h"   /* SPURS_WAIT_PRIORITY: the waited workload first */
+#undef spurs_wait_priority_workload
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
 #include "../../runtime/ppu/ppu_context.h"
 #include <stdio.h>
@@ -550,6 +555,11 @@ static struct SpursInst {
     struct SpursPmSlot slots[6];
     u8 active[16], idle[16];
     u32 cursor, pass_no;
+    /* SPURS_WAIT_PRIORITY: the cache of the wanted workload. A scan of the
+     * job lists fills it for one job list, until the registry changes. */
+    u32 wanted_epoch;
+    int wanted_wid;
+    u64 wanted_list;
 #if PS3_SPURS_SCHEDULER_OBSERVATION
     uint64_t trace_instance, trace_dispatch;
 #endif
@@ -558,6 +568,9 @@ static uint64_t s_spurs_idle_worker_wakes;
 static uint64_t s_spurs_self_picks;
 static SRWLOCK s_inst_directory_lock = SRWLOCK_INIT;
 static SRWLOCK s_workload_registry_lock = SRWLOCK_INIT;
+/* Counts the changes of s_workloads. A change makes the cache of the wanted
+ * workload stale. The registry lock protects the counter. */
+static u32 s_workload_registry_epoch;
 
 #if PS3_SPURS_SCHEDULER_OBSERVATION
 /* Call with the ordinary lifecycle/registry ownership held, or after all of
@@ -1607,6 +1620,7 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
             s_workloads[i].minContention = minContention;
             s_workloads[i].maxContention = maxContention;
             s_workloads[i].readyCount = 0;
+            s_workload_registry_epoch++;
 
             if (priority_h)
                 memcpy(s_workloads[i].priority, priority_h, CELL_SPURS_MAX_SPU);
@@ -1842,6 +1856,7 @@ s32 cellSpursRemoveWorkload(CellSpurs* spurs, CellSpursWorkloadId wid)
     ps3_spurs_dispatch_info trace=spurs_trace_info(si,wid);
 #endif
     s_workloads[wid].in_use = 0;
+    s_workload_registry_epoch++;
     vm_write8(si->ea + SPURS_WKL_STATE1 + wid, 3);
     vm_write32(si->ea + SPURS_WKL_ENABLED,
                vm_read32(si->ea + SPURS_WKL_ENABLED) & ~(0x80000000u >> wid));
@@ -1950,24 +1965,288 @@ static void spurs_wake_all_workers(struct SpursInst* si)
         WakeConditionVariable(&si->slots[sn].wake);
 }
 
-/* Pick the next eligible workload for one free slot.
- *   SPURS_PICK_FULL: timed coordinator pass (kicked, plus unkicked due by backoff)
- *   SPURS_PICK_KICK: notified coordinator pass (kicked workloads only)
- *   SPURS_PICK_SELF: worker inline self-pick after a run (kicked, plus unkicked
- *                    that found work last time, i.e. idle == 0; backoff probes
- *                    remain with the coordinator's timed passes).
+/* 1 when a scan passes over workload wid: the workload is not kicked, and the
+ * mode or the backoff defers it. The two scans share this test. */
+static int spurs_pick_deferred(const struct SpursInst* si, u32 wid, int kicked, int mode)
+{
+    if (!kicked && (mode == SPURS_PICK_KICK ||
+                        (mode == SPURS_PICK_SELF && si->idle[wid]) ||
+                        (mode == SPURS_PICK_FULL && (si->pass_no & ((1u << si->idle[wid]) - 1)))))
+        return 1;
+    return 0;
+}
+
+/* SPURS_PICK_SNAPSHOT=0 runs the old scan. Any other value, and no value, run
+ * the snapshot scan. */
+static int spurs_pick_snapshot_on(void)
+{
+    static int v = -1;
+    int r = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (r < 0) {
+        const char* e = getenv("SPURS_PICK_SNAPSHOT");
+        r = !(e && e[0] == '0' && e[1] == '\0');
+        __atomic_store_n(&v, r, __ATOMIC_RELAXED);
+    }
+    return r;
+}
+
+/* SPURS_PICK_STATS=1 prints one line each 512 passes of the snapshot scan:
+ * [SPURS_PICK] passes= snapshot_us= scan_us= picks= none=
+ * A pass is one snapshot with the scans of the free lanes. The times are the
+ * sums of the passes since the previous line. The coordinator and the workers
+ * pass at the same time, so the counters are atomic. */
+static int spurs_pick_stats_on(void)
+{
+    static int v = -1;
+    int r = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (r < 0) {
+        const char* e = getenv("SPURS_PICK_STATS");
+        r = e && e[0] == '1' && e[1] == '\0';
+        __atomic_store_n(&v, r, __ATOMIC_RELAXED);
+    }
+    return r;
+}
+static ULONGLONG s_pick_snapshot_ticks, s_pick_scan_ticks, s_pick_picks, s_pick_none;
+static ULONGLONG s_pick_passes, s_pick_reported;
+
+static ULONGLONG spurs_pick_clock(void)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (ULONGLONG)t.QuadPart;
+}
+
+static ULONGLONG spurs_pick_micros(ULONGLONG ticks)
+{
+    static ULONGLONG hz;
+    if (!hz) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        hz = (ULONGLONG)f.QuadPart;
+    }
+    return ticks * 1000000ull / hz;
+}
+
+/* The end of a pass with SPURS_PICK_STATS=1: the scans of the free lanes are
+ * complete. The pass that completes a block of 512 passes prints the line.
+ * One thread takes the block, then it takes the sums. */
+static void spurs_pick_report(void)
+{
+    const ULONGLONG passes = __atomic_load_n(&s_pick_passes, __ATOMIC_RELAXED);
+    ULONGLONG reported = __atomic_load_n(&s_pick_reported, __ATOMIC_RELAXED);
+    if (passes / 512 == reported / 512) return;
+    if (!__atomic_compare_exchange_n(&s_pick_reported, &reported, passes, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    const ULONGLONG snapshot = __atomic_exchange_n(&s_pick_snapshot_ticks, 0, __ATOMIC_RELAXED);
+    const ULONGLONG scan = __atomic_exchange_n(&s_pick_scan_ticks, 0, __ATOMIC_RELAXED);
+    const ULONGLONG picks = __atomic_exchange_n(&s_pick_picks, 0, __ATOMIC_RELAXED);
+    const ULONGLONG none = __atomic_exchange_n(&s_pick_none, 0, __ATOMIC_RELAXED);
+    fprintf(stderr, "[SPURS_PICK] passes=%llu snapshot_us=%llu scan_us=%llu picks=%llu none=%llu\n",
+            (unsigned long long)(passes - reported), (unsigned long long)spurs_pick_micros(snapshot),
+            (unsigned long long)spurs_pick_micros(scan), (unsigned long long)picks,
+            (unsigned long long)none);
+}
+
+/* SPURS_PICK_SNAPSHOT=1: the state of one scan pass. spurs_snapshot reads
+ * each field of the guest instance one time. The scans read the snapshot and
+ * no other guest memory. Only the consume reads the guest instance. */
+struct SpursPickSnap {
+    u32 enabled;      /* bit of workload wid: 0x80000000u >> wid */
+    u32 signal;       /* bit of workload wid: 0x8000u >> wid */
+    u8 state[CELL_SPURS_MAX_WORKLOAD];
+    u8 maxcont[CELL_SPURS_MAX_WORKLOAD];
+    u8 ready[CELL_SPURS_MAX_WORKLOAD];
+    u8 lanes[CELL_SPURS_MAX_WORKLOAD];    /* bit sn: lane sn has a priority byte */
+    u8 listed[CELL_SPURS_MAX_WORKLOAD];   /* the registry has the workload for the instance */
+    spu_lifted_entry_fn fn[CELL_SPURS_MAX_WORKLOAD];   /* null: the policy module is not lifted */
+    int image_id[CELL_SPURS_MAX_WORKLOAD];
+    const uint8_t* pm[CELL_SPURS_MAX_WORKLOAD];
+    u32 pm_size[CELL_SPURS_MAX_WORKLOAD];
+    int pick[6];      /* the workload that lane sn takes, -1 for none */
+    ULONGLONG t0, t1; /* SPURS_PICK_STATS=1: the start of the snapshot, and the start of a scan */
+};
+
+/* The lanes that can take a workload: bit sn is 1 when lane sn is not busy. */
+static u32 spurs_free_lanes(const struct SpursInst* si)
+{
+    u32 free = 0;
+    for (u32 sn = 0; sn < si->nspus; sn++) free |= (u32)(!si->slots[sn].busy) << sn;
+    return free;
+}
+
+/* One snapshot of the instance for its free lanes. lanes has bit sn set for
+ * each lane that scans the snapshot. The old scan resolved the policy module
+ * of a workload when a lane reached it. The snapshot resolves the policy
+ * module of each workload that is enabled and runnable.
  * Caller holds si->lock and s_workload_registry_lock. */
-static int spurs_pick(struct SpursInst* si, struct SpursPmSlot* slot, int wanted, int mode
+static void spurs_snapshot(struct SpursInst* si, struct SpursPickSnap* s, u32 lanes)
+{
+    const u32 ea = si->ea;
+    memset(s, 0, sizeof(*s));
+    for (u32 sn = 0; sn < sizeof(s->pick) / sizeof(s->pick[0]); sn++) s->pick[sn] = -1;
+    s->t0 = spurs_pick_stats_on() ? spurs_pick_clock() : 0;
+    s->t1 = s->t0;
+    s->enabled = vm_read32(ea + SPURS_WKL_ENABLED);
+    s->signal = vm_read16(ea + SPURS_WKL_SIGNAL1);
+    /* Each array is 16 bytes in the instance: one read for each array. */
+    memcpy(s->state, vm_read_pointer(ea + SPURS_WKL_STATE1, sizeof(s->state)), sizeof(s->state));
+    memcpy(s->ready, vm_read_pointer(ea + SPURS_WKL_READY1, sizeof(s->ready)), sizeof(s->ready));
+    memcpy(s->maxcont, vm_read_pointer(ea + SPURS_WKL_MAXCONT, sizeof(s->maxcont)), sizeof(s->maxcont));
+    /* The priority bytes are a column of the array of the workload info: one
+     * read of the array. */
+    const uint8_t* info = vm_read_pointer(ea + SPURS_WKL_INFO1,
+                                          CELL_SPURS_MAX_WORKLOAD * SPURS_WKL_INFO_SZ);
+    for (u32 wid = 0; wid < CELL_SPURS_MAX_WORKLOAD; wid++) {
+        if (!s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea) continue;
+        s->listed[wid] = 1;
+        for (u32 sn = 0; sn < si->nspus; sn++)
+            if ((lanes >> sn) & 1 && info[wid * SPURS_WKL_INFO_SZ + 0x18 + sn])
+                s->lanes[wid] |= (u8)(1u << sn);
+        if (!(s->enabled & (0x80000000u >> wid)) || s->state[wid] != 2) continue;
+        const WklPm* pm = spurs_resolve_pm(wid);
+        if (!pm) continue;
+        s->fn[wid] = pm->fn;
+        s->image_id[wid] = pm->image_id;
+        s->pm[wid] = vm_base + (u32)(uintptr_t)s_workloads[wid].pm;
+        s->pm_size[wid] = s_workloads[wid].sizePm;
+    }
+    if (s->t0) {
+        s->t1 = spurs_pick_clock();
+        __atomic_fetch_add(&s_pick_snapshot_ticks, s->t1 - s->t0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_pick_passes, 1, __ATOMIC_RELAXED);
+    }
+}
+
+/* SPURS_PICK_SNAPSHOT=1: the scan of one free lane of a snapshot. The lane
+ * takes the first workload that passes the tests of the old scan, in the order
+ * of the old scan. The lane counts the workload in si->active. A kicked
+ * workload ends its backoff. A signal request leaves the snapshot, and the
+ * consume clears it in the guest instance.
+ * Caller holds si->lock. */
+static void spurs_scan_snapshot(struct SpursPickSnap* s, struct SpursInst* si, u32 sn,
+                                int wanted, int mode)
+{
+    u32 cursor = si->cursor;
+    for (u32 checked = 0, count = spurs_wait_priority_count(wanted); checked < count; checked++) {
+        int at = spurs_wait_priority_at(wanted, &cursor, checked);
+        if (at < 0) continue;
+        u32 wid = (u32)at;
+        if (!(s->enabled & (0x80000000u >> wid)) ||
+            s->state[wid] != 2 ||
+            !s->listed[wid])
+            continue;
+        if (!(s->lanes[wid] & (1u << sn)))
+            continue; /* priority zero makes this physical lane ineligible */
+        u32 maxcont = s->maxcont[wid];
+        if (!maxcont || si->active[wid] >= maxcont) continue;
+        if (!s->fn[wid]) continue;
+        int kicked = s->ready[wid] || (s->signal & (0x8000u >> wid));
+        if (kicked) si->idle[wid] = 0;
+        if (spurs_pick_deferred(si, wid, kicked, mode)) continue;
+        si->active[wid]++;
+        s->signal &= ~(0x8000u >> wid);
+        s->pick[sn] = (int)wid;
+        break;
+    }
+    si->cursor = cursor;
+    if (s->t1) {
+        const ULONGLONG now = spurs_pick_clock();
+        __atomic_fetch_add(&s_pick_scan_ticks, now - s->t1, __ATOMIC_RELAXED);
+        s->t1 = now;
+        __atomic_fetch_add(s->pick[sn] >= 0 ? &s_pick_picks : &s_pick_none, 1, __ATOMIC_RELAXED);
+    }
+}
+
+/* The end of the scans of one snapshot, before the consume. */
+static void spurs_pick_pass_end(const struct SpursPickSnap* s)
+{
+    if (s->t1) spurs_pick_report();
+}
+
+/* The consume of one pick: the lane takes workload wid. It is the consume
+ * point of the two scans.
+ * Caller holds si->lock and s_workload_registry_lock, and has added the
+ * workload to si->active. */
+static int spurs_consume(struct SpursInst* si, struct SpursPmSlot* slot, u32 wid, int wanted,
+                         u32 maxcont, spu_lifted_entry_fn fn, int image_id,
+                         const uint8_t* pm, u32 pm_size
 #if PS3_SPURS_SCHEDULER_OBSERVATION
-                      , uint64_t trace_begin, ps3_spurs_scheduler_event* trace_events,
-                      unsigned* trace_count_out
+                         , uint64_t trace_begin, ps3_spurs_scheduler_event* trace_events,
+                         unsigned* trace_count_out
 #endif
-                      )
+                         )
+{
+    const u32 ea = si->ea;
+    slot->fn = fn; slot->image_id = image_id;
+    slot->pm = pm;
+    slot->pm_size = pm_size;
+    slot->data = vm_read64(ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 8);
+    slot->wid = wid; slot->ea = ea;
+    spu_lockline_lock();
+    {   /* the lock-line section: the reads of the consume point and the writes */
+        u32 ready = vm_read8(ea + SPURS_WKL_READY1 + wid);
+        u32 signal = vm_read16(ea + SPURS_WKL_SIGNAL1);
+        (void)ready; (void)maxcont;   /* the observer records both */
+                /* Requested lanes are policy-owned demand, not a per-host-
+                 * dispatch token. Native admission only publishes contention;
+                 * consuming ready here would double-consume a policy claim. */
+        if (signal & (0x8000u >> wid))
+            ef_w16(ea + SPURS_WKL_SIGNAL1, (u16)(signal & ~(0x8000u >> wid)));
+        vm_base[ea + SPURS_WKL_CURCONT + wid] = si->active[wid];
+        ef_line_end(ea);
+#if PS3_SPURS_SCHEDULER_OBSERVATION
+        const u32 sn = slot->spu_num;
+        unsigned trace_count = *trace_count_out;
+        ps3_spurs_scheduler_event trace={0};
+        trace.info=spurs_trace_info(si,wid);
+        trace.info.dispatch=spurs_trace_next(&si->trace_dispatch);
+        trace.info.lane=sn; trace.info.image=slot->image_id;
+        trace.info.argument=slot->data;
+        trace.kind=PS3_SPURS_ADMITTED; trace.tick_begin=trace_begin;
+        trace.flags=PS3_SPURS_TIME_INTERVAL|PS3_SPURS_SEQUENTIAL_SNAPSHOT;
+        trace.ready=ready; trace.signal=signal;
+        trace.active=si->active[wid]; trace.max_contention=maxcont;
+        slot->trace=trace.info;
+        trace_events[trace_count++]=trace;
+        *trace_count_out = trace_count;
+#endif
+        if ((int)wid == wanted) spurs_wait_priority_job();
+        slot->busy = 1;
+    }
+    return 1;
+}
+
+/* The consume of the pick of one lane of a snapshot. */
+static int spurs_consume_snap(struct SpursInst* si, struct SpursPmSlot* slot,
+                              const struct SpursPickSnap* s, int wanted
+#if PS3_SPURS_SCHEDULER_OBSERVATION
+                              , uint64_t trace_begin, ps3_spurs_scheduler_event* trace_events,
+                              unsigned* trace_count_out
+#endif
+                              )
+{
+    const u32 wid = (u32)s->pick[slot->spu_num];
+    return spurs_consume(si, slot, wid, wanted, s->maxcont[wid], s->fn[wid], s->image_id[wid],
+                         s->pm[wid], s->pm_size[wid]
+#if PS3_SPURS_SCHEDULER_OBSERVATION
+                         , trace_begin, trace_events, trace_count_out
+#endif
+                         );
+}
+
+/* SPURS_PICK_SNAPSHOT=0: the old scan. It reads the guest instance and the
+ * workload registry for each workload of each lane.
+ * Caller holds si->lock and s_workload_registry_lock. */
+static int spurs_pick_legacy(struct SpursInst* si, struct SpursPmSlot* slot, int wanted, int mode
+#if PS3_SPURS_SCHEDULER_OBSERVATION
+                             , uint64_t trace_begin, ps3_spurs_scheduler_event* trace_events,
+                             unsigned* trace_count_out
+#endif
+                             )
 {
     const u32 ea = si->ea;
     const u32 sn = slot->spu_num;
     const u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
-    if (wanted >= 0) spurs_wait_priority_wait();
     for (u32 checked = 0; checked < spurs_wait_priority_count(wanted); checked++) {
         int at = spurs_wait_priority_at(wanted, &si->cursor, checked);
         if (at < 0) continue;   /* the wanted workload had its position */
@@ -1986,46 +2265,80 @@ static int spurs_pick(struct SpursInst* si, struct SpursPmSlot* slot, int wanted
         u32 ready = vm_read8(ea + SPURS_WKL_READY1 + wid);
         int kicked = ready || (signal & (0x8000u >> wid));
         if (kicked) si->idle[wid] = 0;
-        if (!kicked && (mode == SPURS_PICK_KICK ||
-                        (mode == SPURS_PICK_SELF && si->idle[wid]) ||
-                        (mode == SPURS_PICK_FULL && (si->pass_no & ((1u << si->idle[wid]) - 1)))))
-            continue;
-        slot->fn = pm->fn; slot->image_id = pm->image_id;
-        slot->pm = vm_base + (u32)(uintptr_t)s_workloads[wid].pm;
-        slot->pm_size = s_workloads[wid].sizePm;
-        slot->data = vm_read64(ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 8);
-        slot->wid = wid; slot->ea = ea;
+        if (spurs_pick_deferred(si, wid, kicked, mode)) continue;
         si->active[wid]++;
-        spu_lockline_lock();
-        ready = vm_read8(ea + SPURS_WKL_READY1 + wid);
-        signal = vm_read16(ea + SPURS_WKL_SIGNAL1);
-                /* Requested lanes are policy-owned demand, not a per-host-
-                 * dispatch token. Native admission only publishes contention;
-                 * consuming ready here would double-consume a policy claim. */
-        if (signal & (0x8000u >> wid))
-            ef_w16(ea + SPURS_WKL_SIGNAL1, (u16)(signal & ~(0x8000u >> wid)));
-        vm_base[ea + SPURS_WKL_CURCONT + wid] = si->active[wid];
-        ef_line_end(ea);
+        return spurs_consume(si, slot, wid, wanted, maxcont, pm->fn, pm->image_id,
+                             vm_base + (u32)(uintptr_t)s_workloads[wid].pm, s_workloads[wid].sizePm
 #if PS3_SPURS_SCHEDULER_OBSERVATION
-        unsigned trace_count = *trace_count_out;
-        ps3_spurs_scheduler_event trace={0};
-        trace.info=spurs_trace_info(si,wid);
-        trace.info.dispatch=spurs_trace_next(&si->trace_dispatch);
-        trace.info.lane=sn; trace.info.image=slot->image_id;
-        trace.info.argument=slot->data;
-        trace.kind=PS3_SPURS_ADMITTED; trace.tick_begin=trace_begin;
-        trace.flags=PS3_SPURS_TIME_INTERVAL|PS3_SPURS_SEQUENTIAL_SNAPSHOT;
-        trace.ready=ready; trace.signal=signal;
-        trace.active=si->active[wid]; trace.max_contention=maxcont;
-        slot->trace=trace.info;
-        trace_events[trace_count++]=trace;
-        *trace_count_out = trace_count;
+                             , trace_begin, trace_events, trace_count_out
 #endif
-        if ((int)wid == wanted) spurs_wait_priority_job();
-        slot->busy = 1;
-        return 1;
+                             );
     }
     return 0;
+}
+
+/* Pick the next eligible workload for one free slot.
+ *   SPURS_PICK_FULL: timed coordinator pass (kicked, plus unkicked due by backoff)
+ *   SPURS_PICK_KICK: notified coordinator pass (kicked workloads only)
+ *   SPURS_PICK_SELF: worker inline self-pick after a run (kicked, plus unkicked
+ *                    that found work last time, i.e. idle == 0; backoff probes
+ *                    remain with the coordinator's timed passes).
+ * snap is null: the scan consumes the pick of the lane. It is the old scan
+ *   with SPURS_PICK_SNAPSHOT=0, and else one snapshot for this lane. The
+ *   caller holds si->lock and s_workload_registry_lock.
+ * snap is set: the scan of the snapshot plans the pick of the lane in
+ *   snap->pick, and does not consume it. The consume follows under the
+ *   registry lock. The caller holds si->lock. */
+static int spurs_pick(struct SpursInst* si, struct SpursPmSlot* slot, int wanted, int mode,
+                      struct SpursPickSnap* snap
+#if PS3_SPURS_SCHEDULER_OBSERVATION
+                      , uint64_t trace_begin, ps3_spurs_scheduler_event* trace_events,
+                      unsigned* trace_count_out
+#endif
+                      )
+{
+    if (wanted >= 0) spurs_wait_priority_wait();
+    if (snap) {
+        spurs_scan_snapshot(snap, si, slot->spu_num, wanted, mode);
+        return snap->pick[slot->spu_num] >= 0;
+    }
+    if (!spurs_pick_snapshot_on())
+        return spurs_pick_legacy(si, slot, wanted, mode
+#if PS3_SPURS_SCHEDULER_OBSERVATION
+                                 , trace_begin, trace_events, trace_count_out
+#endif
+                                 );
+    struct SpursPickSnap one;
+    spurs_snapshot(si, &one, 1u << slot->spu_num);
+    spurs_scan_snapshot(&one, si, slot->spu_num, wanted, mode);
+    spurs_pick_pass_end(&one);
+    if (one.pick[slot->spu_num] < 0) return 0;
+    return spurs_consume_snap(si, slot, &one, wanted
+#if PS3_SPURS_SCHEDULER_OBSERVATION
+                              , trace_begin, trace_events, trace_count_out
+#endif
+                              );
+}
+
+/* SPURS_WAIT_PRIORITY: the wanted workload of the instance at ctx, from the
+ * cache. The cache of an instance holds one job list and the result of the
+ * scan of the job lists for it. A change of the workload registry makes the
+ * cache stale: the data of a workload changes only with the registry.
+ * Caller holds si->lock of the instance and s_workload_registry_lock. */
+static int spurs_wait_priority_workload(uint64_t list, spurs_wait_priority_data_fn data, void *ctx)
+{
+    if (!list) return -1;
+    struct SpursInst* si = spurs_inst_find((u32)(uintptr_t)ctx);
+    const u32 epoch = s_workload_registry_epoch;
+    if (si && si->wanted_epoch == epoch && si->wanted_list == list)
+        return si->wanted_wid;
+    const int wid = spurs_wait_priority_workload_scan(list, data, ctx);
+    if (si) {
+        si->wanted_epoch = epoch;
+        si->wanted_list = list;
+        si->wanted_wid = wid;
+    }
+    return wid;
 }
 
 /* One persistent worker for each configured virtual SPU. A waiting policy
@@ -2085,7 +2398,7 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
                 const int wanted = spurs_wait_priority_workload(
                     spurs_wait_priority_job_list(),
                     spurs_wait_priority_data, (void *)(uintptr_t)si->ea);
-                const int got = spurs_pick(si, slot, wanted, SPURS_PICK_SELF
+                const int got = spurs_pick(si, slot, wanted, SPURS_PICK_SELF, NULL
 #if PS3_SPURS_SCHEDULER_OBSERVATION
                                            , self_trace_begin, &self_trace, &self_trace_count
 #endif
@@ -2171,15 +2484,44 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         const int wanted = spurs_wait_priority_workload(spurs_wait_priority_job_list(),
                                                         spurs_wait_priority_data, (void *)(uintptr_t)ea);
         const int mode = timed ? SPURS_PICK_FULL : SPURS_PICK_KICK;
-        for (u32 sn = 0; sn < si->nspus; sn++) {
-            struct SpursPmSlot* slot = &si->slots[sn];
-            if (slot->busy) continue;
-            if (spurs_pick(si, slot, wanted, mode
+        struct SpursPickSnap snap;
+        const u32 free_lanes = spurs_free_lanes(si);
+        if (free_lanes && spurs_pick_snapshot_on()) {
+            /* SPURS_PICK_SNAPSHOT=1: one snapshot for the free lanes. The lock
+             * protects the wanted workload, the snapshot and the consumes.
+             * The scans read the snapshot and run without the lock. */
+            spurs_snapshot(si, &snap, free_lanes);
+            ReleaseSRWLockExclusive(&s_workload_registry_lock);
+            for (u32 sn = 0; sn < si->nspus; sn++) {
+                struct SpursPmSlot* slot = &si->slots[sn];
+                if (slot->busy) continue;
+                if (spurs_pick(si, slot, wanted, mode, &snap
 #if PS3_SPURS_SCHEDULER_OBSERVATION
-                           , trace_begin, trace_events, &trace_count
+                               , trace_begin, trace_events, &trace_count
 #endif
-                           ))
-                wake_mask |= 1u << sn;
+                               ))
+                    wake_mask |= 1u << sn;
+            }
+            spurs_pick_pass_end(&snap);
+            AcquireSRWLockExclusive(&s_workload_registry_lock);
+            for (u32 sn = 0; sn < si->nspus; sn++)
+                if (snap.pick[sn] >= 0)
+                    spurs_consume_snap(si, &si->slots[sn], &snap, wanted
+#if PS3_SPURS_SCHEDULER_OBSERVATION
+                                       , trace_begin, trace_events, &trace_count
+#endif
+                                       );
+        } else {
+            for (u32 sn = 0; sn < si->nspus; sn++) {
+                struct SpursPmSlot* slot = &si->slots[sn];
+                if (slot->busy) continue;
+                if (spurs_pick(si, slot, wanted, mode, NULL
+#if PS3_SPURS_SCHEDULER_OBSERVATION
+                               , trace_begin, trace_events, &trace_count
+#endif
+                               ))
+                    wake_mask |= 1u << sn;
+            }
         }
         ReleaseSRWLockExclusive(&s_workload_registry_lock);
         spurs_wait_priority_report(GetTickCount());
@@ -2259,6 +2601,7 @@ static void spurs_scheduler_forget(u32 wid)
 static void spurs_scheduler_retire(u32 ea)
 {
     AcquireSRWLockExclusive(&s_workload_registry_lock);
+    s_workload_registry_epoch++;
     for (u32 wid = 0; wid < CELL_SPURS_MAX_WORKLOAD; wid++)
         if (s_workloads[wid].in_use && s_workloads[wid].spurs_ea == ea) {
             memset(&s_workloads[wid], 0, sizeof(s_workloads[wid]));
