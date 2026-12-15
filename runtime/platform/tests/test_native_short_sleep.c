@@ -37,7 +37,12 @@ static BOOL SwitchToThread(void){switches++;clock_ticks+=500;return 1;}
 static HANDLE CreateWaitableTimerW(void* a,BOOL b,void* c){(void)a;(void)b;(void)c;abort();}
 static BOOL SetWaitableTimer(HANDLE h,LARGE_INTEGER* d,int p,void* f,void* a,BOOL r){(void)h;(void)d;(void)p;(void)f;(void)a;(void)r;abort();}
 static void Sleep(DWORD x){(void)x;abort();}
-static void actual_caller(uint64_t usec){ /* ACTUAL_WINDOWS_BRANCH */ }
+/* Stand-in for the GCM sync wait of sys_timer.c. The fork has no call-site
+ * header, so the real function returns 0 and the caller runs the spin. */
+typedef struct ppu_context ppu_context;
+static int sync_wait_calls;
+static int lv2_sync_wait_call(ppu_context* ctx,uint64_t usec){(void)ctx;(void)usec;sync_wait_calls++;return 0;}
+static void actual_caller(uint64_t usec){ppu_context* ctx=0; /* ACTUAL_WINDOWS_BRANCH */ }
 int main(int argc,char**argv){assert(argc==2);mode=atoi(argv[1]);
 #ifdef _MSC_VER
  _set_error_mode(_OUT_TO_STDERR);_CrtSetReportMode(_CRT_ASSERT,_CRTDBG_MODE_FILE);_CrtSetReportFile(_CRT_ASSERT,_CRTDBG_FILE_STDERR);_set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);

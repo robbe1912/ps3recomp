@@ -7,6 +7,7 @@
 #define PS3RECOMP_RSX_FP_SNAPSHOT_H
 #include <string.h>
 #include "rsx_fp_decompiler.h"
+#include "rsx_bytes.h"
 enum rsx_fp_snapshot_action {
     RSX_FP_SNAPSHOT_INVALID = -1,
     RSX_FP_SNAPSHOT_KEEP = 0,
@@ -17,7 +18,7 @@ static inline int rsx_fp_snapshot_check(const u8* live, const u8* bound,
 {
     if (!live || !bound || !hash || !size || size > capacity)
         return RSX_FP_SNAPSHOT_INVALID;
-    if (memcmp(live, bound, size) == 0)
+    if (rsx_bytes_equal(live, bound, size))
         return RSX_FP_SNAPSHOT_KEEP;
     return rsx_fp_structural_hash(live, capacity, 0) == hash
         ? RSX_FP_SNAPSHOT_REFRESH : RSX_FP_SNAPSHOT_KEEP;

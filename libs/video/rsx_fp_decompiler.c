@@ -258,6 +258,39 @@ u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
     return 0;
 }
 
+int rsx_fp_same_structure(const u8* a, const u8* b, u32 size)
+{
+    if (!a || !b || size < 16u || (size & 15u) != 0u)
+        return 0;
+    u32 off = 0;
+    u32 constant_count = 0;
+    while (off + 16u <= size) {
+        u64 a0, a1, b0, b1;
+        memcpy(&a0, a + off, 8u);
+        memcpy(&a1, a + off + 8u, 8u);
+        memcpy(&b0, b + off, 8u);
+        memcpy(&b1, b + off + 8u, 8u);
+        if ((a0 ^ b0) | (a1 ^ b1))
+            return 0;
+        const u32 w0 = fp_read_word_fast(a + off + 0);
+        const u32 w1 = fp_read_word_fast(a + off + 4);
+        const u32 w2 = fp_read_word_fast(a + off + 8);
+        const u32 w3 = fp_read_word_fast(a + off + 12);
+        off += 16u;
+        if (fp_instruction_has_constant(w1, w2, w3)) {
+            if (off + 16u > size ||
+                constant_count >= RSX_FP_MAX_INLINE_CONSTANTS)
+                return 0;
+            constant_count++;
+            off += 16u;
+        }
+        if (w0 & FP_END)
+            return off == size;
+    }
+    return 0;
+}
+
+
 u64 rsx_fp_literal_source_hash(
     const u8* ucode, u32 max_bytes, u64 seed)
 {

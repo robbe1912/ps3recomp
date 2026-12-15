@@ -378,6 +378,11 @@ typedef struct rsx_state {
     u32 vertex_constants_lo;
     u32 vertex_constants_hi;
     int vertex_constants_dirty;
+    /* Write counter of the bank and the counter value of the last write of
+     * each slot. A reader learns which slots changed since a counter value
+     * (the constant slot reuse of the D3D12 backend). */
+    u32 vertex_constants_seq;
+    u32 vertex_constants_slot_seq[RSX_MAX_VERTEX_CONSTANTS];
 
     /* Captured RSX vertex program microcode (NV40 ISA), filled by
      * NV4097_SET_TRANSFORM_PROGRAM. Words are host-endian (as delivered by the
@@ -410,6 +415,13 @@ void rsx_state_init(rsx_state* state);
  * data:   32-bit value to write
  * Returns 0 on success, -1 if method is unrecognized. */
 int rsx_process_method(rsx_state* state, u32 method, u32 data);
+
+/* The words of one inline array packet of the FIFO with increasing methods,
+ * all inside NV4097_SET_TRANSFORM_CONSTANT, in one loop. Returns 1 when it
+ * applied the packet and the state equals the state after rsx_process_method
+ * per word. Returns 0 when a debug switch of rsx_process_method is on, or
+ * when a word does not land in a slot: the caller runs the per-word path. */
+int rsx_transform_constant_packet(rsx_state* state, u32 method, const u32* words, u32 count);
 
 /* Process a command buffer segment.
  * buf:  pointer to command buffer data (host memory)

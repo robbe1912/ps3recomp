@@ -16,6 +16,7 @@
 
 #include "rsx_commands.h"
 #include "ps3emu/milestone.h"   /* ps3_ms -- boot milestone log */
+#include <time.h>               /* time -- one histogram line per wall second */
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
@@ -336,6 +337,108 @@ static int process_vertex_attrib_method(rsx_state* state, u32 method, u32 data)
  * Main method dispatch
  * -----------------------------------------------------------------------*/
 
+/* RSX_METHOD_STATS=1: count the words by method. Once per second of wall
+ * time one line holds the methods with the most words. Off: one static test
+ * per word. The table index is the method offset divided by four. */
+#define RSX_METHOD_STATS_SLOTS 2048
+static u32 s_method_words[RSX_METHOD_STATS_SLOTS];
+static int rsx_method_stats_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_METHOD_STATS"); on = e ? atoi(e) : 0; }
+    return on;
+}
+static void rsx_method_stats_line(void)
+{
+    unsigned long long total = 0;
+    for (u32 i = 0; i < RSX_METHOD_STATS_SLOTS; i++) total += s_method_words[i];
+    fprintf(stderr, "[rsxmstat] words=%llu", total);
+    /* the 24 methods with the most words */
+    for (int n = 0; n < 24; n++) {
+        u32 best = 0;
+        for (u32 i = 1; i < RSX_METHOD_STATS_SLOTS; i++)
+            if (s_method_words[i] > s_method_words[best]) best = i;
+        if (!s_method_words[best]) break;
+        fprintf(stderr, " 0x%04X=%u", best * 4u, s_method_words[best]);
+        s_method_words[best] = 0;
+    }
+    fprintf(stderr, "\n");
+    memset(s_method_words, 0, sizeof s_method_words);
+}
+static void rsx_method_stats_word(u32 method)
+{
+    static unsigned long long since;
+    static time_t last_s;
+    const u32 index = method >> 2;
+    if (index < RSX_METHOD_STATS_SLOTS) ++s_method_words[index];
+    /* The clock after each 16,384 words: no line per word, and at the rate of
+     * the race (about 60,000 words per second) one line per wall second. */
+    if (++since < 16384) return;
+    since = 0;
+    const time_t now = time(NULL);
+    if (last_s && now != last_s) rsx_method_stats_line();
+    last_s = now;
+}
+/* Transform constant packet (issue 333): the words of one inline array
+ * packet of the FIFO with increasing methods, all inside
+ * NV4097_SET_TRANSFORM_CONSTANT, in one loop and one update of the write
+ * counters. The state after the packet equals the state after
+ * rsx_process_method per word: the bytes, vertex_constants_lo and hi,
+ * vertex_constants_seq, and the sequence of each slot (the value after its
+ * last word). check_rsx_const_packets.py holds the two equal.
+ * One word costs about 7 ns in the per-word path and about 1.7 ns here (host,
+ * Zen 3). Returns 1 when it applied the packet. Returns 0 when a debug switch
+ * prints per word, or when the words do not all land in a slot: the caller
+ * runs the per-word loop. */
+int rsx_transform_constant_packet(rsx_state* state, u32 method, const u32* words, u32 count)
+{
+    /* The debug switches of the constant branch of rsx_process_method read
+     * each word: TCONST_ALL and TCONST_MAX act only with TCONST_DBG. */
+    static int s_packet_off = -1;
+    if (s_packet_off < 0) {
+        s_packet_off = (getenv("RSX_TRACE") || getenv("RSX_METHOD_STATS") ||
+                        getenv("TCONST_DBG") || getenv("SEQ_DBG")) ? 1 : 0;
+    }
+    const u32 base = NV4097_SET_TRANSFORM_CONSTANT;
+    const u32 span = NV4097_SET_TRANSFORM_CONSTANT_DWORDS * 4u;
+    if (s_packet_off || !count || count > NV4097_SET_TRANSFORM_CONSTANT_DWORDS || method < base ||
+        method - base >= span || method - base + (count - 1u) * 4u >= span)
+        return 0;
+    const u32 first = (method - base) >> 2;
+    const u32 last = first + count - 1u;
+    const u32 slot_first = state->transform_constant_load + (first >> 2);
+    const u32 slot_last = state->transform_constant_load + (last >> 2);
+    /* Every word must land in a slot: no wrap of the slot number, and the
+     * last slot below the limit. The slots grow with the words. */
+    if (slot_last < state->transform_constant_load || slot_last >= RSX_MAX_VERTEX_CONSTANTS)
+        return 0;
+    const u32 seq0 = state->vertex_constants_seq;
+    for (u32 i = 0; i < count; i++) {
+        const u32 reg = first + i;
+        const u32 slot = state->transform_constant_load + (reg >> 2);
+        unsigned char* cell = (unsigned char*)&state->vertex_constants[slot][reg & 3u];
+        memcpy(cell, &words[i], 4);
+    }
+    /* One update of the counters: a word adds one to the write counter, a
+     * slot keeps the counter after its last word. */
+    state->vertex_constants_seq = seq0 + count;
+    for (u32 slot = slot_first; ; slot++) {
+        const u32 reg_last = (slot - state->transform_constant_load) * 4u + 3u;
+        const u32 i_last = reg_last < last ? reg_last - first : count - 1u;
+        state->vertex_constants_slot_seq[slot] = seq0 + i_last + 1u;
+        if (slot == slot_last) break;
+    }
+    if (!state->vertex_constants_dirty) {
+        state->vertex_constants_dirty = 1;
+        state->vertex_constants_lo = slot_first;
+        state->vertex_constants_hi = slot_first;
+    } else if (slot_first < state->vertex_constants_lo) {
+        state->vertex_constants_lo = slot_first;
+    }
+    if (slot_last > state->vertex_constants_hi) state->vertex_constants_hi = slot_last;
+    return 1;
+}
+
 int rsx_process_method(rsx_state* state, u32 method, u32 data)
 {
     /* RSX_TRACE=<N>: trace the first N methods (bare "1" keeps the old 250).
@@ -344,6 +447,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     { static int _rt=-1; if(_rt<0){ const char* e=getenv("RSX_TRACE");
         _rt = e ? (atoi(e) > 1 ? atoi(e) : 250) : 0; }
       if(_rt){ static int _m=0; if(_m++<_rt) fprintf(stderr,"[rsxm] method=0x%04X data=0x%08X\n", method, data); } }
+    if (rsx_method_stats_on()) rsx_method_stats_word(method);
 
     /* Hot-path dispatch: transform constants, vertex attributes, textures,
      * and draw/begin-end dominate MotorStorm's RSX FIFO stream. Handle them
@@ -357,6 +461,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
             float f;
             memcpy(&f, &data, 4);
             state->vertex_constants[slot][lane] = f;
+            state->vertex_constants_slot_seq[slot] = ++state->vertex_constants_seq;
             if (!state->vertex_constants_dirty) {
                 state->vertex_constants_lo = slot;
                 state->vertex_constants_hi = slot;

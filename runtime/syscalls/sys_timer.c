@@ -10,6 +10,14 @@
 #include <time.h>
 #include "sys_event.h"
 #include "../memory/vm.h"
+#ifdef _WIN32
+#if defined(__has_include)
+#  if __has_include("ms_sync_wait_site.h")
+#    include "ms_sync_wait_site.h"   /* GCM sync wait call site, written by the native game binding */
+#    define LV2_SYNC_WAIT_SITE 1
+#  endif
+#endif
+#endif
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
 #include <stdlib.h>
@@ -103,6 +111,99 @@ static void write_be64(uint32_t addr, uint64_t val)
 #endif
     *p = val;
 }
+
+/* gcm-sync-wait: begin */
+#ifdef _WIN32
+/* ---------------------------------------------------------------------------
+ * GCM sync wait (issue 333)
+ *
+ * GcKernel::SyncPreviousFrameInternal polls ctrl->ref with sys_timer_usleep(30)
+ * from one call site, and a call below PS3RECOMP_SHORT_SLEEP_MIN_US spins.
+ * The wait is on by default; GCM_SYNC_WAIT=0 turns it off. A call that
+ * returns to the bound return address parks instead. It returns when the
+ * renderer publishes a reference (lv2_sync_wake) or after max(usec, 200) us.
+ * The guest loop still reads ctrl->ref and decides.
+ * The binding is ms_sync_wait_site.h: the return address and the three words of
+ * the call site, read from the original ELF when the native world input is
+ * prepared. Without the header, with other words in the loaded guest code, or
+ * for another caller, the old code runs.
+ * ----------------------------------------------------------------------- */
+static HANDLE s_sync_ev = NULL;                  /* auto-reset: one wait per signal */
+static volatile LONG s_sync_seq = 0;             /* references published so far */
+static volatile LONG s_sync_waiters = 0;         /* threads parked, or about to park */
+static PPU_THREAD_LOCAL LONG t_sync_seen = 0;    /* references published at the last wait of this thread */
+
+/* Called by gcm_ref_publish_one after it writes the reference register. */
+void lv2_sync_wake(void)
+{
+    InterlockedIncrement(&s_sync_seq);
+    if (InterlockedCompareExchange(&s_sync_waiters, 0, 0) > 0) {
+        HANDLE ev = (HANDLE)InterlockedCompareExchangePointer((void* volatile*)&s_sync_ev, NULL, NULL);
+        if (ev) SetEvent(ev);
+    }
+}
+
+#ifdef LV2_SYNC_WAIT_SITE
+/* The three words of the call site in the loaded guest code, big-endian. */
+static int lv2_sync_site_loaded(void)
+{
+    if (!vm_base) return 0;
+    static const uint32_t ea[3] = { MS_SYNC_WAIT_EA, MS_SYNC_WAIT_EA + 4u, MS_SYNC_WAIT_EA + 8u };
+    static const uint32_t word[3] = { MS_SYNC_WAIT_W0, MS_SYNC_WAIT_W1, MS_SYNC_WAIT_W2 };
+    for (int i = 0; i < 3; i++) {
+        const uint8_t* q = vm_base + ea[i];
+        const uint32_t v = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) |
+                          ((uint32_t)q[2] << 8)  | (uint32_t)q[3];
+        if (v != word[i]) return 0;
+    }
+    return 1;
+}
+#endif
+
+/* 1: this call waited, or a publish since the last wait of this thread made
+ * it return at once. 0: switch off, unbound, or another caller. The caller
+ * then runs the old code. */
+static int lv2_sync_wait_call(ppu_context* ctx, uint64_t usec)
+{
+#ifdef LV2_SYNC_WAIT_SITE
+    static int s_state = -1;                     /* 0: off or unbound, 1: on and bound */
+    if (s_state < 0) {
+        const char* e = getenv("GCM_SYNC_WAIT"); /* only the value 0 turns the wait off */
+        s_state = ((!e || e[0] != '0') && lv2_sync_site_loaded()) ? 1 : 0;
+    }
+    if (!s_state || (uint32_t)ctx->lr != MS_SYNC_WAIT_LR) return 0;
+    const LONG seq = InterlockedCompareExchange(&s_sync_seq, 0, 0);
+    if (seq != t_sync_seen) { t_sync_seen = seq; return 1; }
+    HANDLE ev = (HANDLE)InterlockedCompareExchangePointer((void* volatile*)&s_sync_ev, NULL, NULL);
+    if (!ev) {
+        HANDLE made = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (!made) return 0;
+        ev = (HANDLE)InterlockedCompareExchangePointer((void* volatile*)&s_sync_ev, made, NULL);
+        if (ev) CloseHandle(made); else ev = made;
+    }
+    HANDLE timer = lv2_thread_waitable_timer();
+    if (!timer) return 0;
+    LARGE_INTEGER due;
+    due.QuadPart = -((LONGLONG)(usec < 200u ? 200u : usec) * 10);   /* 100 ns units */
+    if (!SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) return 0;
+    t_sync_seen = seq;
+    InterlockedIncrement(&s_sync_waiters);
+    HANDLE handles[2] = { ev, timer };
+    WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+    InterlockedDecrement(&s_sync_waiters);
+    /* A publish ends the wait and leaves the timer armed. Cancel it and take
+     * its signal, so the next lv2_wait_timer_usec of this thread sleeps fully. */
+    CancelWaitableTimer(timer);
+    (void)WaitForSingleObject(timer, 0);
+    return 1;
+#else
+    /* No call-site header: the caller runs the old code. */
+    (void)ctx; (void)usec;
+    return 0;
+#endif
+}
+#endif
+/* gcm-sync-wait: end */
 
 /* ---------------------------------------------------------------------------
  * sys_timer_usleep
@@ -232,6 +333,8 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         } else {
             Sleep((DWORD)(usec / 1000));
         }
+    } else if (usec > 0 && lv2_sync_wait_call(ctx, usec)) {
+        /* GCM_SYNC_WAIT: this call waited on the reference publish. */
     } else if (usec > 0) {
         /* Sub-millisecond sleep. Sleep()/waitable timers round up to the
          * ~0.5-1 ms scheduler quantum, far too coarse for a guest that relies

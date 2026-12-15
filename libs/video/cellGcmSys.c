@@ -15,7 +15,12 @@
 #include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 (translate + byte-swap, OOB-safe) */
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
+#include "../../runtime/syscalls/sys_timer.h"   /* lv2_sync_wake (GCM sync wait) */
 #include "rsx_commands.h"                    /* rsx_state, rsx_process_command_buffer */
+#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
+#include "rsx_d3d12_backend.h"               /* rsx_d3d12_submit_native_pass, compare mode (issue 333) */
+#include "motorstorm/native_draw_list.h"    /* the producer -> consumer ABI of the native shadow pass */
+#endif
 #include "rsx_env_once.h"                   /* read-once debug switches on hot paths */
 #include "gcm_draw_trace.h"
 #include "../../include/ps3emu/guest_call.h" /* g_ps3_guest_caller for direct handler dispatch */
@@ -1458,6 +1463,9 @@ static void gcm_ref_publish_one(void)
     u32 h = s_ref_qhead;
     if (h == s_ref_qtail) return;
     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, s_ref_q[h % GCM_REF_QLEN]);
+#ifdef _WIN32
+    lv2_sync_wake();   /* GCM_SYNC_WAIT: after the write, a woken reader sees this reference */
+#endif
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
      * when redirected, so its interleaving with an stderr probe is not a
      * timeline. Same stream = same ordering. */
@@ -1567,6 +1575,145 @@ int cellGcm_with_fifo_boundary(CellGcmFifoBoundaryHandler handler, void *opaque)
     return result;
 }
 
+#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
+/* ---- Native shadow pass in the FIFO walk (issue 333): begin --------------
+ * The producer (src/motorstorm/shadow_pass.cpp) compiles the FIFO words of
+ * one shadow RenderList::Render on the PPU thread. The consumer is the
+ * section "Native shadow pass consumer" of rsx_d3d12_backend.c.
+ *
+ * Native mode: the producer replaces the words of the span by one sideband
+ * word, MS_NDL_MARKER_BASE | slot, and rewinds its write pointer to the word
+ * after it. The slot holds the compiled pass. gcm_native_pass_marker takes
+ * the slot and hands the pass to the consumer. When the producer falls back,
+ * it writes no marker and leaves the guest words and its write pointer
+ * untouched: the walk decodes the words as it did before this code. A marker
+ * is present only for a slot that the producer published.
+ *
+ * Compare mode: the producer leaves the guest words in place and queues the
+ * start and the end address of the span. Between the two addresses the walk
+ * reports each draw to the consumer (gcm_native_compare_draw).
+ */
+static struct {
+    int armed;              /* a compare span is queued and its start address is known */
+    int active;             /* the walk is between the start and the end address of a span */
+    u32 start_ea, end_ea;   /* guest addresses of the first word of the span and of the word after it */
+    u32 slot;
+    u32 armed_passes;       /* drain passes since the span was queued */
+    u32 last_pass_id;
+    u64 no_pass, stale, rejected;
+} s_gnp;
+#define GNP_ARMED_PASSES_MAX 4000u
+
+/* The next compare span, when none is armed or active. The producer queues
+ * a span after it wrote the words, so the start address is not behind the
+ * put that this drain pass read. A span whose start address does not come
+ * is dropped: its words were not decoded. */
+static void gcm_native_compare_peek(void)
+{
+    MsNativeCompareSpan span;
+    if (s_gnp.armed) {
+        if (++s_gnp.armed_passes <= GNP_ARMED_PASSES_MAX) return;
+        s_gnp.armed = 0;
+        s_gnp.stale++;
+        if (ms_ndl_compare_pop(&span)) ms_ndl_release_slot(span.slot_index);
+        if (s_gnp.stale <= 4u)
+            fprintf(stderr, "[native-shadow] compare span 0x%08X did not start in %u drain passes: dropped\n",
+                    s_gnp.start_ea, GNP_ARMED_PASSES_MAX);
+    }
+    if (s_gnp.active || !ms_ndl_compare_peek(&span)) return;
+    s_gnp.start_ea = span.fifo_start_ea;
+    s_gnp.armed = 1;
+    s_gnp.armed_passes = 0;
+}
+
+/* The start or the end of a compare span at ea, the guest address of the
+ * word that the walk reads next. */
+static void gcm_native_compare_span(rsx_state* st, u32 ea)
+{
+    MsNativeCompareSpan span;
+    if (s_gnp.active) {
+        if (ea != s_gnp.end_ea) return;
+        rsx_d3d12_compare_native_pass_end(st);
+        ms_ndl_release_slot(s_gnp.slot);
+        s_gnp.active = 0;
+        gcm_native_compare_peek();
+        return;
+    }
+    if (!s_gnp.armed || ea != s_gnp.start_ea) return;
+    s_gnp.armed = 0;
+    if (!ms_ndl_compare_pop(&span)) return;
+    const MsNativeDrawPass* pass = ms_ndl_acquire_slot(span.slot_index);
+    if (!pass) {
+        s_gnp.no_pass++;
+        if (s_gnp.no_pass <= 4u)
+            fprintf(stderr, "[native-shadow] compare span 0x%08X: slot %u has no published pass\n",
+                    ea, span.slot_index);
+        return;
+    }
+    /* The compare mode keeps the words of the span in the FIFO. A different
+     * hash means that the words changed after the compile. */
+    {
+        extern u8* vm_base;
+        if (pass->fifo_word_count == 0 ||
+            pass->fifo_hash != ms_ndl_span_hash(vm_base + span.fifo_start_ea, pass->fifo_word_count)) {
+            ms_ndl_release_slot(span.slot_index);
+            s_gnp.rejected++;
+            if (s_gnp.rejected <= 4u)
+                fprintf(stderr, "[native-shadow] compare span 0x%08X: its words changed after the compile\n",
+                        span.fifo_start_ea);
+            return;
+        }
+    }
+    s_gnp.slot = span.slot_index;
+    s_gnp.end_ea = span.fifo_end_ea;
+    s_gnp.active = 1;
+    rsx_d3d12_compare_native_pass_begin(st, pass);
+}
+
+/* One draw method of the guest words inside a compare span. first and count
+ * come from the data word as in the decoder. */
+static void gcm_native_compare_draw(rsx_state* st, u32 method, u32 data)
+{
+    if (!s_gnp.active) return;
+    if (method == NV4097_DRAW_ARRAYS)
+        rsx_d3d12_compare_guest_draw(st, 0, st->primitive_type, data & 0xFFFFFFu, ((data >> 24) & 0xFFu) + 1u);
+    else if (method == NV4097_DRAW_INDEX_ARRAY)
+        rsx_d3d12_compare_guest_draw(st, 1, st->primitive_type, data & 0xFFFFFFu, ((data >> 24) & 0xFFu) + 1u);
+}
+
+/* The sideband word of the native shadow pass. A pass that fails one check
+ * is not used. The walk goes on with the next word: in the native mode the
+ * producer wrote no span words, so the next word is the next command of the
+ * game. The shadow pass of that frame is then missing. The producer writes a
+ * marker only after it published the slot, so each rejection is a defect.
+ * The native mode leaves no span words in the FIFO, so the hash of the span
+ * is checked in the compare mode only (gcm_native_compare_span). The log
+ * names the check. */
+static void gcm_native_pass_marker(rsx_state* st, u32 ea, u32 w)
+{
+    const u32 slot = w & MS_NDL_MARKER_SLOT_MASK;
+    static u64 noted[5];
+    const MsNativeDrawPass* pass = ms_ndl_acquire_slot(slot);
+    u32 check = 0;
+    if (!pass) check = 1;
+    else if (pass->abi_version != MS_NDL_ABI_VERSION) check = 2;
+    else if (pass->fifo_start_ea != ea || pass->fifo_word_count == 0 ||
+             pass->pass_id <= s_gnp.last_pass_id) check = 3;
+    else {
+        s_gnp.last_pass_id = pass->pass_id;
+        if (!rsx_d3d12_submit_native_pass(st, pass)) check = 5;
+    }
+    if (pass) ms_ndl_release_slot(slot);
+    if (!check) return;
+    s_gnp.rejected++;
+    if (++noted[check] <= 4u)
+        fprintf(stderr, "[native-shadow] marker 0x%08X at 0x%08X: %s; the words after it run as guest words\n",
+                w, ea, check == 1 ? "slot not published" : check == 2 ? "other ABI" :
+                check == 3 ? "pass of another span or an older pass" : "the consumer refused the pass");
+}
+/* ---- Native shadow pass in the FIFO walk (issue 333): end ---------------- */
+#endif
+
 static void gcm_rsx_process_fifo_unlocked(void)
 {
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
@@ -1592,6 +1739,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * by s_gcm_ctx_out_ea, which stays 0 on that path. */
     if (!s_gcm_context_ea && !s_gcm_syscall_mode) return;
     if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
+#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
+    gcm_native_compare_peek();
+#endif
 
     /* Walk the FIFO exactly like the RSX: chase the guest-written `put` (an IO
      * offset in the control register), decoding method headers and following
@@ -1737,6 +1887,16 @@ static void gcm_rsx_process_fifo_unlocked(void)
         s_tr_i++;
         u32 type = w >> 29;
 
+#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
+        /* Issue #333: the start or the end of a compare span, then the
+         * sideband word of the native shadow pass. */
+        if (s_gnp.active | s_gnp.armed) gcm_native_compare_span(&s_state, ea);
+        if ((w & MS_NDL_MARKER_MASK) == MS_NDL_MARKER_BASE) {
+            s_fifo_getoff += 4;
+            gcm_native_pass_marker(&s_state, ea, w);
+            continue;
+        }
+#endif
         if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
             /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
              * this word into the FIFO instead of calling any import. Fire the
@@ -1921,17 +2081,43 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         if (!((method <= 0x50u && end_m >= 0x50u) ||
                               (method <= 0x1800u && end_m >= 0x1800u) ||
                               (method <= 0x1A8u && end_m >= 0x1A8u))) {
+#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
+                            const int compare = s_gnp.active;
+#else
+                            const int compare = 0;
+#endif
+                            /* Transform constant packet (issue 333): the words
+                             * of the packet in one buffer, then one update of
+                             * the state. The compare producer of the native
+                             * shadow pass needs each word: it keeps the loop. */
+                            if (!compare && method >= NV4097_SET_TRANSFORM_CONSTANT && count <= NV4097_SET_TRANSFORM_CONSTANT_DWORDS) {
+                                u32 words[NV4097_SET_TRANSFORM_CONSTANT_DWORDS];
+                                for (u32 i = 0; i < count; i++)
+                                    words[i] = vm_read32(base_ea + i * 4u);
+                                if (rsx_transform_constant_packet(&s_state, method, words, count)) {
+                                    s_fifo_getoff += 4u + count * 4u;
+                                    continue;
+                                }
+                            }
                             u32 m = method;
-                            for (u32 i = 0; i < count; i++, m += 4u)
+                            for (u32 i = 0; i < count; i++, m += 4u) {
+#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
+                                if (s_gnp.active) gcm_native_compare_draw(&s_state, m, vm_read32(base_ea + i * 4u));
+#endif
                                 rsx_process_method(&s_state, m, vm_read32(base_ea + i * 4u));
+                            }
                             s_fifo_getoff += 4u + count * 4u;
                             continue;
                         }
                     } else if (method != 0x50u && method != 0x1800u && method != 0x1A8u) {
                     /* 0x1A8 (report location) and 0x1800 need s_report_dma of the
                      * generic block below, as 0x50 needs the reference queue. */
-                        for (u32 i = 0; i < count; i++)
+                        for (u32 i = 0; i < count; i++) {
+#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
+                            if (s_gnp.active) gcm_native_compare_draw(&s_state, method, vm_read32(base_ea + i * 4u));
+#endif
                             rsx_process_method(&s_state, method, vm_read32(base_ea + i * 4u));
+                        }
                         s_fifo_getoff += 4u + count * 4u;
                         continue;
                     }
@@ -2014,6 +2200,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
                     cellGcmSetFlipCommand(dval & 7u);
                 } else if (subch == 0 || (subch == 1 && !s_subch1_2d)) {
+#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
+                    if (s_gnp.active) gcm_native_compare_draw(&s_state, m, dval);
+#endif
                     { const u32 data = dval;
                       const int result = rsx_process_method(&s_state, m, data);
                       gcm_draw_trace(s_fifo_getoff + 4 + i * 4, subch, m, data, result, &s_state); }
