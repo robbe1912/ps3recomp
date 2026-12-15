@@ -72,13 +72,61 @@ extern void spu_lockline_lock(void);
 extern void spu_lockline_unlock(void);
 extern int  spu_coh_is_reserved(uint32_t ea);
 extern void spu_coh_notify_write(uint32_t ea);
+
+/* Blocking wait of a ticket (issue 333). A PPU thread that waits for a mutex
+ * used to spin and yield (SYNC_YIELD every 1000 spins). On a host with more
+ * runnable threads than logical CPUs each yield cost it its CPU for 1 to 3 ms,
+ * and on the Steam Deck one PPU worker of Havok was runnable for 73 % of each
+ * long physics step. The thread now parks on the wait key of the mutex line
+ * after the same spin budget. SPU_LOCKLINE_WAIT=0 keeps the spin and yield.
+ * The order rules are in runtime/spu/spu_coherency.c. */
+extern int      spu_coh_wait_on(void);
+extern uint32_t spu_coh_wait_gen(uint32_t ea);
+extern void     spu_coh_wait_enter(uint32_t ea);
+extern void     spu_coh_wait_leave(uint32_t ea);
+extern int      spu_coh_wait_key(uint32_t ea, uint32_t gen, unsigned ms, long long* timeouts);
+extern void     spu_coh_wake_word(uint32_t ea);
+#ifdef SPU_COH_WAIT_TEST_HOOKS
+/* scripts/check_lock_wait.py names the point where a test forces the order of
+ * a release against a wait. */
+#define SPU_COH_HOOK_WORD_BEFORE_WAIT 4
+void spu_coh_wait_test_hook(int point);
+#define SPU_COH_WAIT_HOOK(p) spu_coh_wait_test_hook(p)
+unsigned long spu_coh_wait_test_ms(int kind);
+#define SYNC_WAIT_MS spu_coh_wait_test_ms(1)
+#else
+#define SPU_COH_WAIT_HOOK(p) ((void)0)
+#define SYNC_WAIT_MS 1      /* a release through a path without a wake costs one timeout */
+#endif
+static atomic_llong g_sync_wait_parks, g_sync_wait_timeouts;
+
 static int sync_cas(CellSyncMutex* m, uint32_t ea, uint32_t* expected, uint32_t desired)
 {
     spu_lockline_lock();
     int ok = atomic_compare_exchange_strong(&m->lock, expected, desired);
     if (ok && spu_coh_is_reserved(ea)) spu_coh_notify_write(ea);
     spu_lockline_unlock();
+    if (ok) spu_coh_wake_word(ea);   /* a PPU thread parked on this mutex */
     return ok;
+}
+
+/* Park until the ticket is served. Three steps in a fixed order: read the
+ * generation of the key, count this thread, then re-read the word under the
+ * lock-line lock. A writer changes the word under that lock and looks for
+ * waiters inside it, or after its locked release. So the writer sees this
+ * thread, or this thread sees the word of the writer. */
+static void sync_wait_ticket(CellSyncMutex* m, uint32_t ea, uint16_t ticket)
+{
+    SPU_COH_WAIT_HOOK(SPU_COH_HOOK_WORD_BEFORE_WAIT);
+    uint32_t gen = spu_coh_wait_gen(ea);
+    spu_coh_wait_enter(ea);
+    atomic_fetch_add(&g_sync_wait_parks, 1);
+    spu_lockline_lock();
+    uint32_t g = sync_bswap32(atomic_load(&m->lock));
+    spu_lockline_unlock();
+    if ((uint16_t)(g >> 16) != ticket)
+        (void)spu_coh_wait_key(ea, gen, SYNC_WAIT_MS, (long long*)&g_sync_wait_timeouts);
+    spu_coh_wait_leave(ea);
 }
 
 s32 cellSyncMutexInitialize(CellSyncMutex* mutex)
@@ -93,6 +141,7 @@ s32 cellSyncMutexInitialize(CellSyncMutex* mutex)
     atomic_store(&mutex->lock, 0);   /* m_freed = m_order = 0 -> free */
     if (spu_coh_is_reserved(_ea)) spu_coh_notify_write(_ea);
     spu_lockline_unlock();
+    spu_coh_wake_word(_ea);          /* the mutex is free again: parked waiters re-read */
     return CELL_OK;
 }
 
@@ -124,7 +173,7 @@ s32 cellSyncMutexLock(CellSyncMutex* mutex)
                                       _ea, SYNC_TID(), ticket);
             return CELL_OK;
         }
-        if (++spins > 1000) { SYNC_YIELD(); spins = 0; }
+        if (++spins > 1000) { spins = 0; if (spu_coh_wait_on()) sync_wait_ticket(mutex, _ea, ticket); else SYNC_YIELD(); }
     }
 }
 

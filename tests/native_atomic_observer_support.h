@@ -23,6 +23,7 @@ void spu_lockline_unlock(void);
 void spu_coh_notify_write(uint32_t);
 void spu_taskset_line_committed(uint32_t);
 void spu_lockguard_check(spu_context*,uint32_t,const uint8_t*,uint32_t,const char*);
+void spu_coh_spin_backoff(spu_context*,uint32_t,const uint8_t*,const uint8_t*);
 int mfc_ea_range_committed(uint32_t,uint32_t);
 void yz_lockstep_tick(spu_context*);
 void spu_coh_reserve(spu_context*,uint32_t);

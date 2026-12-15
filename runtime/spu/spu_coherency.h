@@ -74,6 +74,48 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self);
  * this at zero is a coherence miss; nonzero moves the question downstream. */
 extern unsigned long g_spu_lr_raise;
 
+/* ---- Blocking waits (issue 333). Windows builds park a host thread that waits
+ * for the lock-line lock, for a cellSync mutex ticket or for a change of one guest
+ * line after its spin budget: spu_lockline_lock and spu_coh_spin_backoff here,
+ * cellSyncMutexLock in libs/sync/cellSync.c. Other hosts keep the spins. ---- */
+
+/* Counters of the parks. */
+typedef struct spu_coh_wait_stat {
+    long long lock_waits;      /* parks of a waiter for the lock-line lock */
+    long long lock_timeouts;   /* parks that ended by the safety timeout, not by a wake */
+    long long lock_yields;     /* spin budgets that ended in a yield (SPU_LOCKLINE_WAIT=0) */
+    long long lock_reentry;    /* spin budgets of a holder that took the lock again (a guest bug) */
+    long long word_waits;      /* parks of a PPU thread that waits for a cellSync mutex ticket */
+    long long word_timeouts;
+    long long spin_waits;      /* parks of an SPU task thread that read one unchanged line again */
+    long long spin_timeouts;
+} spu_coh_wait_stat;
+void spu_coh_wait_stat_get(spu_coh_wait_stat* out);
+
+/* 1 unless SPU_LOCKLINE_WAIT=0: the lock-line lock and the cellSync mutex wait
+ * park. 0 on hosts without WaitOnAddress. */
+int spu_coh_wait_on(void);
+/* 1 unless SPU_GETLLAR_WAIT=0: an SPU task thread that polls one line parks. */
+int spu_coh_spin_wait_on(void);
+
+/* Wait keys, 64 for all lines. A waiter: spu_coh_wait_gen(), spu_coh_wait_enter(),
+ * re-read its condition, spu_coh_wait_key(), spu_coh_wait_leave(). A writer of a
+ * line calls spu_coh_wake_line() after its write. spu_coherency.c has the order rules. */
+uint32_t spu_coh_wait_gen(uint32_t ea);
+void spu_coh_wait_enter(uint32_t ea);
+void spu_coh_wait_leave(uint32_t ea);
+/* Park until the generation of the key of the line differs from `gen`. Returns 1 when it does. */
+int spu_coh_wait_key(uint32_t ea, uint32_t gen, unsigned ms, long long* timeouts);
+/* Wake the parked waiters of the line of `ea` after a write to it. One plain load when nobody waits. */
+void spu_coh_wake_word(uint32_t ea);
+
+/* Unchanged reads of one line before an SPU task thread parks. */
+#define SPU_COH_SPIN_STREAK 1024
+/* Call after a GETLLAR copied `ls_line` and released the lock-line lock. An SPU task
+ * thread parks here after it read the same unchanged line SPU_COH_SPIN_STREAK times
+ * again, until a writer of the line wakes it. A SPURS policy module never parks. */
+void spu_coh_spin_backoff(spu_context* ctx, uint32_t ea, const uint8_t* ls_line, const uint8_t* mem_line);
+
 #ifdef __cplusplus
 }
 #endif

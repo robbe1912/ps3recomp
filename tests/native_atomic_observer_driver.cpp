@@ -24,6 +24,8 @@ void spu_taskset_line_committed(uint32_t){assert(!fixture_lock_held);taskset_not
 void spu_lockguard_check(spu_context*,uint32_t,const uint8_t*,uint32_t,const char*){
     assert(fixture_lock_held);
 }
+/* The SPU task back-off runs after the unlock of the GETLLAR (issue 333). */
+void spu_coh_spin_backoff(spu_context*,uint32_t,const uint8_t*,const uint8_t*){assert(!fixture_lock_held);}
 /* Reserve more address space than the authored committed range, like the VM. */
 int mfc_ea_range_committed(uint32_t ea,uint32_t n){return ea<=4096&&n<=4096-ea;}
 void yz_lockstep_tick(spu_context*){}
