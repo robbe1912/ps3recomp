@@ -5692,6 +5692,10 @@ skip_dump_consider: ;
                 fprintf(stderr, "[rsxcap] invalid RSX_CAP_SCREEN_ONLY (expected 0 or 1)\n");
                 abort();
             }
+            if (!rsx_capture_schedule_wall_clock(&s_cap, getenv("RSX_CAP_WALL_MS"))) {
+                fprintf(stderr, "[rsxcap] invalid RSX_CAP_WALL_MS (expected 1..60000 ms)\n");
+                abort();
+            }
             const char* mode = getenv("RSX_CAP_BACKBUFFER_ONLY");
             if (mode && (strcmp(mode, "0") && (strcmp(mode, "1") || !s_cap.screen_only))) {
                 fprintf(stderr, "[rsxcap] RSX_CAP_BACKBUFFER_ONLY requires 0 or 1 with screen capture enabled\n");
@@ -5720,7 +5724,8 @@ skip_dump_consider: ;
         }
         u32 index;
         unsigned reason = rsx_capture_schedule_next(&s_cap, s_d3d.frame_count,
-            s_dbg_last_draws > 0, s_present_this_frame, &index);
+            s_dbg_last_draws > 0, s_present_this_frame,
+            s_cap.wall_ms ? (uint64_t)(perf_now() * 1000.0) : 0, &index);
         if (reason)
             rsx_capture_frame(fi, s_dbg_last_draws, index,
                 backbuffer_only && !s_cap.presented_mode && reason == RSX_CAPTURE_SCHEDULED);
