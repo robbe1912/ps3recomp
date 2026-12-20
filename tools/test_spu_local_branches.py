@@ -9,7 +9,10 @@ as local gotos.
   3. --max-group-insns and --keep-hops keep their transfers on the drain loop;
   4. thirty random control-flow graphs pass the oracle with a random cap and
      a random kept guest PC, and no local transfer goes back;
-  5. both lifts reach the state the interpreter reaches (needs a C compiler).
+  5. --plain-chunks keeps the listed chunk plain: its function text equals
+     the drain-hop lift, the transfers into it and out of it stay hops, and a
+     listed PC that is not a chunk start stops the lifter;
+  6. all lifts reach the state the interpreter reaches (needs a C compiler).
 """
 import argparse
 import os
@@ -165,6 +168,15 @@ def with_base_prefix(folder, out):
     return copy
 
 
+def function_text(folder, prefix, pc):
+    """The lines of one chunk function of one lift, from its header to its
+    closing brace. The entry functions of a region member hold one call."""
+    lines = (folder / 'spu_recomp.c').read_text().split('\n')
+    header = 'void %s_spu_func_%08X(spu_context* ctx) {' % (prefix, pc)
+    start = lines.index(header)
+    return lines[start:lines.index('}', start) + 1]
+
+
 def verdict(base, new):
     """Exit status of the oracle CLI for two lifted files."""
     result = subprocess.run([sys.executable, str(ORACLE), str(base / 'spu_recomp.c'),
@@ -203,7 +215,8 @@ def random_program(rng):
     return '\n'.join(lines)
 
 
-def execute(out, folders, words):
+def execute(out, folders, words, titles=('drain-hop lift', 'local-branches lift',
+                                         'plain-chunk lift')):
     """Compile both lifts with the runtime and run them against the interpreter.
     A missing compiler skips the step, except under CI=1."""
     compiler = ((os.environ.get('MV_CLANG') or shutil.which('clang-cl')) if os.name == 'nt'
@@ -225,7 +238,9 @@ def execute(out, folders, words):
                   + ','.join('%s_spu_func_%s' % (n, entry) for n in folders) + '};')
     header.append('static void (*const registrations[VARIANTS])(void) = {'
                   + ','.join('%s_spu_recomp_register' % n for n in folders) + '};')
-    header.append('static const char* const names[VARIANTS] = {"drain-hop lift", "local-branches lift"};')
+    assert len(titles) >= len(folders)
+    header.append('static const char* const names[VARIANTS] = {'
+                  + ','.join('"%s"' % title for title in titles[:len(folders)]) + '};')
     (out / 'local_branches_programs.h').write_text('\n'.join(header) + '\n')
 
     spu = ROOT / 'runtime/spu'
@@ -256,9 +271,9 @@ def execute(out, folders, words):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_'))}
     stdout = run([binary], env=env, cwd=out)
-    final = 'PASS 2 lifts of one guest program reach the interpreter state: drain hops and local gotos'
+    final = 'PASS %d lifts of one guest program reach the interpreter state: drain hops and local gotos' % len(folders)
     assert final in stdout, stdout
-    record('both lifts reach the interpreter state (GPR, local store, PC, status)')
+    record('%d lifts reach the interpreter state (GPR, local store, PC, status)' % len(folders))
 
 
 def main():
@@ -343,6 +358,35 @@ def main():
         assert kept.pc_index[labels['loop'] + 4].kind == 'clgoto'     # brnz r3, body
         record('--max-group-insns caps the region; --keep-hops keeps the branch to the listed guest PC')
 
+        # 3b. A plain chunk. `leaf` is a region member without the option: its
+        # branch to `leaf2` and its fall-through into `leaf2` are local, and
+        # the call from `body` goes to its entry function. With `leaf` listed,
+        # both transfers stay hops and the function has the text of the base
+        # lift, so a host binding that wraps the entry function sees each way in.
+        plain = lift(out, 'lbplain', '--local-branches', '--plain-chunks', '0x%X' % labels['leaf'])
+        code, text = verdict(base, with_base_prefix(plain, out))
+        assert code == 0, text
+        sites['plain'] = oracle.site_counts(oracle.parse(plain / 'spu_recomp.c'))
+        assert (sites['plain']['local_sites'], sites['plain']['drain_sites']) == (5, 4), sites['plain']
+        renamed = out / 'prefix_lbplain'
+        assert function_text(renamed, 'lbase', labels['leaf']) == function_text(base, 'lbase', labels['leaf'])
+        assert function_text(renamed, 'lbase', labels['save']) != function_text(base, 'lbase', labels['save'])
+        text = (renamed / 'spu_recomp.c').read_text()
+        assert 'loc_%08X' % labels['leaf'] not in text                  # no label, no goto
+        assert '{ ctx->pc = 0x%X; }' % labels['leaf'] not in text       # no fall-through tail
+        # The call from `body` reaches the entry function, as in the base lift.
+        assert text.count('lbase_spu_func_%08X(ctx)' % labels['leaf']) == 1
+        assert text.count('lbase_spu_func_%08X;' % labels['leaf2']) == 2  # the branch and the tail of `leaf` hop
+        record('--plain-chunks: the listed chunk keeps the text of the drain-hop lift; '
+               'no goto or fall-through leads into it')
+        # A listed PC that is not a chunk start stops the lifter.
+        result = subprocess.run([sys.executable, str(LIFTER), '--auto-functions', str(out / 'program.elf'),
+                                 '-o', str(out / 'lbbad'), '--symbol-prefix', 'lbbad_',
+                                 '--local-branches', '--plain-chunks', '0x%X' % (labels['leaf'] + 4)],
+                                capture_output=True, text=True)
+        assert result.returncode != 0 and 'not chunk starts' in result.stderr, result.stderr[-2000:]
+        record('--plain-chunks rejects a PC that is not a chunk start')
+
         # 4. Random control-flow graphs. Each one is lifted without the
         # option and with it, a random cap and a random kept guest PC.
         rng = random.Random(7)
@@ -375,8 +419,8 @@ def main():
         record('oracle: 30 random control-flow graphs pass; %d form regions, %d transfers are local; '
                'no local transfer goes back' % (formed, localized))
 
-        # 5. Both lifts run.
-        execute(out, {'lbase': base, 'lbnew': local}, words)
+        # 5. All lifts run.
+        execute(out, {'lbase': base, 'lbnew': local, 'lbplain': plain}, words)
     except AssertionError:
         print('Output kept for diagnosis: ' + str(out), file=sys.stderr)
         raise

@@ -76,6 +76,7 @@ int main(void) {
         check_result(&ctx);
         same_state(&ctx, &reference, names[v]);
     }
-    puts("PASS 2 lifts of one guest program reach the interpreter state: drain hops and local gotos");
+    printf("PASS %d lifts of one guest program reach the interpreter state: drain hops and local gotos\n",
+           VARIANTS);
     return 0;
 }

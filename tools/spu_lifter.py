@@ -392,7 +392,7 @@ def falls_through(last_insn, end, func_starts) -> bool:
             and end in func_starts)
 
 
-def chunk_transfers(insns, bounds, func_starts, keep=()) -> set:
+def chunk_transfers(insns, bounds, func_starts, keep=(), plain=()) -> set:
     """Direct transfers that leave a chunk for a LATER chunk, as a set of
     (chunk start, target chunk start). These are the transfers that
     --local-branches can turn into gotos.
@@ -403,8 +403,14 @@ def chunk_transfers(insns, bounds, func_starts, keep=()) -> set:
     least once per iteration, as before.
 
     `keep` holds guest PCs that the host must see at a hop (stack-reset
-    entries registered with spu_register_stack_reset_entry)."""
+    entries registered with spu_register_stack_reset_entry).
+
+    `plain` holds the start PCs of the chunks that stay plain: no transfer
+    into or out of such a chunk becomes a goto, so the chunk keeps the text
+    of the lift without --local-branches and every path into it goes through
+    its entry function (a host binding can replace that function)."""
     keep = set(keep)
+    plain = set(plain)
     ends = dict(bounds)
     starts = sorted(ends)
     chunks = {s: [] for s in ends}
@@ -423,11 +429,13 @@ def chunk_transfers(insns, bounds, func_starts, keep=()) -> set:
             if mn not in ("br", "bra") and mn not in _COND_BR and not pc_getter:
                 continue
             tgt = SPULifter._branch_target(insn)
-            if tgt is not None and s < tgt and tgt not in keep and tgt in chunks:
+            if (tgt is not None and s < tgt and tgt not in keep
+                    and s not in plain and tgt not in plain and tgt in chunks):
                 later.add((s, tgt))
         # lift_function adds a tail call to the chunk at `e` when the chunk
         # runs into it.
-        if e not in keep and falls_through(body[-1] if body else None, e, chunks):
+        if (e not in keep and s not in plain and e not in plain
+                and falls_through(body[-1] if body else None, e, chunks)):
             later.add((s, e))
     return later
 
@@ -637,11 +645,11 @@ class SPULifter:
         self.regions: dict[int, list[int]] = {}
         self.region_members: dict[int, set[int]] = {}
 
-    def plan_regions(self, insns, bounds, max_insns, keep=()) -> int:
+    def plan_regions(self, insns, bounds, max_insns, keep=(), plain=()) -> int:
         """--local-branches: lift each region of plan_local_regions as one C
         function that the chunk functions of the region enter. Returns the
         number of transfers between chunks that become gotos."""
-        later = chunk_transfers(insns, bounds, self.func_starts, keep)
+        later = chunk_transfers(insns, bounds, self.func_starts, keep, plain)
         self.regions = plan_local_regions(bounds, later, max_insns)
         self.region_members = {s: {t for t in members if t > s}
                                for members in self.regions.values() for s in members}
@@ -1355,6 +1363,12 @@ def main() -> None:
                         "still reach through the drain loop with "
                         "--local-branches: the stack-reset entries of the image "
                         "(spu_register_stack_reset_entry).")
+    p.add_argument("--plain-chunks", default="",
+                   help="Comma-separated start PCs of chunks that stay plain "
+                        "with --local-branches: no transfer into or out of "
+                        "them is a goto, so their text equals the lift "
+                        "without the option. Use for the functions that a "
+                        "host binding replaces by text identity.")
     p.add_argument("--force-indirect", default="",
                    help="Comma-separated `bi $rN` addresses to emit as GENERIC "
                         "indirect dispatch, overriding the link-register-return "
@@ -1503,10 +1517,15 @@ def main() -> None:
     lifter.func_starts = {s for s, e in bounds}  # for fall-through tail-call chaining
     if args.local_branches:
         keep = {int(x, 0) for x in args.keep_hops.split(",") if x.strip()}
-        local = lifter.plan_regions(insns, bounds, args.max_group_insns, keep)
+        plain = sorted({int(x, 0) for x in args.plain_chunks.split(",") if x.strip()})
+        unknown = [hex(pc) for pc in plain if pc not in lifter.func_starts]
+        if unknown:
+            p.error(f"--plain-chunks names PCs that are not chunk starts: {', '.join(unknown)}")
+        local = lifter.plan_regions(insns, bounds, args.max_group_insns, keep, plain)
         print(f"  {len(lifter.regions)} local-branch region(s), {local} direct "
               f"transfer(s) between chunks lifted as gotos "
-              f"(--local-branches, max {args.max_group_insns} insns)")
+              f"(--local-branches, max {args.max_group_insns} insns), "
+              f"{len(plain)} plain chunk(s)")
     groups = {}
     if args.merge_chunks:
         seeds = {base}
