@@ -13,6 +13,9 @@ as local gotos.
      the drain-hop lift, the transfers into it and out of it stay hops, and a
      listed PC that is not a chunk start stops the lifter;
   6. all lifts reach the state the interpreter reaches (needs a C compiler).
+
+--static-only runs the steps 1 to 5 and prints one SKIP line for the step 6.
+A checkout without runtime/spu/tests can run the test that way.
 """
 import argparse
 import os
@@ -279,6 +282,8 @@ def execute(out, folders, words, titles=('drain-hop lift', 'local-branches lift'
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--keep', action='store_true', help='keep the output directory')
+    ap.add_argument('--static-only', action='store_true',
+                    help='do not compile and run the lifts (step 6)')
     args = ap.parse_args()
     out = Path(tempfile.mkdtemp(prefix='spu-local-branches-')).resolve()
     try:
@@ -419,8 +424,11 @@ def main():
         record('oracle: 30 random control-flow graphs pass; %d form regions, %d transfers are local; '
                'no local transfer goes back' % (formed, localized))
 
-        # 5. All lifts run.
-        execute(out, {'lbase': base, 'lbnew': local, 'lbplain': plain}, words)
+        # 6. All lifts run.
+        if args.static_only:
+            print('SKIP: --static-only: no lift was compiled or run', flush=True)
+        else:
+            execute(out, {'lbase': base, 'lbnew': local, 'lbplain': plain}, words)
     except AssertionError:
         print('Output kept for diagnosis: ' + str(out), file=sys.stderr)
         raise
