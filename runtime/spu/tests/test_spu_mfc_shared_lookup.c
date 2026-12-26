@@ -88,17 +88,17 @@ int main(void)
     /* Retain the pre-existing ownership, 48 live allocation lifetimes, real
      * stalled-list DMA, same-address reset and range cleanup regressions. */
     if (registry_previous_main()) return 1;
-    CHECK(s_mfc_slots == NULL);
+    CHECK(mfc_owner_count() == 0);
     fixture_lock = &s_mfc_claim_lock;
     spu_context* ctx = calloc(1, sizeof(*ctx));
     CHECK(ctx != NULL);
     (void)mfc_for(ctx);
     read_lock_case(ctx, 0);
     read_lock_case(ctx, 1);
-    CHECK(s_mfc_slots == NULL);
+    CHECK(mfc_owner_count() == 0);
     (void)mfc_for(ctx);
     read_lock_case(ctx, 2);
-    CHECK(s_mfc_slots == NULL);
+    CHECK(mfc_owner_count() == 0);
     free(ctx);
 
     /* All misses reach exclusive admission before any can publish. The
@@ -118,11 +118,10 @@ int main(void)
     CHECK(!atomic_load(&fixture_gate_timeout));
     for (int i = 0; i < 16; ++i) CHECK(req[i].engine == req[i & 1].engine);
     CHECK(req[0].engine && req[1].engine && req[0].engine != req[1].engine);
-    int nodes = 0;
-    for (spu_mfc_slot* slot = s_mfc_slots; slot; slot = slot->next) ++nodes;
-    CHECK(nodes == 2);
+    /* One engine per owner: no duplicated publication for the racing claims. */
+    CHECK(mfc_owner_count() == 2);
     for (int i = 0; i < 2; ++i) { spu_mfc_release(pair[i]); free(pair[i]); }
-    CHECK(s_mfc_slots == NULL);
+    CHECK(mfc_owner_count() == 0);
     printf("SPU MFC shared lookup: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
