@@ -50,8 +50,9 @@ XO = {"vmulouh": 72, "vadduws": 640, "vsubuws": 1664, "vadduhs": 576,
       "vmsumuhm": (3 << 6) | 38, "vmsumshm": (3 << 6) | 40}
 
 
-def _lift_one(mnemonic, operands):
-    raw = (4 << 26) | (4 << 21) | (1 << 16) | (2 << 11) | XO[mnemonic]
+def _lift_one(mnemonic, operands, raw=None):
+    if raw is None:
+        raw = (4 << 26) | (4 << 21) | (1 << 16) | (2 << 11) | XO[mnemonic]
     insns = [SimpleNamespace(addr=0x1000, mnemonic=mnemonic, operands=operands, raw=raw),
              SimpleNamespace(addr=0x1004, mnemonic="blr", operands="", raw=0x4E800020)]
     func = L.PPULifter().lift_function(insns, 0x1000, 0x1008)
@@ -170,6 +171,34 @@ def check_op(cc, mn, rng):
     return None
 
 
+def check_vsldoi(cc):
+    # Distinct byte values expose a swapped source or an incorrect shift.
+    lines = ["#include <stdint.h>", "#include <string.h>", _accessors(),
+             "int main(void) { struct { uint8_t vr[32][16]; } c, *ctx = &c;",
+             "  uint8_t expected[32][16];"]
+    registers = [bytes(range(16*i, 16*i+16)) for i in range(5)]
+    for sh in range(16):
+        for d, a, b in ((4, 1, 2), (1, 1, 2), (2, 1, 2), (1, 1, 1)):
+            raw = (4 << 26) | (d << 21) | (a << 16) | (b << 11) | (sh << 6) | 44
+            body = _lift_one("vsldoi", f"v{d},v{a},v{b},{sh}", raw)
+            want = (registers[a] + registers[b])[sh:sh+16]
+            lines.extend(["  {", f"    const uint8_t want[16] = {_carr(want)};",
+                          "    for (int i = 0; i < 32; ++i) for (int j = 0; j < 16; ++j)",
+                          "      ctx->vr[i][j] = (uint8_t)(16*i + j);",
+                          "    memcpy(expected, ctx->vr, sizeof expected);",
+                          f"    memcpy(expected[{d}], want, 16);", body,
+                          f"    if (memcmp(ctx->vr, expected, sizeof expected)) return {sh+1};",
+                          "  }"])
+    lines.append("  return 0; }")
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "shift.c"
+        src.write_text("\n".join(lines))
+        exe = Path(td) / ("shift.exe" if os.name == "nt" else "shift")
+        for flags in ([], ["-DPPU_VX_SCALAR"]):
+            subprocess.run([cc, "-std=c11", "-O2", *flags, str(src), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+
 def test_vmx_big_endian_lanes():
     cc = shutil.which(os.environ.get("CC", "cc")) or shutil.which("clang") or shutil.which("gcc")
     if cc is None:
@@ -177,6 +206,8 @@ def test_vmx_big_endian_lanes():
             raise SystemExit("FAIL: no C compiler found")
         print("skip test_vmx_big_endian_lanes: no C compiler")
         return
+    check_vsldoi(cc)
+    print("  ok   vsldoi: all shifts and destination aliases")
     rng = random.Random(214)
     errors = []
     for mn in OPS:

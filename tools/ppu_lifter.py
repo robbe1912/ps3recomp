@@ -414,6 +414,26 @@ static inline void ppu_vstu4(void* v, const uint32_t in[4]) {
     for (int i = 0; i < 4; i++) { uint32_t b = ppu_vbswap32(in[i]); memcpy(p + i*4, &b, 4); }
 }
 
+/* vsldoi takes bytes sh through sh+15 of a||b. Keep sh literal for the
+ * intrinsics. Read both sources before writing an overlapping destination. */
+#if !defined(PPU_VX_SCALAR) && (defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64))
+#include <emmintrin.h>
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#define ppu_vx_sldoi(d, a, b, sh) \\
+    _mm_storeu_si128((__m128i*)(d), _mm_alignr_epi8(_mm_loadu_si128((const __m128i*)(b)), \\
+                                                    _mm_loadu_si128((const __m128i*)(a)), (sh)))
+#else
+#define ppu_vx_sldoi(d, a, b, sh) \\
+    _mm_storeu_si128((__m128i*)(d), _mm_or_si128(_mm_srli_si128(_mm_loadu_si128((const __m128i*)(a)), (sh)), \\
+                                                 _mm_slli_si128(_mm_loadu_si128((const __m128i*)(b)), 16 - (sh))))
+#endif
+#else
+static inline void ppu_vx_sldoi(void* d, const void* a, const void* b, int sh) {
+    uint8_t tmp[32]; memcpy(tmp, a, 16); memcpy(tmp + 16, b, 16); memcpy(d, tmp + sh, 16);
+}
+#endif
+
 /* The guest timebase (mftb/mftbu): one global monotonic clock scaled to the
  * PS3's 79.8 MHz, provided by the runtime (runtime/syscalls/sys_timer.c). */
 #ifdef __cplusplus
@@ -2991,9 +3011,8 @@ class PPULifter:
             va = int(ops[1][1:])
             vb = int(ops[2][1:])
             sh = int(ops[3])  # numeric shift count (disasm emits plain number)
-            return (f"{{ uint8_t tmp[32]; "
-                    f"memcpy(tmp, &ctx->vr[{va}], 16); memcpy(tmp+16, &ctx->vr[{vb}], 16); "
-                    f"memcpy(&ctx->vr[{vd}], tmp + {sh}, 16); }}")
+            return (f"ppu_vx_sldoi(&ctx->vr[{vd}], &ctx->vr[{va}], "
+                    f"&ctx->vr[{vb}], {sh});")
 
         # VMX integer multiply-accumulate
         # ---- halfword/word ops with big-endian lane semantics ----
