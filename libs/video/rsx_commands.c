@@ -32,6 +32,7 @@ static rsx_backend* s_backend = NULL;
  * reports it as reached; cellGcmSys mirrors this into the guest control
  * register after each drain so those waits (cellGcmFinish / wait-label) unblock. */
 u32 g_rsx_last_reference = 0;
+void (*g_rsx_before_progress)(int what);
 
 void rsx_set_backend(rsx_backend* backend)
 {
@@ -540,12 +541,14 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
          * 0x00010000 != 1 and spun forever (gcm/cube sample hang after init).
          * Apply the same swap the hardware does so the pre-swap cancels out. */
         u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
+        rsx_before_progress(RSX_PROGRESS_LABEL);
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
         { static int _l=0; if(_l++<8) fprintf(stderr,"[RSX] label write @0x%08X = 0x%08X (sync fence, raw 0x%08X)\n", VM_HLE_INJECT_BASE+(s_sem_off&0xFFFFFF), val, data); }
         return 0;
       }
       if (method == 0x1D74) {
         extern void vm_write32(uint32_t a, uint32_t v);
+        rsx_before_progress(RSX_PROGRESS_LABEL);
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
         return 0;
       } }
@@ -946,6 +949,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
      * GCM control register can report completion back to the guest and unblock
      * the spin. Class 0 (software) method, no subchannel state needed here. */
     if (method == 0x0050) {
+        rsx_before_progress(RSX_PROGRESS_REFERENCE);
         g_rsx_last_reference = data;
         return 0;
     }
