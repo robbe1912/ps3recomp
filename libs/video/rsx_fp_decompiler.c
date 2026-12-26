@@ -491,8 +491,9 @@ static int fp_export_target(u32 index, int half)
 /* NV40's fp16/fp32 names overlap one physical register file. H(2*N).xy
  * occupy the low/high halfwords of R(N).x; .zw occupy R(N).y, and the
  * next H register occupies R(N).zw. Synchronize only a written lane so
- * masks and false predicates preserve every untouched bit. */
-static void emit_alias_lane(Out* o, u32 index, int half, char component)
+ * masks and false predicates preserve every untouched bit. With `raw`, an R
+ * lane takes its bits from _b (raw_move below) instead of the float in r. */
+static void emit_alias_lane(Out* o, u32 index, int half, char component, int raw)
 {
     static const char lanes[] = "xyzw";
     const u32 ch = (u32)(strchr(lanes, component) - lanes);
@@ -511,12 +512,16 @@ static void emit_alias_lane(Out* o, u32 index, int half, char component)
     } else {
         const u32 hi = index * 2 + ch / 2;
         const char hc0 = lanes[(ch & 1u) * 2], hc1 = lanes[(ch & 1u) * 2 + 1];
+        char bits[96];
+        if (raw) snprintf(bits, sizeof(bits), "      rb[%u].%c = _b.%c; r[%u].%c = asfloat(_b.%c);\n",
+                          index, component, component, index, component, component);
+        else     snprintf(bits, sizeof(bits), "      rb[%u].%c = asuint(r[%u].%c);\n",
+                          index, component, index, component);
         snprintf(line, sizeof(line),
-            "      rb[%u].%c = asuint(r[%u].%c);\n"
+            "%s"
             "      h[%u].%c = f16tof32(rb[%u].%c & 65535u);\n"
             "      h[%u].%c = f16tof32(rb[%u].%c >> 16);\n",
-            index, component, index, component,
-            hi, hc0, index, component, hi, hc1, index, component);
+            bits, hi, hc0, index, component, hi, hc1, index, component);
     }
     out_puts(o, line);
 }
@@ -917,6 +922,19 @@ static int rsx_fp_decompile_internal(
             static const char* scale_txt[8] = { "", " * 2.0", " * 4.0", " * 8.0",
                                                 "", " / 2.0", " / 4.0", " / 8.0" };
 
+            /* An unmodified MOV between R registers copies raw bits. A lane can
+             * hold two packed halves, and a program copies a register onto
+             * itself between the writes of its halves. While the high half is
+             * still 0, the lane read as one float is a denormal. FXC takes a
+             * denormal for 0 and then folds the low half to 0: MotorStorm's
+             * wall program lost N.L that way, and with it the whole sun term
+             * and three of its four shadow samples. */
+            const int raw_move = opcode == OP_MOV && !dst_half && s0.type == FP_REG_TYPE_TEMP &&
+                                 !s0.half && !s0.abs && !s0.negate && !*sat && !*scale_txt[res_scale];
+            char raw_bits[64] = "";
+            if (raw_move)
+                snprintf(raw_bits, sizeof(raw_bits), " uint4 _b = rb[%u].%s;", s0.index, s0.swz);
+
             /* Broadcast the result to float4 first so the write-mask picks the
              * CORRESPONDING components: `dst.w = rhs` would HLSL-truncate a
              * vector rhs to its .x, but NV40 writes rhs.w to dst.w. Scalar
@@ -926,18 +944,18 @@ static int rsx_fp_decompile_internal(
                 /* Evaluate all sources before updating either alias view. */
                 char line[800];
                 snprintf(line, sizeof(line),
-                         "    { float4 _v = (float4)(%s)%s;%s %s[%u].%s = _v.%s;\n",
-                         rhs, scale_txt[res_scale], sat, reg, dst_idx, m, m);
+                         "    { float4 _v = (float4)(%s)%s;%s%s %s[%u].%s = _v.%s;\n",
+                         rhs, scale_txt[res_scale], sat, raw_bits, reg, dst_idx, m, m);
                 out_puts(&o, line);
                 for (const char* lane = m; *lane; ++lane)
-                    emit_alias_lane(&o, dst_idx, dst_half, *lane);
+                    emit_alias_lane(&o, dst_idx, dst_half, *lane, raw_move);
                 out_puts(&o, "    }\n");
             } else {
                 /* Predicated and/or CC-writing instruction. */
                 char buf[1200];
                 snprintf(buf, sizeof(buf),
-                         "    { float4 _v = (float4)(%s)%s;%s\n",
-                         rhs, scale_txt[res_scale], sat);
+                         "    { float4 _v = (float4)(%s)%s;%s%s\n",
+                         rhs, scale_txt[res_scale], sat, raw_bits);
                 out_puts(&o, buf);
                 if (has_dest) {
                     if (is_uncond) {
@@ -962,7 +980,7 @@ static int rsx_fp_decompile_internal(
                                     *lane, reg, dst_idx, *lane, *lane);
                                 out_puts(&o, buf);
                             }
-                            emit_alias_lane(&o, dst_idx, dst_half, *lane);
+                            emit_alias_lane(&o, dst_idx, dst_half, *lane, raw_move);
                             if (!is_uncond) out_puts(&o, "      }\n");
                         }
                     }
