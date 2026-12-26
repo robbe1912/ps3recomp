@@ -115,11 +115,32 @@ static void cpu_surface_fence_block(ID3D12Fence *fence,HANDLE event,u64 value,co
  * (00A80500) and reads the 64x64 HDR exposure target (02A30480); the
  * launcher's --surface-prefetch 1 lists those three.
  * RSX_CPU_SURFACE_PREFETCH_LOG=1 prints used/waited/missed/copy counts. */
+/* Stale reads of listed surfaces. RSX_CPU_SURFACE_STALE lists up to four
+ * RSX surface offsets in the same form; none by default, so every read
+ * stays coherent. A listed surface is also a prefetch entry, and the two
+ * lists hold at most 4 distinct offsets.
+ * Once the guest bytes hold a complete copy of a listed surface, a CPU
+ * read keeps that copy when the surface has a newer generation, and the
+ * read waits for no fence. The read still notes the surface, so the
+ * refresh queues a copy of the current generation behind the next
+ * submitted batch, and a later refresh packs that copy once its fence
+ * passed. The read sees the surface as of one or two submitted batches
+ * earlier. A read before the first completed copy, a snapshot and the
+ * copy at retirement stay coherent.
+ * List only a surface whose reader does not need its current content. In
+ * MotorStorm races that is the 64x64 HDR exposure target (02A30480): the
+ * main thread reads one half-float of it in each frame and smooths it
+ * into a shader constant. Keep the deformation surface (01A80500) and the
+ * 1280x720 surface (00A80500) coherent: no reader of them is known to
+ * accept an older copy, and the deformation queries of the game rely on
+ * the order of writes and reads.
+ * The exit prints [CPUSURFACE_STALE] kept/landed/copy counts. */
 #define CPU_SURFACE_PREFETCH_MAX 4
 typedef struct CpuSurfacePrefetch {
     u32 off;
     int slot;                     /* tracked OffRT index, -1 none */
     int wanted;                   /* read since the last copy was queued */
+    int stale;                    /* RSX_CPU_SURFACE_STALE lists this surface */
     u32 address, pitch, w, width, height, format;   /* layout of the queued copy */
     u64 generation;               /* gpu_generation the queued copy holds, 0 none */
     u64 fence;                    /* prefetch fence value that completes it */
@@ -127,6 +148,7 @@ typedef struct CpuSurfacePrefetch {
     u64 readback_bytes;
     u32 readback_pitch;
     unsigned long long copies, used, waited, missed;
+    unsigned long long kept, landed;   /* reads that kept the guest copy; copies a refresh packed */
 } CpuSurfacePrefetch;
 static CpuSurfacePrefetch s_cpu_surface_prefetch[CPU_SURFACE_PREFETCH_MAX];
 static unsigned s_cpu_surface_prefetch_count;
@@ -156,6 +178,41 @@ static void cpu_surface_prefetch_configure(const char *list) {
         list++;
     }
 }
+#define CPU_SURFACE_STALE_MAX 4
+static u32 s_cpu_surface_stale[CPU_SURFACE_STALE_MAX];
+static unsigned s_cpu_surface_stale_count;
+static void cpu_surface_stale_configure(const char *list) {
+    s_cpu_surface_stale_count=0;
+    if(!list || !*list)return;
+    for(;;) {
+        u64 off=0;unsigned digits=0;int d;
+        while((d=cpu_surface_hex_digit(*list))>=0){off=off*16u+(u64)d;list++;
+            if(digits++==8)cpu_surface_fail("RSX_CPU_SURFACE_STALE (offsets are 1-8 hex digits)",E_INVALIDARG);}
+        if(!digits || (*list && *list!=',') || s_cpu_surface_stale_count==CPU_SURFACE_STALE_MAX)
+            cpu_surface_fail("RSX_CPU_SURFACE_STALE (up to 4 comma-separated hex offsets)",E_INVALIDARG);
+        for(unsigned i=0;i<s_cpu_surface_stale_count;i++)
+            if(s_cpu_surface_stale[i]==(u32)off)cpu_surface_fail("RSX_CPU_SURFACE_STALE (duplicate offset)",E_INVALIDARG);
+        s_cpu_surface_stale[s_cpu_surface_stale_count++]=(u32)off;
+        if(!*list)return;
+        list++;
+    }
+}
+/* The readback of a stale read is a prefetch copy: each listed surface
+ * gets a prefetch entry of its own. */
+static void cpu_surface_stale_attach(void) {
+    for(unsigned i=0;i<s_cpu_surface_stale_count;i++) {
+        u32 off=s_cpu_surface_stale[i];unsigned j=0;
+        while(j<s_cpu_surface_prefetch_count && s_cpu_surface_prefetch[j].off!=off)j++;
+        if(j==CPU_SURFACE_PREFETCH_MAX)
+            cpu_surface_fail("RSX_CPU_SURFACE_STALE (RSX_CPU_SURFACE_PREFETCH and RSX_CPU_SURFACE_STALE hold at most 4 distinct offsets)",E_INVALIDARG);
+        if(j==s_cpu_surface_prefetch_count) {
+            CpuSurfacePrefetch *e=&s_cpu_surface_prefetch[s_cpu_surface_prefetch_count++];
+            memset(e,0,sizeof *e);e->off=off;e->slot=-1;
+        }
+        s_cpu_surface_prefetch[j].stale=1;
+        fprintf(stderr,"[CPUSURFACE_STALE] enabled offset=%08X\n",(unsigned)off);
+    }
+}
 static void cpu_surface_prefetch_untrack(CpuSurfacePrefetch *e) {
     e->slot=-1;e->wanted=0;e->generation=0;e->fence=0;
     e->address=e->pitch=e->w=e->width=e->height=e->format=0;
@@ -180,24 +237,33 @@ static void cpu_surface_prefetch_note(const OffRT *r) {
     CpuSurfacePrefetch *e=cpu_surface_prefetch_entry(r);
     if(e)e->wanted=1;
 }
-/* Serve a read of r from its prefetched copy if that copy holds r's current
- * generation in r's current layout. Returns 1 when vm_base now holds it. */
-static int cpu_surface_prefetch_take(OffRT *r) {
+/* Nonzero when the copy of e does not have r's current layout. */
+static int cpu_surface_prefetch_moved(const CpuSurfacePrefetch *e,const OffRT *r,u32 width) {
+    return !width || width!=e->width || r->w!=e->w ||
+       r->cpu_address!=e->address || r->cpu_pitch!=e->pitch || r->h!=e->height || r->cpu_format!=e->format;
+}
+/* Pack the copy of e into the guest bytes of r; vm_base then holds that
+ * copy of generation `generation`. */
+static void cpu_surface_prefetch_pack(CpuSurfacePrefetch *e,OffRT *r,u64 generation) {
     extern uint8_t *vm_base;
-    CpuSurfacePrefetch *e=cpu_surface_prefetch_entry(r);
-    if(!e)return 0;
-    u32 width=cpu_surface_prefetch_width(r);
-    if(!e->generation || e->generation!=r->gpu_generation || !width || width!=e->width || r->w!=e->w ||
-       r->cpu_address!=e->address || r->cpu_pitch!=e->pitch || r->h!=e->height || r->cpu_format!=e->format){e->missed++;return 0;}
-    if(!cpu_surface_fence_reached(s_cpu_surface_prefetch_fence,e->fence)) {
-        e->waited++;cpu_surface_fence_block(s_cpu_surface_prefetch_fence,s_cpu_surface_prefetch_event,e->fence,"prefetch GPU fence wait");
-    }
     D3D12_RANGE range={0,(SIZE_T)e->readback_bytes};void *mapped=NULL;
     CPU_SURFACE_HR(e->readback->lpVtbl->Map(e->readback,0,&range,&mapped));
     if(!mapped || rsx_surface_readback_rows(vm_base+r->cpu_address,(size_t)((u64)r->cpu_pitch*r->h),r->cpu_pitch,
-        mapped,(size_t)e->readback_bytes,e->readback_pitch,width,r->h,r->cpu_format))cpu_surface_fail("prefetched surface packing",E_INVALIDARG);
+        mapped,(size_t)e->readback_bytes,e->readback_pitch,cpu_surface_prefetch_width(r),r->h,r->cpu_format))cpu_surface_fail("prefetched surface packing",E_INVALIDARG);
     D3D12_RANGE empty={0,0};e->readback->lpVtbl->Unmap(e->readback,0,&empty);
-    r->cpu_generation=r->gpu_generation;e->used++;
+    r->cpu_generation=generation;
+}
+/* Serve a read of r from its prefetched copy if that copy holds r's current
+ * generation in r's current layout. Returns 1 when vm_base now holds it. */
+static int cpu_surface_prefetch_take(OffRT *r) {
+    CpuSurfacePrefetch *e=cpu_surface_prefetch_entry(r);
+    if(!e)return 0;
+    u32 width=cpu_surface_prefetch_width(r);
+    if(!e->generation || e->generation!=r->gpu_generation || cpu_surface_prefetch_moved(e,r,width)){e->missed++;return 0;}
+    if(!cpu_surface_fence_reached(s_cpu_surface_prefetch_fence,e->fence)) {
+        e->waited++;cpu_surface_fence_block(s_cpu_surface_prefetch_fence,s_cpu_surface_prefetch_event,e->fence,"prefetch GPU fence wait");
+    }
+    cpu_surface_prefetch_pack(e,r,r->gpu_generation);e->used++;
     return 1;
 }
 /* Follow the surface at e->off. Returns it, or NULL when it is not live. */
@@ -252,6 +318,32 @@ static void cpu_surface_prefetch_issue(CpuSurfacePrefetch **entries,OffRT **surf
     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue,1,lists);
     CPU_SURFACE_HR(s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue,s_cpu_surface_prefetch_fence,++s_cpu_surface_prefetch_fence_value));
 }
+/* Stale reads that kept the guest copy, and copies a refresh packed. */
+static void cpu_surface_stale_print(void) {
+    for(unsigned i=0;i<s_cpu_surface_prefetch_count;i++) {
+        CpuSurfacePrefetch *e=&s_cpu_surface_prefetch[i];
+        if(e->stale)fprintf(stderr,"[CPUSURFACE_STALE] offset=%08X kept=%llu landed=%llu copies=%llu\n",
+            e->off,e->kept,e->landed,e->copies);
+    }
+}
+/* A read of r keeps the copy the guest bytes hold and waits for no fence:
+ * 1 when r is stale-listed and that copy is a complete copy of an older
+ * generation. */
+static int cpu_surface_stale_keep(OffRT *r) {
+    CpuSurfacePrefetch *e=cpu_surface_prefetch_entry(r);
+    if(!e || !e->stale || !r->cpu_generation || r->cpu_generation==r->gpu_generation)return 0;
+    e->kept++;
+    return 1;
+}
+/* Pack the completed copy of a stale-listed surface when it is newer than
+ * the copy the guest bytes hold and has r's current layout. It never waits
+ * for a copy: one still on the GPU lands at a later refresh. */
+static void cpu_surface_stale_land(CpuSurfacePrefetch *e,OffRT *r) {
+    if(!e->generation || e->generation<=r->cpu_generation || cpu_surface_prefetch_moved(e,r,cpu_surface_prefetch_width(r)))return;
+    if(!cpu_surface_fence_reached(s_cpu_surface_prefetch_fence,e->fence))return;
+    cpu_surface_prefetch_pack(e,r,e->generation);
+    e->landed++;
+}
 static void cpu_surface_prefetch_print(void) {
     for(unsigned i=0;i<s_cpu_surface_prefetch_count;i++) {
         CpuSurfacePrefetch *e=&s_cpu_surface_prefetch[i];
@@ -266,6 +358,7 @@ static void cpu_surface_prefetch_refresh(void) {
     CpuSurfacePrefetch *entries[CPU_SURFACE_PREFETCH_MAX];OffRT *surfaces[CPU_SURFACE_PREFETCH_MAX];unsigned count=0;
     for(unsigned i=0;i<s_cpu_surface_prefetch_count;i++) {
         CpuSurfacePrefetch *e=&s_cpu_surface_prefetch[i];OffRT *r=cpu_surface_prefetch_track(e);
+        if(r && e->stale)cpu_surface_stale_land(e,r);
         if(r && e->wanted && r->gpu_generation && r->gpu_generation!=e->generation && cpu_surface_prefetch_width(r)){entries[count]=e;surfaces[count++]=r;}
     }
     if(!count)return;
@@ -289,6 +382,8 @@ static void cpu_surface_prefetch_retire(OffRT *r) {
 }
 static void cpu_surface_prefetch_init(void) {
     cpu_surface_prefetch_configure(getenv("RSX_CPU_SURFACE_PREFETCH"));
+    cpu_surface_stale_configure(getenv("RSX_CPU_SURFACE_STALE"));
+    cpu_surface_stale_attach();
     const char *log=getenv("RSX_CPU_SURFACE_PREFETCH_LOG");
     s_cpu_surface_prefetch_log=log&&log[0]=='1'&&!log[1];
     s_cpu_surface_prefetch_fence_value=0;
@@ -307,12 +402,14 @@ static void cpu_surface_prefetch_shutdown(void) {
     if(!s_cpu_surface_prefetch_count)return;
     cpu_surface_fence_block(s_cpu_surface_prefetch_fence,s_cpu_surface_prefetch_event,s_cpu_surface_prefetch_fence_value,"prefetch GPU fence wait");
     if(s_cpu_surface_prefetch_log)cpu_surface_prefetch_print();
+    cpu_surface_stale_print();
     for(unsigned i=0;i<s_cpu_surface_prefetch_count;i++) {
         CpuSurfacePrefetch *e=&s_cpu_surface_prefetch[i];
         cpu_surface_prefetch_untrack(e);
         if(e->readback){e->readback->lpVtbl->Release(e->readback);e->readback=NULL;}
     }
     s_cpu_surface_prefetch_count=0;
+    s_cpu_surface_stale_count=0;
     if(s_cpu_surface_prefetch_list)s_cpu_surface_prefetch_list->lpVtbl->Release(s_cpu_surface_prefetch_list);
     if(s_cpu_surface_prefetch_alloc)s_cpu_surface_prefetch_alloc->lpVtbl->Release(s_cpu_surface_prefetch_alloc);
     if(s_cpu_surface_prefetch_fence)s_cpu_surface_prefetch_fence->lpVtbl->Release(s_cpu_surface_prefetch_fence);
@@ -395,6 +492,7 @@ static void cpu_surface_read(u32 address,u32 bytes) {
             if(s_cpu_surface_recording && r->gpu_generation && r->cpu_generation!=r->gpu_generation)cpu_surface_fail("CPU load requires pending recorded surface writes",E_FAIL);
             if(s_cpu_surface_profile_active)s_cpu_surface_profile_active->matched++;
             cpu_surface_prefetch_note(r);
+            if(cpu_surface_stale_keep(r))continue;
             cpu_surface_copy(r);
         }
     }

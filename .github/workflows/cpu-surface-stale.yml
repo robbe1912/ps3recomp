@@ -1,0 +1,32 @@
+name: Stale CPU surface reads
+on:
+  push:
+    branches: [master, main, combined, 'codex/**']
+    paths: ['libs/video/rsx_cpu_surface.inc', 'libs/video/rsx_d3d12_backend.c', 'libs/video/rsx_surface_readback.h', 'libs/video/tests/*surface_stale*', 'libs/video/tests/cpu_surface_fake_*.h', 'tools/test_cpu_surface_stale.py', '.github/workflows/cpu-surface-stale.yml']
+  pull_request:
+    paths: ['libs/video/rsx_cpu_surface.inc', 'libs/video/rsx_d3d12_backend.c', 'libs/video/rsx_surface_readback.h', 'libs/video/tests/*surface_stale*', 'libs/video/tests/cpu_surface_fake_*.h', 'tools/test_cpu_surface_stale.py', '.github/workflows/cpu-surface-stale.yml']
+  workflow_dispatch:
+jobs:
+  stale:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - run: python tools/test_cpu_surface_stale.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stale-surface-${{ matrix.os }}
+          path: |
+            build/cpu-surface-stale-tests/**/*.log
+            build/cpu-surface-stale-tests/**/*.json
+          retention-days: 5
