@@ -485,6 +485,7 @@ typedef struct {
     u32                   tex_src_offset;       /* guest RSX offset of atlas    */
     int                   tex_bound;            /* a texture is bound for draws */
     int                   tex_dirty;            /* re-upload needed this frame  */
+    int                   tex_skipped;          /* a bound atlas was not uploaded: no record sampled it */
 
     /* Real RSX vertex-program path: the captured VP is decompiled to HLSL and
      * used as the vertex shader, fed the raw float4 attrib0 + the vp_c[]
@@ -2841,6 +2842,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx, unsigned reason, i
 }
 
 #include "rsx_d3d12_fallback.h"
+#include "rsx_d3d12_atlas.h"
 
 /* Decompile the captured RSX vertex program to HLSL and build the VP PSO
  * (decompiled VS + atlas alpha-test PS). One-shot per program. */
@@ -7092,7 +7094,8 @@ static void shader_prepare_draw(D3D12DrawRecord* dr,int use_pool)
 static ID3D12PipelineState* vp_select_draw_pso(const D3D12DrawRecord* dr,
                                                ID3D12PipelineState* compiled)
 {
-    return rsx_d3d12_fallback_select(compiled, s_d3d.tex_ready, dr->depth_slot != 0,
+    return rsx_d3d12_fallback_select(compiled,
+        rsx_atlas_present(s_d3d.tex_ready, s_d3d.tex_skipped), dr->depth_slot != 0,
         s_d3d.pipeline_state_vp, s_d3d.pipeline_state_vp_color,
         s_d3d.pipeline_state_vp_no_depth, s_d3d.pipeline_state_vp_color_no_depth);
 }
@@ -7171,6 +7174,7 @@ static void render_frame(void)
     if (phase_on()) s_phase.drain = perf_now() - ph0;
     phase_gpu_collect();
 
+    int atlas_sampled = 0;   /* a record of this batch samples the legacy atlas */
     /* Resolve depth resources before recording. No color-target change
      * discards an existing guest depth surface. Only records that test or
      * clear depth/stencil get an attachment: colour-only records keep stale
@@ -7183,6 +7187,7 @@ static void render_frame(void)
         _prev_depth_res[_di] = s_d3d.depth_cache.surfaces[_di].resource;
     for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; ++d) {
         D3D12DrawRecord* dr = &s_d3d.draws[d];
+        atlas_sampled |= rsx_atlas_sampled(dr->is_vp, dr->is_clear, dr->textured);
         if (!dr->is_vp) continue;
         if (!rsx_d3d12_depth_required(dr->is_clear, dr->clear_flags, (uint32_t)dr->ds_key)) {
             dr->depth_slot = 0;
@@ -7269,8 +7274,21 @@ static void render_frame(void)
      * every bind), not just once. Uploading only on first bind left every glyph
      * added after frame 1 sampling stale texels -> torn text. The backend is
      * synchronous (wait_for_gpu each frame), so recreating the resource per
-     * dirty frame is safe. */
-    if (s_d3d.tex_bound && (!s_d3d.tex_ready || s_d3d.tex_dirty) && s_d3d.srv_heap && s_d3d.pipeline_state_tex) {
+     * dirty frame is safe.
+     *
+     * Only when a record of this batch samples it (rsx_d3d12_atlas.h). A title
+     * that draws with vertex programs reads its B8 textures through their own
+     * slots. RSX_ATLAS_ALWAYS=1 uploads it for each batch, as before. */
+    int atlas = RSX_ATLAS_KEEP;
+    if (s_d3d.srv_heap && s_d3d.pipeline_state_tex &&
+        rsx_atlas_stale(s_d3d.tex_bound, s_d3d.tex_ready, s_d3d.tex_dirty, s_d3d.tex_skipped)) {
+        static int always = -1;
+        if (always < 0) { const char* e = getenv("RSX_ATLAS_ALWAYS"); always = e && e[0] == '1'; }
+        atlas = rsx_atlas_plan(s_d3d.tex_bound, s_d3d.tex_ready, s_d3d.tex_dirty,
+                               s_d3d.tex_skipped, always || atlas_sampled);
+        if (atlas == RSX_ATLAS_SKIP) s_d3d.tex_skipped = 1;
+    }
+    if (atlas == RSX_ATLAS_UPLOAD) {
         extern uint8_t* vm_base;
         u32 w = s_d3d.tex_w, h = s_d3d.tex_h;
         u32 pitch = (w + 255) & ~255u;   /* D3D12 requires 256-byte row pitch */
@@ -7341,6 +7359,7 @@ static void render_frame(void)
                 s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_d3d.tex_resource, &sv, sh);
 
                 s_d3d.tex_ready = 1;
+                s_d3d.tex_skipped = 0;
                 s_d3d.tex_dirty = 0;   /* content now in sync with guest atlas */
                 { static int _au = 0; if (_au++ < 3)
                     printf("[D3D12] atlas uploaded (%ux%u R8) -> textured\n", w, h); }
@@ -8032,8 +8051,8 @@ static void render_frame(void)
         /* Textured geometry (dbgfont atlas) uses the sampling PS; untextured 3D
          * (vkcube) uses the colour-only PS. Fall back to whichever exists. */
         ID3D12PipelineState* vpso =
-            (s_d3d.tex_ready && s_d3d.pipeline_state_vp) ? s_d3d.pipeline_state_vp
-                                                         : s_d3d.pipeline_state_vp_color;
+            (rsx_atlas_present(s_d3d.tex_ready, s_d3d.tex_skipped) && s_d3d.pipeline_state_vp)
+                ? s_d3d.pipeline_state_vp : s_d3d.pipeline_state_vp_color;
         if (!vpso) vpso = s_d3d.pipeline_state_vp;
         { static int cap = -1, n = 0;
           if (cap < 0) { const char* e = getenv("VP_SUBMIT"); cap = e ? atoi(e) : 0; }
@@ -11511,6 +11530,7 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
         if (s_d3d.tex_w != width || s_d3d.tex_h != height) {
             /* dims changed -> resource must be (re)created in render_frame */
             s_d3d.tex_ready = 0;
+            s_d3d.tex_skipped = 0;
         }
         s_d3d.tex_w     = width;
         s_d3d.tex_h     = height;

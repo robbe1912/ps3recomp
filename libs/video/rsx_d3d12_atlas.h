@@ -1,0 +1,48 @@
+/* When the legacy atlas texture (descriptor 0, R8) must be uploaded.
+ *
+ * Only a record without a vertex program samples it (textured, pipeline
+ * state "tex"). A record with a vertex program samples its own descriptor
+ * window, which vp_upload_tex_slot fills, also for a B8 texture. A bind of any
+ * B8 texture marks the atlas dirty, so a title that draws with vertex programs
+ * and binds one B8 texture per frame paid two resource creations and a full
+ * copy per frame for a texture that no draw sampled.
+ *
+ * rsx_atlas_plan() gives what a batch does with the atlas:
+ *   RSX_ATLAS_KEEP    nothing to do: not bound, or the texture is current
+ *   RSX_ATLAS_UPLOAD  a record of the batch samples it: create and copy
+ *   RSX_ATLAS_SKIP    bound and out of date, but no record samples it
+ * After a skip the atlas stays dirty, and the caller sets `skipped`. The
+ * upload then happens in the first batch that needs it, also when another
+ * texture is bound by then. */
+#ifndef RSX_D3D12_ATLAS_H
+#define RSX_D3D12_ATLAS_H
+
+enum { RSX_ATLAS_KEEP = 0, RSX_ATLAS_UPLOAD = 1, RSX_ATLAS_SKIP = 2 };
+
+/* 1 when the atlas is out of date for a batch: the cheap test before the walk
+ * over the records. */
+static int rsx_atlas_stale(int bound, int ready, int dirty, int skipped)
+{
+    return (bound || skipped) && (!ready || dirty);
+}
+
+/* 1 when a record samples the atlas. */
+static int rsx_atlas_sampled(int is_vp, int is_clear, int textured)
+{
+    return !is_vp && !is_clear && textured;
+}
+
+static int rsx_atlas_plan(int bound, int ready, int dirty, int skipped, int sampled)
+{
+    if (!rsx_atlas_stale(bound, ready, dirty, skipped)) return RSX_ATLAS_KEEP;
+    return sampled ? RSX_ATLAS_UPLOAD : RSX_ATLAS_SKIP;
+}
+
+/* The fallback pipelines choose between the atlas and the colour pixel shader
+ * by "an atlas is uploaded". A skipped upload counts, so the choice does not
+ * change. */
+static int rsx_atlas_present(int ready, int skipped)
+{
+    return ready || skipped;
+}
+#endif
