@@ -712,14 +712,16 @@ static _Atomic u64 s_deform_reads;
 /* ---- a target that is gone ------------------------------------------------ */
 
 /* Renderer thread. No surface is in this record until the next paint binds
- * one: the reads and the copies of its range take the GPU path. The size
- * stays, deform_surface_get() compares it with the next surface. */
+ * one: the reads and the copies of its range take the GPU path. The binding
+ * and the size stay. A read of the game thread loads the sequence, then the
+ * image pointer, then the bytes; this change can fall between these loads.
+ * With the binding kept, that read stays inside the copy of the old binding,
+ * its last sequence check fails, and the game reads the GPU surface. The
+ * readers know an empty record by its sequence. */
 static void deform_record_empty(RsxDeformSurface* s)
 {
     if (!atomic_load_explicit(&s->sequence, memory_order_relaxed)) return;
     atomic_store_explicit(&s->sequence, 1, memory_order_seq_cst);
-    s->guest_address = s->mip_address = 0;
-    s->level = NULL;
     atomic_store_explicit(&s->sequence, 0, memory_order_release);
 }
 
@@ -974,10 +976,14 @@ static RsxDeformSurface* deform_surface_get(const D3D12DrawRecord* dr)
         deform_record_empty(s);   /* the track before had its deformation here */
         return NULL;
     }
-    if (s->guest_address == address && s->pitch == pitch && s->width == dr->rt_w
+    u64 sequence = atomic_load_explicit(&s->sequence, memory_order_relaxed);
+    /* An empty record takes the long path, also for its last binding: that
+     * path empties the records under the range again. Its copies of the
+     * shadow mode start again at the next batch end. */
+    if (sequence && s->guest_address == address && s->pitch == pitch && s->width == dr->rt_w
         && s->height == dr->rt_h)
         return s;
-    u64 sequence = atomic_load_explicit(&s->sequence, memory_order_relaxed);
+    if (!sequence) s->level = NULL;
     atomic_store_explicit(&s->sequence, sequence + 1, memory_order_relaxed);
     /* A reader of the game thread can still hold the private copies of the
      * last binding. They are released at this binding, one binding later. */
@@ -1726,7 +1732,10 @@ static void deform_shadow_start(RsxDeformSurface* s, OffRT* level, u64 frame)
  * that the game reads. */
 static void deform_shadow_compare(RsxDeformSurface* s)
 {
-    if (!s->ops[0] || s->compare_frames >= s_deform.log_frames) return;
+    /* An empty record must not start copies: the start would make it live
+     * with the binding of a target that is gone. */
+    if (!s->ops[0] || !atomic_load_explicit(&s->sequence, memory_order_relaxed)
+        || s->compare_frames >= s_deform.log_frames) return;
     u64 frame = s_d3d.frame_count;
     if (frame == s->compare_frame) return;      /* at most one compare a frame */
     OffRT* level = deform_off_rt(s->guest_address);
