@@ -116,6 +116,7 @@ static uint16_t s_cmp_free[CMP_PAGES];
 static unsigned s_cmp_free_n;
 static uint32_t* s_heat;       /* per page: window << 8 | faults in it */
 static int s_cmp_lock;
+static int s_cmp_full_said;    /* the full table is said once */
 
 static uint32_t now_ms(void)
 {
@@ -207,12 +208,14 @@ static void cmp_retire(size_t p)
  * the page first when it is hot. */
 static void cmp_arm(size_t p, size_t lo, size_t hi)
 {
+    int full = 0;
     uint8_t st = LOAD8(&s_state[p]);
     if (!(st & COMPARED) && !hot(p)) return;
     cmp_lock();
     if (!s_cmp_at[p]) {
         if (!s_cmp_free_n) { cmp_unlock(); return; }
         s_cmp_at[p] = (uint16_t)(s_cmp_free[--s_cmp_free_n] + 1u);
+        if (!s_cmp_free_n && !s_cmp_full_said) { full = 1; s_cmp_full_said = 1; }
         int taken = 0;
         st = LOAD8(&s_state[p]);
         while (!(st & (WATCHED | BUSY | PINNED | KERNEL_WRITER)) && !taken)
@@ -238,6 +241,9 @@ static void cmp_arm(size_t p, size_t lo, size_t hi)
         }
     }
     cmp_unlock();
+    /* At most CMP_PAGES pages hold a copy. A hot page without one keeps the
+     * normal watch: correct, with a fault for each write of its neighbour. */
+    if (full) fprintf(stderr, "[vm-watch] compared page table full: %u pages; other hot pages keep the normal watch\n", CMP_PAGES);
 }
 
 /* Whether bytes [lo, hi) of compared page `p` are those of the watch `epoch`. */
