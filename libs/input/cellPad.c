@@ -188,21 +188,41 @@ static void pad_poll_keyboard(void)
 }
 #endif
 
-static void pad_poll_xinput(void)
+/* XInput exposes 4 ports (0..3). Polling a disconnected port walks the Windows
+ * PnP / CFGMGR32 device tree on every call. Poll connected ports at the normal
+ * 4 ms cadence and re-probe disconnected ports at 1 Hz. */
+#define PAD_XINPUT_MAX_PORTS 4
+#define PAD_XINPUT_RESCAN_MS 1000ull
+
+static int s_xinput_connected[PAD_XINPUT_MAX_PORTS];
+static unsigned long long s_xinput_next_probe_ms[PAD_XINPUT_MAX_PORTS];
+
+static void pad_poll_xinput(unsigned long long now)
 {
-    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+    int limit = PAD_MAX_HOST_PORTS < PAD_XINPUT_MAX_PORTS
+              ? PAD_MAX_HOST_PORTS : PAD_XINPUT_MAX_PORTS;
+    for (int i = 0; i < limit; i++) {
+        if (!s_xinput_connected[i] && s_xinput_next_probe_ms[i] &&
+            (long long)(now - s_xinput_next_probe_ms[i]) < 0) {
+            s_host_state[i].connected = 0;
+            continue;
+        }
+
         XINPUT_STATE state;
         memset(&state, 0, sizeof(state));
 
         DWORD result = XInputGetState((DWORD)i, &state);
         if (result != ERROR_SUCCESS) {
+            s_xinput_connected[i] = 0;
             s_host_state[i].connected = 0;
+            s_xinput_next_probe_ms[i] = now + PAD_XINPUT_RESCAN_MS;
             continue;
         }
 
+        s_xinput_connected[i] = 1;
         s_host_state[i].connected = 1;
+        s_xinput_next_probe_ms[i] = 0;
         XINPUT_GAMEPAD* gp = &state.Gamepad;
-
         /* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
         u16 btns = 0;
         if (gp->wButtons & XINPUT_GAMEPAD_BACK)           btns |= CELL_PAD_CTRL_SELECT;
@@ -253,12 +273,14 @@ static void pad_poll_xinput(void)
 
 static void pad_init_backend(void)
 {
-    /* XInput needs no explicit init */
+    memset(s_xinput_connected, 0, sizeof(s_xinput_connected));
+    memset(s_xinput_next_probe_ms, 0, sizeof(s_xinput_next_probe_ms));
 }
 
 static void pad_shutdown_backend(void)
 {
-    /* XInput needs no explicit shutdown */
+    memset(s_xinput_connected, 0, sizeof(s_xinput_connected));
+    memset(s_xinput_next_probe_ms, 0, sizeof(s_xinput_next_probe_ms));
 }
 
 #endif /* PAD_BACKEND_XINPUT */
@@ -435,7 +457,7 @@ static void pad_poll_backend(void)
     for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++) s_data_fresh[_i] = 1;
 
 #if PAD_BACKEND_XINPUT
-    pad_poll_xinput();
+    pad_poll_xinput(now);
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
 #endif
