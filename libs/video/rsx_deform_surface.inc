@@ -1,8 +1,8 @@
 /* rsx_deform_surface.inc -- CPU copy of a paint target that the game reads
  * back on the CPU (#346).
  *
- * MotorStorm paints wheel ruts into one 4096 x 4096 B8 surface with two
- * triangles per stamp and then reads single bytes of it on the CPU. Each read
+ * MotorStorm paints wheel ruts into one 4096 x 4096 B8 surface (Mudpool: one
+ * of 2048 x 2048 and two of 1024 x 1024) with two triangles per stamp and then reads single bytes of it on the CPU. Each read
  * is a GPU round trip. This file keeps level 0 of the surface in host memory,
  * replays the paint draws into it, and serves the reads from it.
  *
@@ -34,7 +34,7 @@
 #include "rsx_deform_surface.h"
 
 #ifndef RSX_DEFORM_TARGETS_MAX
-#define RSX_DEFORM_TARGETS_MAX 4u
+#define RSX_DEFORM_TARGETS_MAX 8u
 #endif
 /* Records per run: one clear and the first draws. A draw holds up to 100
  * stamps (800 vertices), so 64 records cover many frames of painting. */
@@ -150,9 +150,10 @@ typedef struct {
     u64        log_frames;        /* frames between two [DEFORM] lines         */
     u64        log_frame;         /* frame of the last [DEFORM] line           */
     int        auto_find;         /* RSX_DEFORM_TARGETS lists auto             */
+    int        n_fixed;           /* offsets of the text: auto keeps them      */
 } RsxDeformConfig;
 
-static RsxDeformConfig s_deform = { -1, 0, { 0 }, 0, 0, 0, 0, 0, 0, 300, 0, 0 };
+static RsxDeformConfig s_deform = { -1, 0, { 0 }, 0, 0, 0, 0, 0, 0, 300, 0, 0, 0 };
 
 /* Comma separated hex offsets and the word auto. Returns the count of
  * offsets, at most RSX_DEFORM_TARGETS_MAX; *auto_find is 1 when the list
@@ -200,6 +201,7 @@ static void deform_config_read(void)
     if (!targets || !*targets) return;
     s_deform.n_offsets = deform_read_offsets(targets, s_deform.offsets, &s_deform.auto_find);
     if (!s_deform.n_offsets && !s_deform.auto_find) return;
+    s_deform.n_fixed = s_deform.n_offsets;
     s_deform.capture = deform_switch("RSX_DEFORM_CAPTURE");
     s_deform.chain = s_deform.capture && deform_switch("RSX_DEFORM_CHAIN");
     s_deform.buffer = deform_switch("RSX_DEFORM_BUFFER");
@@ -251,19 +253,31 @@ static int deform_listed(u32 offset)
 }
 
 /* RSX_DEFORM_TARGETS=auto. Renderer thread, when a draw sets up its colour
- * target. The deformation level 0 is the only colour target of the game with
- * the B8 layout, pitch 4096 and a 4096 x 4096 clip; each track places it at
- * its own offset (00A80500 on the first festival race, 00A7AF80 on Coyote
- * Rage). The first set-up lists the offset, before its first clear or paint,
- * so the record starts with the surface. Returns 1 when the offset is listed
- * now. A list that is full keeps its offsets. */
+ * target. A deformation level 0 is a square B8 target. Each track places it
+ * at its own offset: one of 4096 x 4096 (00A80500 on the first festival race,
+ * 00A7AF80 on Coyote Rage), or on Mudpool 00CAA180 with 2048 x 2048 and
+ * 00AA1580 and 014B4900 with 1024 x 1024. The first set-up lists the offset,
+ * before its first clear or paint, so the record starts with the surface.
+ * Returns 1 when the offset is listed now. A list that is full gives the
+ * place of the target without a paint for the longest time; the offsets of
+ * the text stay. */
+static int deform_layout(u32 format, u32 pitch, u32 clip_w, u32 clip_h)
+{
+    return (format & 0x1Fu) == 0x09u && clip_w == clip_h && clip_w >= 1024u
+        && !(clip_w & (clip_w - 1u)) && pitch >= clip_w && pitch <= 4096u;
+}
+
+static int deform_slot_reuse(void);
+static void deform_slot_used(int slot);
+
 static int deform_note_target(u32 offset, u32 format, u32 pitch, u32 clip_w, u32 clip_h)
 {
     if (!s_deform.auto_find || !offset) return 0;
-    if ((format & 0x1Fu) != 0x09u || pitch != 4096u || clip_w != 4096u || clip_h != 4096u) return 0;
+    if (!deform_layout(format, pitch, clip_w, clip_h)) return 0;
     if (deform_listed(offset)) return 1;
     int n = s_deform.n_offsets;
-    if (n >= (int)RSX_DEFORM_TARGETS_MAX) {
+    if (n >= (int)RSX_DEFORM_TARGETS_MAX) n = deform_slot_reuse();
+    if (n < 0) {
         static int warned;
         if (!warned++)
             fprintf(stderr, "[DEFORM] auto: target list full (%u), offset %08X not listed\n",
@@ -271,11 +285,12 @@ static int deform_note_target(u32 offset, u32 format, u32 pitch, u32 clip_w, u32
         return 0;
     }
     s_deform.offsets[n] = offset;
+    deform_slot_used(n);
     /* Other threads read n_offsets and then offsets[i] and the record of i,
      * whose sequence is 0 until the first paint: publish the offset first. */
     atomic_thread_fence(memory_order_release);
-    s_deform.n_offsets = n + 1;
-    fprintf(stderr, "[DEFORM] auto: target %d at offset %08X\n", n, offset);
+    if (n == s_deform.n_offsets) s_deform.n_offsets = n + 1;
+    fprintf(stderr, "[DEFORM] auto: target %d at offset %08X, %ux%u\n", n, offset, clip_w, clip_h);
     return 1;
 }
 
@@ -686,10 +701,53 @@ typedef struct RsxDeformSurface {
     int        noted_state;
     int        noted_bad;
     u32        noted_skip;
+    u64        used;               /* frame of the last paint, or of the listing            */
 } RsxDeformSurface;
 
 static RsxDeformSurface s_deform_surface[RSX_DEFORM_TARGETS_MAX];
 static _Atomic u64 s_deform_reads;
+
+/* ---- a target that is gone ------------------------------------------------ */
+
+/* Renderer thread. No surface is in this record until the next paint binds
+ * one: the reads and the copies of its range take the GPU path. The size
+ * stays, deform_surface_get() compares it with the next surface. */
+static void deform_record_empty(RsxDeformSurface* s)
+{
+    if (!atomic_load_explicit(&s->sequence, memory_order_relaxed)) return;
+    atomic_store_explicit(&s->sequence, 1, memory_order_seq_cst);
+    s->guest_address = s->mip_address = 0;
+    s->level = NULL;
+    atomic_store_explicit(&s->sequence, 0, memory_order_release);
+}
+
+/* Renderer thread. The next track places its targets over those of the track
+ * before: 00AA1580 of Mudpool is inside of 00A80500 of the first festival race.
+ * A record that shares bytes with the new record of s holds no surface now. */
+static void deform_records_replaced(const RsxDeformSurface* s)
+{
+    const u64 begin = s->guest_address, end = (u64)s->mip_address + s->mip_width;
+    for (int i = 0; i < s_deform.n_offsets; i++) {
+        RsxDeformSurface* other = &s_deform_surface[i];
+        if (other == s || !atomic_load_explicit(&other->sequence, memory_order_relaxed)) continue;
+        if (other->guest_address >= end || (u64)other->mip_address + other->mip_width <= begin) continue;
+        fprintf(stderr, "[DEFORM] target %08X replaces %08X\n", s->offset, other->offset);
+        deform_record_empty(other);
+    }
+}
+
+static void deform_slot_used(int slot) { s_deform_surface[slot].used = s_d3d.frame_count; }
+
+/* Renderer thread. The place of the target without a paint for the longest
+ * time, now empty, or -1 when the text lists every place. */
+static int deform_slot_reuse(void)
+{
+    int slot = -1;
+    for (int i = s_deform.n_fixed; i < s_deform.n_offsets; i++)
+        if (slot < 0 || s_deform_surface[i].used < s_deform_surface[slot].used) slot = i;
+    if (slot >= 0) deform_record_empty(&s_deform_surface[slot]);
+    return slot;
+}
 
 /* ---- the first destination of a texel in a draw --------------------------- */
 
@@ -911,6 +969,7 @@ static RsxDeformSurface* deform_surface_get(const D3D12DrawRecord* dr)
                             " format 0x%X)\n",
                     dr->rt_off, address, pitch, dr->rt_w, dr->rt_h, dr->rt_fmt);
         }
+        deform_record_empty(s);   /* the track before had its deformation here */
         return NULL;
     }
     if (s->guest_address == address && s->pitch == pitch && s->width == dr->rt_w
@@ -920,7 +979,7 @@ static RsxDeformSurface* deform_surface_get(const D3D12DrawRecord* dr)
     atomic_store_explicit(&s->sequence, sequence + 1, memory_order_relaxed);
     /* A reader of the game thread can still hold the private copies of the
      * last binding. They are released at this binding, one binding later. */
-    int resized = sequence && (s->pitch != pitch || s->width != dr->rt_w || s->height != dr->rt_h);
+    int resized = s->width && (s->pitch != pitch || s->width != dr->rt_w || s->height != dr->rt_h);
     if (resized) {
         for (int k = 0; k < RSX_DEFORM_OP_COUNT; k++) {
             free(s->retired[k]);
@@ -954,6 +1013,7 @@ static RsxDeformSurface* deform_surface_get(const D3D12DrawRecord* dr)
     s->noted_state = s->noted_bad = 0;
     s->noted_skip = 0;
     if (s_deform.shadow && !s->ops[0]) deform_shadow_allocate(s, (size_t)pitch * dr->rt_h);
+    deform_records_replaced(s);
     atomic_store_explicit(&s->sequence, sequence + 2, memory_order_release);
     fprintf(stderr, "[DEFORM] target address=%08X offset=%08X: %ux%u, pitch %u, level 1 row 0 at %08X"
                     " (%u texels), mode %s\n",
@@ -1371,6 +1431,7 @@ static void deform_paint(const D3D12DrawRecord* dr, u32 first, u32 count, int in
     if (!st || !deform_listed(dr->rt_off)) return;
     RsxDeformSurface* s = deform_surface_get(dr);
     if (!s || (s_deform.shadow && !s->ops[0])) return;
+    s->used = s_d3d.frame_count;
     u64 sequence = atomic_load_explicit(&s->sequence, memory_order_relaxed);
     atomic_store_explicit(&s->sequence, sequence + 1, memory_order_relaxed);
     u8* image = deform_image(s);
@@ -1804,8 +1865,9 @@ int rsx_deform_sample(uint32_t address, const uint32_t offsets[4], unsigned char
             /* The renderer changes the record now. */
             if (mode != 1) continue;
             sequence = deform_sequence_even(s);
-            if (!sequence) return 0;
         }
+        /* The bound of the wait, or another track took the record. */
+        if (!sequence || s->guest_address != address) return 0;
         const u8* image = deform_image(s), *mip = deform_mip_bytes(s);
         u64 begin = s->guest_address, end = begin + (u64)s->pitch * s->height;
         u64 mip_begin = s->mip_address, mip_end = mip_begin + s->mip_width;
