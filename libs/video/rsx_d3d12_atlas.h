@@ -9,8 +9,10 @@
  *
  * rsx_atlas_plan() gives what a batch does with the atlas:
  *   RSX_ATLAS_KEEP    nothing to do: not bound, or the texture is current
- *   RSX_ATLAS_UPLOAD  a record of the batch samples it: create and copy
- *   RSX_ATLAS_SKIP    bound and out of date, but no record samples it
+ *   RSX_ATLAS_UPLOAD  a record of the batch samples it, or no atlas resource
+ *                    exists yet: create and copy
+ *   RSX_ATLAS_SKIP    bound and out of date, a resource exists, but no record
+ *                    samples it
  * After a skip the atlas stays dirty, and the caller sets `skipped`. The
  * upload then happens in the first batch that needs it, also when another
  * texture is bound by then. */
@@ -35,6 +37,9 @@ static int rsx_atlas_sampled(int is_vp, int is_clear, int textured)
 static int rsx_atlas_plan(int bound, int ready, int dirty, int skipped, int sampled)
 {
     if (!rsx_atlas_stale(bound, ready, dirty, skipped)) return RSX_ATLAS_KEEP;
+    /* A skip needs a ready atlas. The pipeline choice counts a skip as a present
+     * atlas, so a draw must not run with a resource that does not exist. */
+    if (!ready) return RSX_ATLAS_UPLOAD;
     return sampled ? RSX_ATLAS_UPLOAD : RSX_ATLAS_SKIP;
 }
 
