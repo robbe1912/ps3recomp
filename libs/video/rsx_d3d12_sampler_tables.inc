@@ -169,6 +169,17 @@ static int guest_sampler_retire(void)
     s_sampler_bound = NULL;
     return 1;
 }
+/* The start of a batch while an earlier batch can still run. Tables are only
+ * appended, so the batches in flight keep theirs. The heaps are reclaimed,
+ * behind a full retirement, only when the base heap is full. */
+static void guest_sampler_begin_batch(void)
+{
+    if (s_sampler_overflow || (s_sampler_base && s_sampler_base->count == GUEST_SAMPLER_TABLES)) {
+        guest_sampler_retire();
+        return;
+    }
+    s_sampler_bound = NULL;   /* a new command list has no heap bound */
+}
 /* Device teardown: release every sampler heap after a checked retirement and
  * clear all owners, so a later initialization never binds descriptors from
  * the previous device. If retirement fails the heaps are leaked, never

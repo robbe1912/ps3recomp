@@ -31,6 +31,7 @@ static void texture_slot_release(VPTexSlot* t)
     if (t->used || t->allocation_bytes > s_d3d.vp_tex_bytes) {
         fprintf(stderr, "[RSXTEXTURE] attempted pinned release or invalid byte accounting\n"); abort();
     }
+    if (batch_ring_busy(t->last_batch)) batch_ring_settle();
     if (t->res) t->res->lpVtbl->Release(t->res);
     if (t->up) t->up->lpVtbl->Release(t->up);
     s_d3d.vp_tex_bytes -= t->allocation_bytes;
@@ -43,7 +44,7 @@ static void texture_retention_trim(void)
         int victim = -1; u64 oldest_age = 0;
         for (unsigned i = 0; i < s_d3d.vp_tex_capacity; ++i) {
             VPTexSlot* t = &s_d3d.vp_tex[i];
-            if (!t->used && t->allocation_bytes) {
+            if (!t->used && t->allocation_bytes && !batch_ring_busy(t->last_batch)) {
                 const u64 age = s_d3d.vp_tex_use_serial - t->last_use;
                 if (victim < 0 || age > oldest_age) { victim = (int)i; oldest_age = age; }
             }
@@ -56,10 +57,16 @@ static void texture_retention_trim(void)
         texture_slot_release(&s_d3d.vp_tex[victim]); ++s_d3d.vp_tex_evictions;
     }
 }
-/* Sole unpin boundary: callers first complete checked GPU retirement. */
+/* Sole unpin boundary: callers first complete checked GPU retirement. With
+ * RSX_BATCHES_IN_FLIGHT above 1 the last batch can still run: its textures
+ * keep its number, and batch_ring_busy guards them until it is complete. */
 static void texture_retention_begin_batch(void)
 {
-    for (unsigned i = 0; i < s_d3d.vp_tex_capacity; ++i) s_d3d.vp_tex[i].used = 0;
+    for (unsigned i = 0; i < s_d3d.vp_tex_capacity; ++i) {
+        VPTexSlot* t = &s_d3d.vp_tex[i];
+        if (t->used) t->last_batch = batch_ring_last();
+        t->used = 0;
+    }
     if (texture_retention_on()) texture_retention_trim();
 }
 static void texture_resource_fail(VPTexSlot* t, const char* operation, HRESULT hr)

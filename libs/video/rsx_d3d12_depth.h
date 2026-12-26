@@ -44,6 +44,19 @@ static D3D12_CPU_DESCRIPTOR_HANDLE rsx_d3d12_depth_handle(
 /* Call before recording commands, after all earlier GPU work completes.
  * The caller prepares every draw first. A later size request in that batch
  * can then grow a surface without discarding commands or changing its slot. */
+/* 1 when rsx_d3d12_depth_prepare will release the surface at `offset`, because
+ * it is smaller than the size asked for. Keep the test the same as there. */
+static int rsx_d3d12_depth_replaces(const rsx_d3d12_depth_cache* cache, uint32_t offset,
+                                    uint32_t width, uint32_t height)
+{
+    for (uint32_t index = 0; index < cache->count; ++index) {
+        if (cache->surfaces[index].offset != offset) continue;
+        return cache->surfaces[index].resource &&
+            (cache->surfaces[index].width < width || cache->surfaces[index].height < height);
+    }
+    return 0;
+}
+
 static HRESULT rsx_d3d12_depth_prepare(rsx_d3d12_depth_cache* cache,
     ID3D12Device* device, ID3D12DescriptorHeap* heap, uint32_t step,
     uint32_t offset, uint32_t width, uint32_t height, uint32_t* out_slot)
