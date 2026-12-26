@@ -183,9 +183,12 @@ static void cmp_release(size_t p)
     s_cmp_at[p] = 0;
 }
 
-/* Page `p` goes back to the normal watch. Under s_cmp_lock. */
+/* Page `p` goes back to the normal watch. Under s_cmp_lock. Writes were not
+ * recorded meanwhile, so the page counts as written now: a reader that watched
+ * it during the comparison must not turn clean when another one protects it. */
 static void cmp_end(size_t p)
 {
+    if (s_cmp_at[p]) __atomic_store_n(&s_epoch[p], BUMP(), __ATOMIC_RELEASE);
     __atomic_and_fetch(&s_state[p], (uint8_t)~COMPARED, __ATOMIC_ACQ_REL);
     __atomic_store_n(&s_heat[p], 0, __ATOMIC_RELAXED);
     cmp_release(p);
