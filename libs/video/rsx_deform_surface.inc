@@ -1721,7 +1721,12 @@ static void deform_shadow_compare(RsxDeformSurface* s)
  * (src/motorstorm/deformation_query.cpp). GetDepth reads four bytes of the
  * surface at guest address `address`: byte k is at guest address
  * address + offsets[k]. The function writes the bytes that the CPU buffer
- * holds: level 0 and row 0 of level 1. It returns how many it wrote. The
+ * holds: level 0 and row 0 of level 1, to the end of its pitch. It returns
+ * how many it wrote. A read of the last row of level 0 takes its lower two
+ * bytes from row 0 of level 1. In the right half of the surface these are the
+ * bytes between the last texel and the pitch. Before, the function did not
+ * give them: each such read went to vm_read_snapshot and waited there for the
+ * renderer to end the frame. The
  * count is 0 when no record holds the surface, the buffer is off, or the
  * record changes for more than 50 ms. The caller then reads the guest
  * memory. A record that the renderer changes now (a paint) ends first: the
@@ -1814,6 +1819,10 @@ int rsx_deform_sample(uint32_t address, const uint32_t offsets[4], unsigned char
             u64 at = (u64)address + offsets[k];
             if (at >= begin && at < end) out[count++] = image[at - begin];
             else if (at >= mip_begin && at < mip_end) out[count++] = mip[at - mip_begin];
+            /* The rest of that row. Level 1 has half the texels and the same
+             * pitch: no draw and no surface copy writes these bytes, so the
+             * guest memory holds them in every mode. */
+            else if (at >= mip_end && at < mip_begin + s->pitch) out[count++] = vm_base[at];
         }
         if (atomic_load_explicit(&s->sequence, memory_order_acquire) == sequence) return count;
     }

@@ -22,7 +22,8 @@ int rsx_deform_mode(void);
 
 /* The four bytes GetDepth reads from the surface at guest address `address`:
  * byte k is at guest address address + offsets[k]. The function writes the
- * bytes that the CPU buffer holds (level 0 and row 0 of level 1) to `out`.
+ * bytes that the CPU buffer holds (level 0 and row 0 of level 1, to the end of
+ * its pitch) to `out`.
  * It returns how many it wrote: 0 to 4. The count is 0 when no record holds
  * the surface, the buffer is off, or the record changes for more than 50 ms.
  * The caller then reads the guest memory. A record that the renderer changes
