@@ -39,6 +39,15 @@ static inline void spu_owned_word_store(int* word, int value) {
     __atomic_exchange_n(word, value, __ATOMIC_RELAXED);
 #endif
 }
+static inline int spu_owned_word_claim(int* word, int value) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return _InterlockedCompareExchange((volatile long*)word, (long)value, 0) == 0;
+#else
+    int expected = 0;
+    return __atomic_compare_exchange_n(word, &expected, value, 0,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+#endif
+}
 static inline int spu_owned_jobs(void) {
     int word = spu_owned_word_load(&g_spu_native_owned_mode);
     return word ? word - 1 : spu_native_owned_enabled();
