@@ -1,5 +1,4 @@
-/* From sp00nznet/ps3recomp e85647a33ce5f9391788f0e3f52ab395a7fe6a89, PRs #727 and #728.
- * MIT; Copyright (c) 2026 Ned Heller / sp00nznet. See LICENSE. */
+/* Ported from sp00nznet/ps3recomp runtime/memory (PRs #727, #728; MIT), master e85647a3. */
 /*
  * ps3recomp - guest write watch (default off: PS3RECOMP_VM_WRITE_WATCH=1)
  *
@@ -20,24 +19,22 @@
  * such caller announces the write first with vm_note_write() (vm_watch_hooks.h); with
  * PS3RECOMP_VM_WRITE_WATCH_STRICT=1 vm_note_write_check() turns a missed one
  * into a fatal report.
- * Announced kernel destinations remain excluded for the VM lifetime.
- * The watch cannot observe a kernel write or safely re-arm its destination.
+ * The watch excludes each announced destination page for the life of the VM.
+ * This prevents re-arming while the kernel still holds the destination.
  *
  * The OS writers into guest memory, each announced (keep this list current):
  *   runtime/syscalls/sys_fs.c      sys_fs read (fread)
- *   runtime/ppu/ppu_fs.cpp         cellFsRead, cellFsAioRead (fread)
+ *   runtime/ppu/ppu_fs.cpp         cellFsRead, cellFsReadWithOffset (fread)
  *   libs/filesystem/cellFs.c       cellFsRead (fread)
- *   libs/filesystem/cellFsUtility.c file reads into guest buffers
  *   libs/network/sysNet.c          recv, recvfrom
  *   libs/network/cellHttp.c        response body recv
- *   libs/system/sysPrxForUser.c    random bytes (BCryptGenRandom or fread)
+ *   libs/system/sysPrxForUser.c    random bytes (/dev/urandom fread)
  *   libs/system/cellSaveData.c     file read into the title's buffer (fread)
- *   libs/network/cellSsl.c         random bytes (BCryptGenRandom or read)
- * Runtime protection and commit changes release watch ownership through
- * vm_watch_hooks.h. This includes vm_commit, vm_protect, vm_shutdown, the
- * POSIX Win32 wrappers, the host template and the SPU DMA commit helper.
- * The Windows PPU write guard in ppu_loader.cpp pins its page.
- * No GPU or DMA engine
+ *   libs/network/cellSsl.c         random bytes (/dev/urandom read)
+ * Runtime protection and commit changes (vm_commit, vm_protect, vm_shutdown,
+ * and the POSIX VirtualAlloc/VirtualFree/VirtualProtect in win32_compat.c)
+ * release the pages they touch through vm_watch_hooks.h, and the Windows
+ * PPU write guard in ppu_loader.cpp pins its page. No GPU or DMA engine
  * maps guest memory directly; their results reach it through CPU copies, which
  * fault like any other user-space write.
  *
