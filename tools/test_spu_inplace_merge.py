@@ -127,9 +127,22 @@ def source_checks(spu, inc, ctx, reg, chan, dma):
             'only an initial GET can establish a merge baseline')
     require(dma.count('spu_ipm_put_snap_mode(spu, lsa, (uint32_t)ea, size, allow_merge)') == 1,
             'the PUT path selects the snapshot once, only with the switch, with allow_merge')
-    require(dma.count('spu_ipm_copy(ea_ptr, ls_ptr, size, ipm_snap);') == 2,
-            'both PUT copies (reserved-line and plain) go through spu_ipm_copy')
-    require('memcpy(ea_ptr, ls_ptr, size);' not in dma, 'no PUT copy bypasses the merge')
+    # SPU_DMA_FAST adds a second PUT body (mfc_submit_fast). A plain PUT merges
+    # there too, so each of the two PUT bodies must hold both copies.
+    COPY = 'spu_ipm_copy(ea_ptr, ls_ptr, size, ipm_snap);'
+    require(dma.count(COPY) == 4,
+            'every PUT body copies through spu_ipm_copy twice '
+            '(reserved-line and plain), on the ordinary and the fast path')
+    slow, fast = dma[:dma.index('static inline int mfc_submit_fast')], \
+        dma[dma.index('static inline int mfc_submit_fast'):]
+    for where, part in (('ordinary', slow), ('fast', fast)):
+        require(part.count(COPY) == 2,
+                'the ' + where + ' PUT path copies through spu_ipm_copy for the '
+                'reserved-line and the plain span')
+        require('memcpy(ea_ptr, ls_ptr, size);' not in part,
+                'no ' + where + ' PUT copy bypasses the merge')
+    require('spu_ipm_put_snap_mode(spu, lsa, ea32, size, 1)' in fast,
+            'the fast PUT path selects the snapshot with merge allowed, as a plain PUT may')
     require(spu.count('#define SPU_IPM_RING 64u') == 1, 'ring size is defined once')
     require('ipm_ls_exposed' in ctx, 'context holds ipm_ls_exposed')
     require(ctx.count('int ipm_image;\n    int ipm_image_ok;') == 1,
