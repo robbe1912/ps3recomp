@@ -42,6 +42,11 @@
  * a write anywhere in a host page dirties the whole page. Pages the runtime
  * itself made non-writable (vm_protect) are never watched.
  *
+ * PS3RECOMP_VM_WATCH_COMPARE=<n> (off by default): a page that faults n times
+ * within two seconds is no longer protected but compared with a copy, only in
+ * the bytes of the span that asks. It is for static data that shares a page
+ * with a value the title writes every frame (vm_watch.c, "Compared pages").
+ *
  * Rule for SDK code that changes the protection of guest pages itself (for
  * example a diagnostic write guard that mprotects a page and single-steps
  * writes through it): call vm_watch_forget_host(page, size, 0) (or
@@ -91,6 +96,7 @@ typedef struct {
     uint64_t forgotten;   /* pages released by runtime protection changes */
     uint64_t refused;     /* vm_watch calls refused: a page under an SDK-owned
                            * protection (pinned) */
+    uint64_t compared;    /* times a page moved to the comparison */
 } vm_watch_stats_t;
 void vm_watch_stats(vm_watch_stats_t* out);
 

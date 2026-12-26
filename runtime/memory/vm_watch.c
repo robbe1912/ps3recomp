@@ -6,7 +6,8 @@
  * last recorded write. The state is WATCHED (write-protected by us), BUSY
  * (a thread is releasing it), EVER (watched at least once; now writable),
  * PINNED (the runtime made it non-writable: never watched). One global epoch
- * counter orders watches and writes.
+ * counter orders watches and writes. COMPARED pages are the exception: they
+ * stay writable and are held against a copy (the note at s_cmp_after).
  *
  * The fault handler only touches atomics, the protection of the faulting
  * page and (for a preserved page) a copy into a preallocated slot, so it is
@@ -30,12 +31,13 @@
   #include <sched.h>
   #include <signal.h>
   #include <sys/mman.h>
+  #include <time.h>
   #include <unistd.h>
 #endif
 
 extern uint8_t* vm_base;
 
-enum { WATCHED = 1, BUSY = 2, EVER = 4, PINNED = 8, PRESERVE = 16, KERNEL_WRITER = 32 };
+enum { WATCHED = 1, BUSY = 2, EVER = 4, PINNED = 8, PRESERVE = 16, KERNEL_WRITER = 32, COMPARED = 64 };
 #define SPACE UINT64_C(0x100000000)
 
 static int s_active;
@@ -77,6 +79,55 @@ static vm_preserve_stats_t s_pstats;
 #define LOAD8(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define STORE8(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define CAS8(p, e, d) __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+/* Compared pages (PS3RECOMP_VM_WATCH_COMPARE=<n>, 0 or unset: off).
+ *
+ * A guest allocation seldom ends on a host page. When static data shares its
+ * first or last page with a value the title writes every frame, every frame
+ * costs a fault, two protection changes and a full read of the static data,
+ * and the answer is always "unchanged".
+ *
+ * A page that faults `n` times inside CMP_WINDOW_MS stops being protected.
+ * The watch keeps a copy of its bytes and one epoch per CMP_BLOCK bytes.
+ * vm_watch() stores the bytes of its span that differ from the copy and gives
+ * their blocks a new epoch. vm_clean_since() then holds when the bytes of the
+ * span still equal the copy and no block of the span has a later epoch: the
+ * content is the content of that watch. The neighbour's writes do not matter.
+ *
+ * One case is not seen: a write inside the span that is undone again before
+ * the next vm_clean_since(). The content is right at that moment, but a
+ * consumer that read between the two writes holds the other bytes. vm_watch()
+ * callers read right after the watch, so this needs two writes of the span
+ * itself inside that read.
+ *
+ * After CMP_KEEP_MS a page goes back to the normal watch, so one that is no
+ * longer written stops costing a comparison. */
+#define CMP_PAGES 1024u
+#define CMP_BLOCK 128u
+#define CMP_WINDOW_MS 2048u
+#ifndef CMP_KEEP_MS   /* the check makes it short */
+#define CMP_KEEP_MS 16384u
+#endif
+static unsigned s_cmp_after;   /* faults inside the window; 0: off */
+static uint16_t* s_cmp_at;     /* per page: slot + 1, or 0; under s_cmp_lock */
+static uint8_t* s_cmp_bytes;   /* slot -> one page of bytes */
+static uint64_t* s_cmp_epoch;  /* slot -> one epoch per block */
+static uint32_t* s_cmp_born;   /* slot -> when the page was taken */
+static uint16_t s_cmp_free[CMP_PAGES];
+static unsigned s_cmp_free_n;
+static uint32_t* s_heat;       /* per page: window << 8 | faults in it */
+static int s_cmp_lock;
+
+static uint32_t now_ms(void)
+{
+#ifdef _WIN32
+    return (uint32_t)GetTickCount64();
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint32_t)((uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u);
+#endif
+}
+
 #define BUMP() __atomic_add_fetch(&s_global, 1, __ATOMIC_ACQ_REL)
 #define COUNT(f, n) __atomic_add_fetch(&s_stats.f, (n), __ATOMIC_RELAXED)
 
@@ -92,6 +143,147 @@ static int protect(size_t first, size_t count, int writable)
 #else
     return mprotect(at, bytes, writable ? (PROT_READ | PROT_WRITE) : PROT_READ);
 #endif
+}
+
+/* ---- compared pages ---- */
+
+static void cmp_lock(void)
+{
+    while (__atomic_exchange_n(&s_cmp_lock, 1, __ATOMIC_ACQUIRE)) {
+#ifdef _WIN32
+        YieldProcessor();
+#else
+        sched_yield();
+#endif
+    }
+}
+static void cmp_unlock(void) { __atomic_store_n(&s_cmp_lock, 0, __ATOMIC_RELEASE); }
+
+/* Counts one fault of page `p`. Called from the fault handler. */
+static void heat(size_t p)
+{
+    if (!s_cmp_after) return;
+    const uint32_t window = (now_ms() / CMP_WINDOW_MS) & 0xFFFFFFu;
+    const uint32_t old = __atomic_load_n(&s_heat[p], __ATOMIC_RELAXED);
+    const uint32_t n = (old >> 8) == window ? old & 255u : 0;
+    __atomic_store_n(&s_heat[p], window << 8 | (n < 255u ? n + 1u : 255u), __ATOMIC_RELAXED);
+}
+
+static int hot(size_t p)
+{
+    const uint32_t v = __atomic_load_n(&s_heat[p], __ATOMIC_RELAXED);
+    return (v & 255u) >= s_cmp_after && ((now_ms() / CMP_WINDOW_MS - (v >> 8)) & 0xFFFFFFu) <= 1u;
+}
+
+/* Gives the slot of page `p` back. Under s_cmp_lock. */
+static void cmp_release(size_t p)
+{
+    if (!s_cmp_at[p]) return;
+    s_cmp_free[s_cmp_free_n++] = (uint16_t)(s_cmp_at[p] - 1u);
+    s_cmp_at[p] = 0;
+}
+
+/* Page `p` goes back to the normal watch. Under s_cmp_lock. */
+static void cmp_end(size_t p)
+{
+    __atomic_and_fetch(&s_state[p], (uint8_t)~COMPARED, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&s_heat[p], 0, __ATOMIC_RELAXED);
+    cmp_release(p);
+}
+
+/* The page leaves the comparison: before its protection or commit changes, or
+ * for a preserving watch. No comparison reads it after this returns. */
+static void cmp_retire(size_t p)
+{
+    cmp_lock();
+    cmp_end(p);
+    cmp_unlock();
+}
+
+/* Records bytes [lo, hi) of page `p` for the watch that is starting, and takes
+ * the page first when it is hot. */
+static void cmp_arm(size_t p, size_t lo, size_t hi)
+{
+    uint8_t st = LOAD8(&s_state[p]);
+    if (!(st & COMPARED) && !hot(p)) return;
+    cmp_lock();
+    if (!s_cmp_at[p]) {
+        if (!s_cmp_free_n) { cmp_unlock(); return; }
+        s_cmp_at[p] = (uint16_t)(s_cmp_free[--s_cmp_free_n] + 1u);
+        int taken = 0;
+        st = LOAD8(&s_state[p]);
+        while (!(st & (WATCHED | BUSY | PINNED | KERNEL_WRITER)) && !taken)
+            taken = CAS8(&s_state[p], &st, (uint8_t)(st | COMPARED | EVER));
+        if (!taken) { cmp_release(p); cmp_unlock(); return; }
+        const size_t slot = s_cmp_at[p] - 1u;
+        memcpy(s_cmp_bytes + (slot << s_shift), (const void*)host_of((uint64_t)p << s_shift), (size_t)s_page);
+        const uint64_t e = BUMP();
+        for (size_t b = 0; b < s_page / CMP_BLOCK; ++b) s_cmp_epoch[slot * (s_page / CMP_BLOCK) + b] = e;
+        s_cmp_born[slot] = now_ms();
+        COUNT(compared, 1);
+    } else {
+        const size_t slot = s_cmp_at[p] - 1u;
+        uint8_t* copy = s_cmp_bytes + (slot << s_shift);
+        const uint8_t* live = (const uint8_t*)host_of((uint64_t)p << s_shift);
+        for (size_t at = lo; at < hi;) {
+            const size_t next = (at / CMP_BLOCK + 1u) * CMP_BLOCK, end = next < hi ? next : hi;
+            if (memcmp(copy + at, live + at, end - at)) {
+                memcpy(copy + at, live + at, end - at);
+                s_cmp_epoch[slot * (s_page / CMP_BLOCK) + at / CMP_BLOCK] = BUMP();
+            }
+            at = end;
+        }
+    }
+    cmp_unlock();
+}
+
+/* Whether bytes [lo, hi) of compared page `p` are those of the watch `epoch`. */
+static int cmp_clean(size_t p, size_t lo, size_t hi, uint64_t epoch)
+{
+    int same = 0;
+    cmp_lock();
+    if (s_cmp_at[p]) {
+        const size_t slot = s_cmp_at[p] - 1u;
+        if (now_ms() - s_cmp_born[slot] > CMP_KEEP_MS) {
+            cmp_end(p);
+        } else {
+            same = 1;
+            for (size_t b = lo / CMP_BLOCK; same && b <= (hi - 1u) / CMP_BLOCK; ++b)
+                same = s_cmp_epoch[slot * (s_page / CMP_BLOCK) + b] <= epoch;
+            same = same && !memcmp(s_cmp_bytes + (slot << s_shift) + lo,
+                                   (const void*)(host_of((uint64_t)p << s_shift) + lo), hi - lo);
+        }
+    }
+    cmp_unlock();
+    return same;
+}
+
+/* The bytes of [ea, ea+len) that lie in page `p`. */
+static void piece(uint32_t ea, uint32_t len, size_t p, size_t* lo, size_t* hi)
+{
+    const uint64_t start = (uint64_t)p << s_shift, end = (uint64_t)ea + len;
+    *lo = ea > start ? (size_t)(ea - start) : 0;
+    *hi = end - start < s_page ? (size_t)(end - start) : (size_t)s_page;
+}
+
+static int cmp_enable(void)
+{
+    const char* v = getenv("PS3RECOMP_VM_WATCH_COMPARE");
+    const long n = v ? strtol(v, NULL, 10) : 0;
+    if (n < 1) return 0;
+    s_cmp_at = (uint16_t*)calloc(s_pages, sizeof *s_cmp_at);
+    s_heat = (uint32_t*)calloc(s_pages, sizeof *s_heat);
+    s_cmp_bytes = (uint8_t*)malloc((size_t)CMP_PAGES << s_shift);
+    s_cmp_epoch = (uint64_t*)calloc((size_t)CMP_PAGES * (s_page / CMP_BLOCK), sizeof *s_cmp_epoch);
+    s_cmp_born = (uint32_t*)calloc(CMP_PAGES, sizeof *s_cmp_born);
+    if (!s_cmp_at || !s_heat || !s_cmp_bytes || !s_cmp_epoch || !s_cmp_born) {
+        free(s_cmp_at); free(s_heat); free(s_cmp_bytes); free(s_cmp_epoch); free(s_cmp_born);
+        return 0;
+    }
+    for (unsigned i = 0; i < CMP_PAGES; ++i) s_cmp_free[i] = (uint16_t)(CMP_PAGES - 1u - i);
+    s_cmp_free_n = CMP_PAGES;
+    s_cmp_after = n > 250 ? 250u : (unsigned)n;
+    return 1;
 }
 
 /* Whether a sealed (or sealing) session needs a copy of page content armed at
@@ -193,6 +385,7 @@ static int claim(uintptr_t at)
     size_t p = (size_t)((uint64_t)(at - base) >> s_shift);
     if (release(p)) {
         COUNT(faults, 1);
+        heat(p);
         t_last_fault = 0;
         return 1;
     }
@@ -308,9 +501,10 @@ int vm_watch_enable(void)
     ps3_vm_watch_hook.note_write = note_write;
     ps3_vm_watch_hook.note_host_write = note_host_write;
     ps3_vm_watch_hook.note_write_check = note_write_check;
+    const int compare = cmp_enable();
     __atomic_store_n(&s_active, 1, __ATOMIC_RELEASE);
-    fprintf(stderr, "[vm-watch] guest write watch active (host page %llu bytes%s)\n",
-            (unsigned long long)s_page, s_strict ? ", strict" : "");
+    fprintf(stderr, "[vm-watch] guest write watch active (host page %llu bytes%s%s)\n",
+            (unsigned long long)s_page, s_strict ? ", strict" : "", compare ? ", compared pages" : "");
     return 1;
 }
 
@@ -337,6 +531,19 @@ static uint64_t watch(uint32_t ea, uint32_t len, int keep)
             COUNT(refused, 1);
             return 0;
         }
+    /* Compared pages first: the epoch below is later than that of every block
+     * they record, and the caller reads after it. A preserving watch needs the
+     * fault: its pages are protected again. */
+    if (s_cmp_after)
+        for (size_t p = first; p <= last; ++p) {
+            size_t lo, hi;
+            if (keep) {
+                if (LOAD8(&s_state[p]) & COMPARED) cmp_retire(p);
+                continue;
+            }
+            piece(ea, len, p, &lo, &hi);
+            cmp_arm(p, lo, hi);
+        }
     /* The epoch precedes the protection: a write after it is a later epoch. */
     const uint64_t epoch = BUMP();
     size_t run = 0, protected_pages = 0;
@@ -346,7 +553,7 @@ static uint64_t watch(uint32_t ea, uint32_t len, int keep)
             uint8_t st = LOAD8(&s_state[p]);
             /* Claimed BUSY until protected: WATCHED, with its arming epoch,
              * only once a write would fault. */
-            while (!(st & (WATCHED | PINNED | BUSY | KERNEL_WRITER))) {
+            while (!(st & (WATCHED | PINNED | BUSY | KERNEL_WRITER)) && !(st & COMPARED)) {
                 if (CAS8(&s_state[p], &st, (uint8_t)(st | BUSY | EVER | (keep ? PRESERVE : 0)))) {
                     take = 1;
                     break;
@@ -388,7 +595,7 @@ static uint64_t watch(uint32_t ea, uint32_t len, int keep)
         COUNT(protected_pages, protected_pages);
     }
     for (size_t p = first; p <= last; ++p)
-        if (!(LOAD8(&s_state[p]) & WATCHED)) return 0;
+        if (!(LOAD8(&s_state[p]) & (WATCHED | COMPARED))) return 0;
     return epoch;
 }
 
@@ -397,7 +604,14 @@ int vm_clean_since(uint32_t ea, uint32_t len, uint64_t epoch)
     size_t first, last;
     if (!epoch || !vm_watch_active() || !span(ea, len, &first, &last)) return 0;
     for (size_t p = first; p <= last; ++p) {
-        if ((LOAD8(&s_state[p]) & (WATCHED | BUSY)) != WATCHED) return 0;
+        const uint8_t st = LOAD8(&s_state[p]);
+        if (st & COMPARED) {
+            size_t lo, hi;
+            piece(ea, len, p, &lo, &hi);
+            if (!cmp_clean(p, lo, hi, epoch)) return 0;
+            continue;
+        }
+        if ((st & (WATCHED | BUSY)) != WATCHED) return 0;
         if (__atomic_load_n(&s_epoch[p], __ATOMIC_ACQUIRE) > epoch) return 0;
     }
     return 1;
@@ -411,9 +625,10 @@ static int retire_page(size_t p, uint8_t set, uint8_t clear)
         wait_not_busy(p);
         st = LOAD8(&s_state[p]);
         if (st & BUSY) continue;
-        next = (uint8_t)((st & ~(WATCHED | PRESERVE | clear)) | set);
+        next = (uint8_t)((st & ~(WATCHED | PRESERVE | COMPARED | clear)) | set);
         if (CAS8(&s_state[p], &st, (uint8_t)(next | ((st & WATCHED) ? BUSY : 0)))) break;
     }
+    if (st & COMPARED) cmp_retire(p);
     if (!(st & WATCHED)) return 0;
     if (st & PRESERVE) preserve(p);
     protect(p, 1, 1);
@@ -715,4 +930,5 @@ void vm_watch_stats(vm_watch_stats_t* out)
     out->notes = __atomic_load_n(&s_stats.notes, __ATOMIC_RELAXED);
     out->forgotten = __atomic_load_n(&s_stats.forgotten, __ATOMIC_RELAXED);
     out->refused = __atomic_load_n(&s_stats.refused, __ATOMIC_RELAXED);
+    out->compared = __atomic_load_n(&s_stats.compared, __ATOMIC_RELAXED);
 }
