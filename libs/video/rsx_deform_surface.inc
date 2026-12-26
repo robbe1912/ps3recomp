@@ -258,13 +258,15 @@ static int deform_listed(u32 offset)
  * 00A7AF80 on Coyote Rage), or on Mudpool 00CAA180 with 2048 x 2048 and
  * 00AA1580 and 014B4900 with 1024 x 1024. The first set-up lists the offset,
  * before its first clear or paint, so the record starts with the surface.
+ * Level 1 of a target is a square B8 target too, but it has the pitch of
+ * level 0, two times its own size: it is not listed.
  * Returns 1 when the offset is listed now. A list that is full gives the
  * place of the target without a paint for the longest time; the offsets of
  * the text stay. */
 static int deform_layout(u32 format, u32 pitch, u32 clip_w, u32 clip_h)
 {
     return (format & 0x1Fu) == 0x09u && clip_w == clip_h && clip_w >= 1024u
-        && !(clip_w & (clip_w - 1u)) && pitch >= clip_w && pitch <= 4096u;
+        && !(clip_w & (clip_w - 1u)) && pitch == clip_w && pitch <= 4096u;
 }
 
 static int deform_slot_reuse(void);
