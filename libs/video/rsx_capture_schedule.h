@@ -14,6 +14,7 @@ typedef struct rsx_capture_schedule {
     uint32_t burst_remaining;
     int burst_seen;
     int screen_only;
+    int pending_draws;
     int presented_mode;
     uint64_t presented_frames;
     /* RSX_CAP_WALL_MS=<ms>: the schedule counts wall-clock time, not frames. */
@@ -81,9 +82,14 @@ static inline int rsx_capture_schedule_wall_clock(rsx_capture_schedule* s,
 static inline unsigned rsx_capture_schedule_next(rsx_capture_schedule* s,
     uint64_t frame, int has_draws, int presenting, uint64_t now_ms, uint32_t* index)
 {
+    /* A drain can submit all draws before a separate present batch. */
+    if (s->screen_only) {
+        s->pending_draws |= has_draws;
+        if (!presenting) return 0;
+        has_draws = s->pending_draws;
+        s->pending_draws = 0;
+    }
     if (!has_draws) return 0;
-    /* A due screen sample stays due across offscreen capacity drains. */
-    if (s->screen_only && !presenting) return 0;
     if (s->presented_mode) {
         if (!presenting) return 0;
         frame = ++s->presented_frames;
