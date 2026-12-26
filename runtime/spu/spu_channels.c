@@ -691,6 +691,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
              * successful PUTLLC, it does not report it lost. Already under the
              * lock-line lock, which is what spu_coh_notify_write expects. */
             ctx->resv_valid = 0;
+            spu_coh_clear_resv(ctx);
             { static int s_w = -1;
               if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
               if (s_w) { static unsigned long long n;
@@ -762,6 +763,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                       ctx->atomic_stat ? "FAIL" : "OK",
                       ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea); }
         ctx->resv_valid = 0;                           /* reservation consumed */
+        spu_coh_clear_resv(ctx);
         #if PS3_ATOMIC_OBSERVATION
         if (observer) memcpy(observation.after, mem, MFC_ATOMIC_LINE);
         #endif
@@ -801,6 +803,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * has already overwritten. */
         spu_coh_notify_write(ea);
         ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
+        spu_coh_clear_resv(ctx);
         #if PS3_ATOMIC_OBSERVATION
         if (observer) memcpy(observation.after, mem, MFC_ATOMIC_LINE);
         #endif

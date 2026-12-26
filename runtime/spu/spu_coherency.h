@@ -51,6 +51,10 @@ void spu_lockline_unlock(void);
  * mark costs one locked PPU store to a line the kernel owns anyway. */
 void spu_coh_reserve(spu_context* ctx, uint32_t ea);
 
+/* Clear the active reservation bit for `ctx` in the reservation directory.
+ * Caller holds `spu_lockline_lock()`. */
+void spu_coh_clear_resv(spu_context* ctx);
+
 /* Is `addr`'s line marked? The PPU store fast path -- a range-free O(1) bitmap
  * lookup guarded by a global that is zero until the first GETLLAR. */
 int spu_coh_is_reserved(uint32_t addr);
