@@ -2117,11 +2117,35 @@ static int gcm_put_kick_on(void)
     return value && value[0] == '1' && !value[1];
 }
 
+static atomic_ullong s_put_kicks;
+static atomic_ullong s_kick_waits;
+
+static void gcm_put_kick_report(void)
+{
+    fprintf(stderr, "[gcm-put-kick] kicks=%llu waits=%llu\n",
+            atomic_load_explicit(&s_put_kicks, memory_order_relaxed),
+            atomic_load_explicit(&s_kick_waits, memory_order_relaxed));
+}
+
+/* The present thread supplies its existing clock sample. Other producers
+ * share the auto-reset event. A wake is not proof of a particular submit. */
+void cellGcm_put_kick_stats(int woke, unsigned long long now, unsigned long long frequency)
+{
+    static unsigned long long next;
+    if (!gcm_put_kick_on()) return;
+    if (woke) atomic_fetch_add_explicit(&s_kick_waits, 1, memory_order_relaxed);
+    if (now < next) return;
+    if (!next) atexit(gcm_put_kick_report);
+    else gcm_put_kick_report();
+    next = now + frequency;
+}
+
 void cellGcm_put_kick(void)
 {
     if (!gcm_put_kick_on()) return;
     HANDLE event = atomic_load(&s_gcm_kick_ev);
-    if (event) SetEvent(event);
+    if (event && SetEvent(event))
+        atomic_fetch_add_explicit(&s_put_kicks, 1, memory_order_relaxed);
 }
 
 /* Present thread only. Retry once per published GET. A self-jump can
