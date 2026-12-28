@@ -30,6 +30,7 @@
  */
 #include "rsx_vp_decompiler.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- little-endian word read (RPCS3-capture native order) --------------- */
@@ -135,7 +136,14 @@ static void emit_store(Out* b, const char* dst_fmt, u32 idx, const char* m)
 /* ---- flow control -------------------------------------------------------- */
 #define RSX_VP_MAX_INSTR 512
 
-static u32 s_vp_branch_base = 0;   /* VP slot the program being decompiled starts at */
+/* The renderer and the workers of rsx_shader_prepare_backend.h translate at the
+ * same time, so each thread has its own working state. */
+#if defined(_MSC_VER)
+#define RSX_VP_THREAD __declspec(thread)
+#else
+#define RSX_VP_THREAD _Thread_local
+#endif
+static RSX_VP_THREAD u32 s_vp_branch_base = 0;   /* VP slot the program being decompiled starts at */
 void rsx_vp_set_branch_base(u32 start_slot) { s_vp_branch_base = start_slot; }
 
 /* BRA BRI CAL CLI RET BRB CLB (scalar opcodes). */
@@ -168,7 +176,7 @@ u32 rsx_vp_program_extent_instrs(const u8* ucode, u32 max_bytes, u32 start_slot)
      * until D3.end; every BRA/BRI/CAL/CLI/BRB/CLB target starts another
      * path. seen[] caps each target at one push pair, so the worklist is
      * bounded by 2 * RSX_VP_MAX_INSTR entries. */
-    static u8 seen[RSX_VP_MAX_INSTR];
+    static RSX_VP_THREAD u8 seen[RSX_VP_MAX_INSTR];
     int wl[RSX_VP_MAX_INSTR * 2];
     int sp = 0;
     memset(seen, 0, bound);
@@ -351,8 +359,10 @@ static int rsx_vp_decompile_impl(
     if (!ucode || !out || out_size < 256) return -1;
 
     /* Body is built first, preamble/epilogue wrap it. */
-    static char body[192 * 1024];
-    Out b = { body, sizeof(body), 0, 0 };
+    enum { BODY_BYTES = 192 * 1024 };
+    static RSX_VP_THREAD char* body;   /* one per translating thread, kept */
+    if (!body && !(body = (char*)malloc(BODY_BYTES))) return -1;
+    Out b = { body, BODY_BYTES, 0, 0 };
     body[0] = '\0';
 
     int n_cond_skipped = 0, n_flow_skipped = 0;
@@ -369,7 +379,7 @@ static int rsx_vp_decompile_impl(
      * bounded loop, with a small call stack for CAL/RET. Branch-free programs
      * are emitted exactly as before. Targets are VP slot addresses; the slot
      * the program starts at comes from rsx_vp_set_branch_base(). */
-    static u8 leader[RSX_VP_MAX_INSTR + 1];
+    static RSX_VP_THREAD u8 leader[RSX_VP_MAX_INSTR + 1];
     memset(leader, 0, sizeof leader);
     int has_flow = 0;
     {

@@ -11,6 +11,11 @@
 
 #include <stdlib.h>
 #include "rsx_fp_decompiler.h"
+#ifdef _MSC_VER
+#define FP_THREAD_LOCAL __declspec(thread)
+#else
+#define FP_THREAD_LOCAL _Thread_local
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -400,7 +405,8 @@ static void emit_src(const Src* s, u32 input_src, const float* k, int has_k,
          * distinct swizzle read once. */
         if (input_src == 0x3 && buffered) {
             snprintf(base, sizeof(base), "rsx_fogc(input.fog)");
-            static char seen[16][5]; static int ns = 0; int known = 0;
+            /* Background workers translate programs too; each thread logs its own. */
+            static FP_THREAD_LOCAL char seen[16][5]; static FP_THREAD_LOCAL int ns = 0; int known = 0;
             for (int i = 0; i < ns; i++) if (!strcmp(seen[i], s->swz)) { known = 1; break; }
             if (!known && ns < 16) {
                 memcpy(seen[ns++], s->swz, 5);
