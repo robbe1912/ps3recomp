@@ -100,7 +100,10 @@ static vm_preserve_stats_t s_pstats;
  * itself inside that read.
  *
  * After CMP_KEEP_MS a page goes back to the normal watch, so one that is no
- * longer written stops costing a comparison. */
+ * longer written stops costing a comparison.
+ *
+ * [VMWATCH] compared=<n> full=<n> counts the compared pages for the log of a
+ * run (see cmp_line). */
 #define CMP_PAGES 1024u
 #define CMP_BLOCK 128u
 #define CMP_WINDOW_MS 2048u
@@ -195,13 +198,23 @@ static void cmp_end(size_t p)
     cmp_release(p);
 }
 
-/* The count line of the compared pages for the log of a run: at the end of a
- * process that compared at least one page. compared counts the pages that
- * moved to the comparison; full is 1 when the copy table was full once. */
-static void cmp_line(void)
+/* The count line of the compared pages for the log of a run. A ride that is
+ * measured ends with a terminate, so a line at the end of the process alone
+ * does not prove that the compared pages ran. The line prints at the first
+ * compared page, then at each CMP_LINE_PAGES compared pages, and at the end
+ * of a process that compared at least one page. compared counts the pages
+ * that moved to the comparison; full is 1 when the copy table was full once. */
+#define CMP_LINE_PAGES 1024u
+static void cmp_line(uint64_t compared)
 {
     fprintf(stderr, "[VMWATCH] compared=%llu full=%u\n",
-            (unsigned long long)__atomic_load_n(&s_stats.compared, __ATOMIC_RELAXED), s_cmp_full_said ? 1u : 0u);
+            (unsigned long long)compared, s_cmp_full_said ? 1u : 0u);
+}
+
+/* The last line, from the exit handler of the process. */
+static void cmp_line_end(void)
+{
+    cmp_line((uint64_t)__atomic_load_n(&s_stats.compared, __ATOMIC_RELAXED));
 }
 
 /* The page leaves the comparison: before its protection or commit changes, or
@@ -217,7 +230,8 @@ static void cmp_retire(size_t p)
  * the page first when it is hot. */
 static void cmp_arm(size_t p, size_t lo, size_t hi)
 {
-    int full = 0;
+    int full = 0, line = 0;
+    uint64_t count = 0;
     uint8_t st = LOAD8(&s_state[p]);
     if (!(st & COMPARED) && !hot(p)) return;
     cmp_lock();
@@ -235,7 +249,9 @@ static void cmp_arm(size_t p, size_t lo, size_t hi)
         const uint64_t e = BUMP();
         for (size_t b = 0; b < s_page / CMP_BLOCK; ++b) s_cmp_epoch[slot * (s_page / CMP_BLOCK) + b] = e;
         s_cmp_born[slot] = now_ms();
-        if (COUNT(compared, 1) == 1) atexit(cmp_line);   /* the count line at the end of the process */
+        count = COUNT(compared, 1);   /* the relaxed count; the line prints outside the lock */
+        if (count == 1) atexit(cmp_line_end);
+        line = count == 1 || !(count % CMP_LINE_PAGES);
     } else {
         const size_t slot = s_cmp_at[p] - 1u;
         uint8_t* copy = s_cmp_bytes + (slot << s_shift);
@@ -253,6 +269,7 @@ static void cmp_arm(size_t p, size_t lo, size_t hi)
     /* At most CMP_PAGES pages hold a copy. A hot page without one keeps the
      * normal watch: correct, with a fault for each write of its neighbour. */
     if (full) fprintf(stderr, "[vm-watch] compared page table full: %u pages; other hot pages keep the normal watch\n", CMP_PAGES);
+    if (line) cmp_line(count);   /* the count line during the run, outside the lock */
 }
 
 /* Whether bytes [lo, hi) of compared page `p` are those of the watch `epoch`. */
