@@ -1819,7 +1819,9 @@ static void deform_shadow_compare(RsxDeformSurface* s)
  * from behind the last texel of row 0 of level 1:
  *   [DEFORMROW] rows= from_cpu=
  * rows          the reads that take at least one byte from there
- * from_cpu      those that give four bytes: the game reads no GPU surface
+ * from_cpu      those of the buffer mode that give four bytes: the game
+ *               reads no GPU surface. A read of the shadow mode counts in
+ *               rows only: the game reads a snapshot there.
  * The line prints at the first such read and then at each 1024th, and at the
  * end of the process.
  */
@@ -1878,7 +1880,8 @@ static u64 deform_sequence_even(RsxDeformSurface* s)
 
 /* Game thread. The reads of rsx_deform_sample that take a byte from behind
  * the last texel of row 0 of level 1: their count, and the count of those
- * that give four bytes. The line of the file header prints here. */
+ * of the buffer mode that give four bytes. The line of the file header
+ * prints here. */
 static _Atomic u64 s_deform_row_reads, s_deform_row_from_cpu;
 
 static void deform_row_stats_print(void)
@@ -1924,8 +1927,12 @@ int rsx_deform_sample(uint32_t address, const uint32_t offsets[4], unsigned char
         if (from_row) {
             /* The count line: at the first such read, then at each 1024th. */
             u64 reads = atomic_fetch_add_explicit(&s_deform_row_reads, 1, memory_order_relaxed) + 1;
-            if (count == 4) atomic_fetch_add_explicit(&s_deform_row_from_cpu, 1, memory_order_relaxed);
-            if ((reads & 1023) == 1) deform_row_stats_print();
+            /* Only the buffer mode (1) gives the four bytes to the game
+             * without a GPU read. The shadow mode (2) reads a snapshot and
+             * compares: its reads count in rows only. */
+            if (mode == 1 && count == 4)
+                atomic_fetch_add_explicit(&s_deform_row_from_cpu, 1, memory_order_relaxed);
+            if (reads == 1 || reads % 1024 == 0) deform_row_stats_print();
         }
         return count;
     }
