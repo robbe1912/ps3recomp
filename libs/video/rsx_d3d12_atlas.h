@@ -50,4 +50,20 @@ static int rsx_atlas_present(int ready, int skipped)
 {
     return ready || skipped;
 }
+
+/* The plan results of the process, for the [ATLASUPLOAD] line. Cumulative: a
+ * new device does not clear them. */
+struct rsx_atlas_counts { unsigned batches, skipped, uploaded, no_resource; };
+
+/* Counts one plan result. `ready` is the atlas state before the batch. Returns
+ * 1 when the line is due: at the first skip or upload, then at each 4096th
+ * batch. A ride stops the process from outside, so no line waits for the
+ * end. */
+static int rsx_atlas_count(struct rsx_atlas_counts* c, int plan, int ready)
+{
+    c->batches++;
+    if (plan == RSX_ATLAS_SKIP) c->skipped++;
+    if (plan == RSX_ATLAS_UPLOAD) { c->uploaded++; if (!ready) c->no_resource++; }
+    return (plan != RSX_ATLAS_KEEP && c->skipped + c->uploaded == 1) || c->batches % 4096 == 0;
+}
 #endif

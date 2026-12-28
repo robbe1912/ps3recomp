@@ -2844,6 +2844,9 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx, unsigned reason, i
 #include "rsx_d3d12_fallback.h"
 #include "rsx_d3d12_atlas.h"
 
+/* The plan results of the process, for the [ATLASUPLOAD] line. */
+static struct rsx_atlas_counts s_atlas_counts;
+
 /* Decompile the captured RSX vertex program to HLSL and build the VP PSO
  * (decompiled VS + atlas alpha-test PS). One-shot per program. */
 static void compile_vp(void)
@@ -7278,7 +7281,10 @@ static void render_frame(void)
      *
      * Only when a record of this batch samples it (rsx_d3d12_atlas.h). A title
      * that draws with vertex programs reads its B8 textures through their own
-     * slots. RSX_ATLAS_ALWAYS=1 uploads it for each batch, as before. */
+     * slots. RSX_ATLAS_ALWAYS=1 uploads it for each batch, as before.
+     *
+     * Each plan result counts (rsx_atlas_count). The line [ATLASUPLOAD] comes
+     * at the first skip or upload, then at each 4096th batch. */
     int atlas = RSX_ATLAS_KEEP;
     if (s_d3d.srv_heap && s_d3d.pipeline_state_tex &&
         rsx_atlas_stale(s_d3d.tex_bound, s_d3d.tex_ready, s_d3d.tex_dirty, s_d3d.tex_skipped)) {
@@ -7287,6 +7293,11 @@ static void render_frame(void)
         atlas = rsx_atlas_plan(s_d3d.tex_bound, s_d3d.tex_ready, s_d3d.tex_dirty,
                                s_d3d.tex_skipped, always || atlas_sampled);
         if (atlas == RSX_ATLAS_SKIP) s_d3d.tex_skipped = 1;
+    }
+    if (rsx_atlas_count(&s_atlas_counts, atlas, s_d3d.tex_ready)) {
+        fprintf(stderr, "[ATLASUPLOAD] batches=%u skipped=%u uploaded=%u no_resource=%u\n",
+                s_atlas_counts.batches, s_atlas_counts.skipped, s_atlas_counts.uploaded, s_atlas_counts.no_resource);
+        fflush(stderr);
     }
     if (atlas == RSX_ATLAS_UPLOAD) {
         extern uint8_t* vm_base;
