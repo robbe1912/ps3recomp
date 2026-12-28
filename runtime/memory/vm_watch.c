@@ -195,6 +195,15 @@ static void cmp_end(size_t p)
     cmp_release(p);
 }
 
+/* The count line of the compared pages for the log of a run: at the end of a
+ * process that compared at least one page. compared counts the pages that
+ * moved to the comparison; full is 1 when the copy table was full once. */
+static void cmp_line(void)
+{
+    fprintf(stderr, "[VMWATCH] compared=%llu full=%u\n",
+            (unsigned long long)__atomic_load_n(&s_stats.compared, __ATOMIC_RELAXED), s_cmp_full_said ? 1u : 0u);
+}
+
 /* The page leaves the comparison: before its protection or commit changes, or
  * for a preserving watch. No comparison reads it after this returns. */
 static void cmp_retire(size_t p)
@@ -226,7 +235,7 @@ static void cmp_arm(size_t p, size_t lo, size_t hi)
         const uint64_t e = BUMP();
         for (size_t b = 0; b < s_page / CMP_BLOCK; ++b) s_cmp_epoch[slot * (s_page / CMP_BLOCK) + b] = e;
         s_cmp_born[slot] = now_ms();
-        COUNT(compared, 1);
+        if (COUNT(compared, 1) == 1) atexit(cmp_line);   /* the count line at the end of the process */
     } else {
         const size_t slot = s_cmp_at[p] - 1u;
         uint8_t* copy = s_cmp_bytes + (slot << s_shift);
