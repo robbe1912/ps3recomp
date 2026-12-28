@@ -8,13 +8,14 @@
  *   - before a label, the reference count or GET is written, and before a 2D
  *     engine method can write guest memory (g_rsx_before_progress);
  *   - before the batch that reads the vertices is submitted (render_frame);
- *   - before the upload ring moves (vp_upload_allocate).
+ *   - before the upload ring moves (vp_upload_allocate);
+ *   - before the renderer thread moves converted vertices (vc_join_run).
  * In a drain the renderer thread runs the jobs that the helper has not begun,
  * so it never waits for more than the one job in work. Only one helper runs:
  * jobs begin in order, and a slot is free when all jobs before it are done. */
 
 enum { VW_JOBS = 64, VW_MIN_VERTICES = 48 };
-enum { VW_SUBMIT, VW_GROW, VW_SITES = 8 };   /* 2..: RsxProgress + 2 */
+enum { VW_SUBMIT, VW_GROW, VW_READ = 6, VW_SITES = 8 };   /* 2..5: RsxProgress + 2 */
 
 typedef struct {
     rsx_vertex_fetch_plan plan;
@@ -181,11 +182,11 @@ static void vertex_worker_report(void)
     static u32 presents;
     if (s_vw.on != 1 || ++presents % 1000u) return;
     fprintf(stderr, "[VTXWORKER] per present: jobs=%.1f vertices=%.0f direct=%.1f stolen=%.1f wakes=%.2f"
-                    " waits=%.2f wait_us=%.1f drains submit=%.2f grow=%.2f label=%.2f ref=%.2f get=%.2f blit=%.2f\n",
+                    " waits=%.2f wait_us=%.1f drains submit=%.2f grow=%.2f label=%.2f ref=%.2f get=%.2f blit=%.2f read=%.2f\n",
             s_vw.jobs / 1000.0, s_vw.vertices / 1000.0, s_vw.direct / 1000.0, s_vw.stolen / 1000.0,
             s_vw.wakes / 1000.0, s_vw.waits / 1000.0, s_vw.wait_s * 1000.0, s_vw.drains[0] / 1000.0,
             s_vw.drains[1] / 1000.0, s_vw.drains[2] / 1000.0, s_vw.drains[3] / 1000.0,
-            s_vw.drains[4] / 1000.0, s_vw.drains[5] / 1000.0);
+            s_vw.drains[4] / 1000.0, s_vw.drains[5] / 1000.0, s_vw.drains[VW_READ] / 1000.0);
     s_vw.jobs = s_vw.vertices = s_vw.direct = s_vw.stolen = s_vw.wakes = s_vw.waits = 0;
     s_vw.wait_s = 0.0;
     memset(s_vw.drains, 0, sizeof s_vw.drains);
