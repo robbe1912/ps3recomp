@@ -3187,7 +3187,7 @@ static u32 vp_hash_ucode(const u8* p, u32 n)
  * use fixed slots also require the full layout. */
 static int vp_compact_on(void)
 {
-    static int on = -1;
+    static __declspec(thread) int on = -1;
     if (on < 0) {
         int value;
         static const char* const full_only[] = {
@@ -3197,7 +3197,7 @@ static int vp_compact_on(void)
         value = e && e[0] == '1' && !e[1];
         for (size_t i = 0; i < sizeof full_only / sizeof full_only[0]; i++)
             if (getenv(full_only[i])) value = 0;
-        on = value;   /* once: another thread may read it */
+        on = value;
     }
     return on;
 }
@@ -3345,7 +3345,7 @@ static int vp_get_vs(const rsx_state* st)
     }
     ID3DBlob* vb = NULL; ID3DBlob* e = NULL;
     char* disk_source=NULL;
-    const unsigned disk_before = shader_disk_hits; const double fxc_started = perf_now();
+    const unsigned disk_before = shader_disk_hits; const double fxc_started = shader_cache_stats() ? perf_now() : 0;
     HRESULT hr = shader_compile_vs(hlsl,&vb,&e,&disk_source);
     if (shader_cache_stats() && shader_disk_hits == disk_before)
         fprintf(stderr, "[SHADERPREP] compiled at a draw: vertex program hash=0x%08X ms=%.1f bytes=%u\n",
@@ -4308,7 +4308,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     }
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
     const u64 fxc_before = s_fp_bytecode_misses; const unsigned disk_before = shader_disk_hits;
-    const double fxc_started = perf_now();
+    const double fxc_started = shader_cache_stats() ? perf_now() : 0;
     HRESULT hr = fp_compile_cached(fp_addr,hlsl,&pb,&e);
     if (!shader_prefetch_active && shader_cache_stats() && s_fp_bytecode_misses != fxc_before &&
         shader_disk_hits == disk_before)

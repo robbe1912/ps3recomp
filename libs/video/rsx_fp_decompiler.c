@@ -468,7 +468,7 @@ static void dest_mask(u32 op0, char* m)
 #define FP_CTRL_DEPTH_EXPORT 0x0Eu
 static int fp_depth_export_enabled(void)
 {
-    static int enabled = -1;
+    static FP_THREAD_LOCAL int enabled = -1;
     if (enabled < 0) {
         const char* e = getenv("RSX_FP_DEPTH_EXPORT");
         enabled = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
