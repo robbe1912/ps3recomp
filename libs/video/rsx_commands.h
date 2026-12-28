@@ -24,6 +24,20 @@
 #include "ps3emu/ps3types.h"
 #include "ps3emu/error_codes.h"
 
+/* The renderer sets this hook when it still reads guest memory for draws that
+ * the FIFO has passed. It runs on the renderer thread before the guest can see
+ * that the RSX has passed them, and before the RSX writes guest memory. */
+enum { RSX_PROGRESS_LABEL, RSX_PROGRESS_REFERENCE, RSX_PROGRESS_GET, RSX_PROGRESS_GUEST_WRITE };
+#ifdef __cplusplus
+extern "C" void (*g_rsx_before_progress)(int what);
+#else
+extern void (*g_rsx_before_progress)(int what);
+#endif
+static inline void rsx_before_progress(int what)
+{
+    if (g_rsx_before_progress) g_rsx_before_progress(what);
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
