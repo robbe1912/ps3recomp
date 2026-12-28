@@ -1183,7 +1183,7 @@ static int cpu_surface_snapshot_fast(const VmReadSnapshotRange *ranges,u32 count
     fast.profile.queued=fast.profile.started=fast.profile.finished=fast.profile.returned=cpu_surface_tick();
     fast.profile.matched=fast.profile.hits=seen[CPU_SURFACE_SNAPSHOT_MATCHED];cpu_surface_profile_emit(&fast);
     u64 served=cpu_surface_view_increase(&s_cpu_surface_snapshot_served);
-    if(!(served&4095))fprintf(stderr,"[CPUSURFACE_SNAPSHOT_FAST] served=%llu queued=%llu\n",(unsigned long long)served,(unsigned long long)cpu_surface_view_load(&s_cpu_surface_snapshot_queued));
+    if(served==1 || !(served&255))fprintf(stderr,"[CPUSURFACE_SNAPSHOT_FAST] served=%llu queued=%llu\n",(unsigned long long)served,(unsigned long long)cpu_surface_view_load(&s_cpu_surface_snapshot_queued));
     return 1;
 queued:
     cpu_surface_view_increase(&s_cpu_surface_snapshot_queued);
