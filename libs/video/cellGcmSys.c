@@ -2096,11 +2096,49 @@ static void gcm_rsx_process_fifo_unlocked(void);
  * 16 ms tick per fence was ~0.75 s/frame (the 2 FPS intro). The walker (and
  * the D3D12 backend it feeds) stays on the present thread -- running it from
  * the polling game thread killed the process silently. */
-static HANDLE s_gcm_kick_ev = NULL;
+static _Atomic(HANDLE) s_gcm_kick_ev = NULL;
 void* cellGcm_fifo_kick_event(void)
 {
-    if (!s_gcm_kick_ev) s_gcm_kick_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
-    return (void*)s_gcm_kick_ev;
+    HANDLE event = atomic_load(&s_gcm_kick_ev);
+    if (event) return event;
+    HANDLE created = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!created) return NULL;
+    if (atomic_compare_exchange_strong(&s_gcm_kick_ev, &event, created)) return created;
+    CloseHandle(created);
+    return event;
+}
+
+/* Only the present thread drains the FIFO. A producer can notify it after
+ * publishing PUT. A missed notification still has the normal timer wait. */
+static int gcm_put_kick_on(void)
+{
+    const char* value = rsx_env_once("GCM_PUT_KICK");
+    return value && value[0] == '1' && !value[1];
+}
+
+void cellGcm_put_kick(void)
+{
+    if (!gcm_put_kick_on()) return;
+    HANDLE event = atomic_load(&s_gcm_kick_ev);
+    if (event) SetEvent(event);
+}
+
+/* Present thread only. Retry once per published GET. A self-jump can
+ * leave GET parked until a producer patches the word. Keep the timer
+ * wait while a flip is pending, including frames held by a limiter. */
+int cellGcm_fifo_ready(void)
+{
+    static u32 answered = 0xFFFFFFFFu;
+    if (!gcm_put_kick_on()) return 0;
+    if (!s_gcm_context_ea && !s_gcm_syscall_mode) return 0;
+    const u32 get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
+    if (get == vm_read32(GCM_CONTROL_GUEST_ADDR + 0)) {
+        answered = 0xFFFFFFFFu;
+        return 0;
+    }
+    if (s_flip_pending || get == answered) return 0;
+    answered = get;
+    return 1;
 }
 
 /* The present thread's idle wait. It used to be a flat Sleep(4), which meant
