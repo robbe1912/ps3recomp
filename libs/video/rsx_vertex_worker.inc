@@ -34,6 +34,7 @@ static struct {
     _Alignas(64) _Atomic u32 done;      /* jobs finished */
     _Alignas(64) _Atomic u32 sleeping;
     HANDLE wake;
+    DWORD thread_id;
     int on;                 /* -1 not read yet */
     u32 spin;               /* polls before the helper sleeps */
     u64 jobs, vertices, direct, stolen, wakes, waits, drains[VW_SITES];
@@ -114,7 +115,19 @@ static void vertex_worker_drain(int site)
     while (vertex_worker_step()) s_vw.stolen++;
     if (atomic_load_explicit(&s_vw.done, memory_order_acquire) == tail) return;
     const double start = perf_now();
-    while (atomic_load_explicit(&s_vw.done, memory_order_acquire) != tail) _mm_pause();
+    double last = start;
+    u32 polls = 0;
+    while (atomic_load_explicit(&s_vw.done, memory_order_acquire) != tail) {
+        _mm_pause();
+        if (++polls & 4095u) continue;
+        const double now = perf_now();
+        if (now - last < 1.0) continue;
+        const u32 jobs = tail - atomic_load_explicit(&s_vw.done, memory_order_acquire);
+        if (!jobs) break;
+        fprintf(stderr, "[vertex-worker] join wait %.0f ms jobs=%u helper=%lu site=%d\n",
+                (now - start) * 1000.0, jobs, (unsigned long)s_vw.thread_id, site);
+        last = now;
+    }
     s_vw.waits++;
     s_vw.wait_s += perf_now() - start;
 }
@@ -134,7 +147,7 @@ static int vertex_worker_on(void)
         if (e && e[0] == '1' && !e[1] && !rsx_env_once("VTX_DUMP") && !rsx_env_once("RSX_DBG_VTX")) {
             s_vw.spin = spin ? (u32)strtoul(spin, NULL, 10) : 2000u;
             s_vw.wake = CreateEventA(NULL, FALSE, FALSE, NULL);
-            HANDLE thread = s_vw.wake ? CreateThread(NULL, 0, vertex_worker_main, NULL, 0, NULL) : NULL;
+            HANDLE thread = s_vw.wake ? CreateThread(NULL, 0, vertex_worker_main, NULL, 0, &s_vw.thread_id) : NULL;
             if (thread) {
                 CloseHandle(thread);
                 g_rsx_before_progress = vertex_worker_progress;
