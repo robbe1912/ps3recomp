@@ -1742,6 +1742,14 @@ static void deform_shadow_compare(RsxDeformSurface* s)
  * cpu, gpu      the four bytes: cpu of the private copy, gpu of the readback
  * The first line is the first read after a compare that found painted texels.
  * The lines stop after RSX_DEFORM_LOG frames.
+ *
+ * deform_row_stats_print() writes the count of the reads that take a byte
+ * from behind the last texel of row 0 of level 1:
+ *   [DEFORMROW] rows= from_cpu=
+ * rows          the reads that take at least one byte from there
+ * from_cpu      those that give four bytes: the game reads no GPU surface
+ * The line prints at the first such read and then at each 1024th, and at the
+ * end of the process.
  */
 /* ---- the wait of a read for the end of a paint ---- */
 
@@ -1796,6 +1804,18 @@ static u64 deform_sequence_even(RsxDeformSurface* s)
     return sequence;
 }
 
+/* Game thread. The reads of rsx_deform_sample that take a byte from behind
+ * the last texel of row 0 of level 1: their count, and the count of those
+ * that give four bytes. The line of the file header prints here. */
+static _Atomic u64 s_deform_row_reads, s_deform_row_from_cpu;
+
+static void deform_row_stats_print(void)
+{
+    fprintf(stderr, "[DEFORMROW] rows=%llu from_cpu=%llu\n",
+            (unsigned long long)atomic_load_explicit(&s_deform_row_reads, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&s_deform_row_from_cpu, memory_order_relaxed));
+}
+
 int rsx_deform_sample(uint32_t address, const uint32_t offsets[4], unsigned char out[4])
 {
     int mode = rsx_deform_mode();
@@ -1814,7 +1834,7 @@ int rsx_deform_sample(uint32_t address, const uint32_t offsets[4], unsigned char
         const u8* image = deform_image(s), *mip = deform_mip_bytes(s);
         u64 begin = s->guest_address, end = begin + (u64)s->pitch * s->height;
         u64 mip_begin = s->mip_address, mip_end = mip_begin + s->mip_width;
-        int count = 0;
+        int count = 0, from_row = 0;
         for (int k = 0; k < 4; k++) {
             u64 at = (u64)address + offsets[k];
             if (at >= begin && at < end) out[count++] = image[at - begin];
@@ -1822,9 +1842,19 @@ int rsx_deform_sample(uint32_t address, const uint32_t offsets[4], unsigned char
             /* The rest of that row. Level 1 has half the texels and the same
              * pitch: no draw and no surface copy writes these bytes, so the
              * guest memory holds them in every mode. */
-            else if (at >= mip_end && at < mip_begin + s->pitch) out[count++] = vm_base[at];
+            else if (at >= mip_end && at < mip_begin + s->pitch) {
+                out[count++] = vm_base[at];
+                from_row++;
+            }
         }
-        if (atomic_load_explicit(&s->sequence, memory_order_acquire) == sequence) return count;
+        if (atomic_load_explicit(&s->sequence, memory_order_acquire) != sequence) continue;
+        if (from_row) {
+            /* The count line: at the first such read, then at each 1024th. */
+            u64 reads = atomic_fetch_add_explicit(&s_deform_row_reads, 1, memory_order_relaxed) + 1;
+            if (count == 4) atomic_fetch_add_explicit(&s_deform_row_from_cpu, 1, memory_order_relaxed);
+            if ((reads & 1023) == 1) deform_row_stats_print();
+        }
+        return count;
     }
     return 0;
 }
@@ -1872,12 +1902,14 @@ void rsx_deform_yield(void)
 #endif
 }
 
-/* Backend init, after cpu_surface_init: the hooks of the read paths. */
+/* Backend init, after cpu_surface_init: the hooks of the read paths, and the
+ * count line of the row reads at the end of the process. */
 static void rsx_deform_init(void)
 {
     s_cpu_surface_deform.serve = rsx_deform_serve_range;
     s_cpu_surface_deform.owned = rsx_deform_owned;
     s_cpu_surface_deform.sequence = rsx_deform_sequence;
+    atexit(deform_row_stats_print);
 }
 
 /* Hook of the backend: after cpu_surface_frame_complete(), when a batch is
