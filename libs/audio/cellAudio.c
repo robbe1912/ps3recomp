@@ -54,6 +54,13 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   #include <audioclient.h>
   #include <audiopolicy.h>
   #include <process.h>
+  #include "../../runtime/platform/thread_name.h"   /* ps3_thread_setname */
+  #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM         /* older SDK headers */
+    #define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM      0x80000000
+  #endif
+  #ifndef AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+    #define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
+  #endif
 
   /* Define WASAPI COM GUIDs (avoids needing uuid.lib linkage for these) */
   #ifdef __cplusplus
@@ -75,6 +82,8 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   DEFINE_AUDIO_GUID(ps3r_IID_IAudioClient,         0x1CB9AD4C,0xDBFA,0x4c32,0xB1,0x78,0xC2,0xF5,0x68,0xA7,0x03,0xB2);
   DEFINE_AUDIO_GUID(ps3r_IID_IAudioRenderClient,   0xF294ACFC,0x3146,0x4483,0xA7,0xBF,0xAD,0xDC,0xA7,0xC2,0x60,0xE2);
   DEFINE_AUDIO_GUID(ps3r_IID_ISimpleAudioVolume, 0x87CE5498,0x68D6,0x44E5,0x92,0x15,0x6D,0xA4,0x7E,0xF8,0x83,0xD8);
+  DEFINE_AUDIO_GUID(ps3r_IID_IMMNotificationClient, 0x7991EEC9,0x7E89,0x4D85,0x83,0x90,0x6C,0x70,0x3C,0xEC,0x60,0xC0);
+  DEFINE_AUDIO_GUID(ps3r_IID_IUnknown,             0x00000000,0x0000,0x0000,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
 
   /* Map to the names used in the code */
   #define IID_IMMDeviceEnumerator  ps3r_IID_IMMDeviceEnumerator
@@ -231,44 +240,49 @@ static u32 audio_backend_queued_samples(void)
 
 #if AUDIO_BACKEND_WASAPI
 
-static IAudioClient*        s_wasapi_client = NULL;
-static IAudioRenderClient*  s_wasapi_render = NULL;
-static HANDLE               s_wasapi_event  = NULL;
-static UINT32               s_wasapi_buf_frames = 0;
+/* The output follows the device chosen in Windows. A thread of its own opens
+ * and closes the devices: that takes 10 to 100 ms each time, and the game's
+ * mixer waits on our block events meanwhile. The mixing thread only uses the
+ * output it holds, and changes over to the next one between two blocks. */
+typedef struct {
+    IAudioClient*       client;
+    IAudioRenderClient* render;
+    HANDLE              event;           /* NULL: the device is polled */
+    UINT32              frames;          /* size of the device's buffer */
+    LPWSTR              id;              /* the endpoint, for the device thread only */
+} AudioOutput;
 
-static int audio_backend_init(void)
+static AudioOutput*   s_out;             /* in use, belongs to the mixing thread */
+static PVOID volatile s_out_next;        /* open and waiting for the mixing thread */
+static PVOID volatile s_out_done;        /* no longer used, waiting to be closed */
+static HANDLE         s_device_thread;
+static HANDLE         s_device_wake;     /* something changed, look at the devices */
+static volatile LONG  s_device_running;
+static const char*    s_device_step;     /* what the device thread tried last */
+
+static void audio_output_close(AudioOutput* out)
+{
+    if (!out) return;
+    if (out->client) out->client->lpVtbl->Stop(out->client);
+    if (out->render) out->render->lpVtbl->Release(out->render);
+    if (out->client) out->client->lpVtbl->Release(out->client);
+    if (out->event)  CloseHandle(out->event);
+    CoTaskMemFree(out->id);
+    free(out);
+}
+
+static HRESULT audio_output_open(IMMDevice* device, AudioOutput** opened)
 {
     HRESULT hr;
+    AudioOutput* out = (AudioOutput*)calloc(1, sizeof(*out));
+    if (!out) return E_OUTOFMEMORY;
 
-    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != S_FALSE && hr != RPC_E_CHANGED_MODE) {
-        printf("[cellAudio] CoInitializeEx failed: 0x%08lX\n", hr);
-        return -1;
-    }
-
-    IMMDeviceEnumerator* enumerator = NULL;
-    hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                          &IID_IMMDeviceEnumerator, (void**)&enumerator);
-    if (FAILED(hr)) {
-        printf("[cellAudio] Failed to create device enumerator: 0x%08lX\n", hr);
-        return -1;
-    }
-
-    IMMDevice* device = NULL;
-    hr = enumerator->lpVtbl->GetDefaultAudioEndpoint(enumerator, eRender,
-                                                      eConsole, &device);
-    enumerator->lpVtbl->Release(enumerator);
-    if (FAILED(hr)) {
-        printf("[cellAudio] Failed to get default audio endpoint: 0x%08lX\n", hr);
-        return -1;
-    }
-
+    s_device_step = "Activate";
     hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL,
-                                   NULL, (void**)&s_wasapi_client);
-    device->lpVtbl->Release(device);
+                                   NULL, (void**)&out->client);
     if (FAILED(hr)) {
-        printf("[cellAudio] Failed to activate audio client: 0x%08lX\n", hr);
-        return -1;
+        audio_output_close(out);
+        return hr;
     }
 
     WAVEFORMATEX wfx;
@@ -282,42 +296,42 @@ static int audio_backend_init(void)
 
     /* Request event-driven mode with a ~20ms buffer */
     REFERENCE_TIME buf_duration = 200000; /* 20ms in 100ns units */
-    s_wasapi_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    out->event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
-    hr = s_wasapi_client->lpVtbl->Initialize(
-        s_wasapi_client,
+    /* Shared mode takes only the device's own mix format unless Windows is
+     * asked to convert, and the next device may run at another one. */
+    const DWORD convert = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    s_device_step = "Initialize";
+    hr = out->client->lpVtbl->Initialize(
+        out->client,
         AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK | convert,
         buf_duration, 0, &wfx, NULL);
 
     if (FAILED(hr)) {
         /* Fallback: try without event callback */
-        hr = s_wasapi_client->lpVtbl->Initialize(
-            s_wasapi_client,
+        hr = out->client->lpVtbl->Initialize(
+            out->client,
             AUDCLNT_SHAREMODE_SHARED,
-            0, buf_duration, 0, &wfx, NULL);
+            convert, buf_duration, 0, &wfx, NULL);
         if (FAILED(hr)) {
-            printf("[cellAudio] WASAPI Initialize failed: 0x%08lX\n", hr);
-            s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-            s_wasapi_client = NULL;
-            CloseHandle(s_wasapi_event);
-            s_wasapi_event = NULL;
-            return -1;
+            audio_output_close(out);
+            return hr;
         }
-        CloseHandle(s_wasapi_event);
-        s_wasapi_event = NULL;
+        CloseHandle(out->event);
+        out->event = NULL;
     } else {
-        s_wasapi_client->lpVtbl->SetEventHandle(s_wasapi_client, s_wasapi_event);
+        out->client->lpVtbl->SetEventHandle(out->client, out->event);
     }
 
-    s_wasapi_client->lpVtbl->GetBufferSize(s_wasapi_client, &s_wasapi_buf_frames);
+    out->client->lpVtbl->GetBufferSize(out->client, &out->frames);
 
     /* Host test preference only: keep guest PCM, recording and device timing
      * intact, and mute only this process's Windows audio session. */
     const char* mute_pref = getenv("AUDIO_MUTE");
     if (mute_pref && *mute_pref && strcmp(mute_pref, "0") != 0) {
         ISimpleAudioVolume* volume = NULL;
-        hr = s_wasapi_client->lpVtbl->GetService(s_wasapi_client,
+        hr = out->client->lpVtbl->GetService(out->client,
             &ps3r_IID_ISimpleAudioVolume, (void**)&volume);
         if (SUCCEEDED(hr)) {
             hr = volume->lpVtbl->SetMute(volume, TRUE, NULL);
@@ -326,46 +340,171 @@ static int audio_backend_init(void)
         printf("[cellAudio] AUDIO_MUTE session result: 0x%08lX\n", hr);
     }
 
-    hr = s_wasapi_client->lpVtbl->GetService(
-        s_wasapi_client, &IID_IAudioRenderClient, (void**)&s_wasapi_render);
+    s_device_step = "GetService";
+    hr = out->client->lpVtbl->GetService(
+        out->client, &IID_IAudioRenderClient, (void**)&out->render);
     if (FAILED(hr)) {
-        printf("[cellAudio] Failed to get render client: 0x%08lX\n", hr);
-        s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-        s_wasapi_client = NULL;
-        return -1;
+        audio_output_close(out);
+        return hr;
     }
 
-    s_wasapi_client->lpVtbl->Start(s_wasapi_client);
+    out->client->lpVtbl->Start(out->client);
+    printf("[cellAudio] Output device open: %u frames, %s\n", out->frames, out->event ? "event" : "polled");
+    *opened = out;
+    return S_OK;
+}
+
+/* Windows calls these when a device or the choice of the default one changes.
+ * They only wake the device thread, which then looks at the default device. */
+static HRESULT STDMETHODCALLTYPE device_query(IMMNotificationClient* self, REFIID iid, void** out)
+{
+    const int known = IsEqualIID(iid, &ps3r_IID_IUnknown) || IsEqualIID(iid, &ps3r_IID_IMMNotificationClient);
+    *out = known ? self : NULL;
+    return known ? S_OK : E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE device_ref(IMMNotificationClient* self) { (void)self; return 1; }   /* static object */
+static HRESULT STDMETHODCALLTYPE device_state(IMMNotificationClient* self, LPCWSTR id, DWORD state)
+{
+    (void)self; (void)id; (void)state;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE device_listed(IMMNotificationClient* self, LPCWSTR id) { (void)self; (void)id; return S_OK; }
+static HRESULT STDMETHODCALLTYPE device_default(IMMNotificationClient* self, EDataFlow flow, ERole role, LPCWSTR id)
+{
+    (void)self; (void)role; (void)id;
+    if (flow == eRender) SetEvent(s_device_wake);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE device_property(IMMNotificationClient* self, LPCWSTR id, const PROPERTYKEY key)
+{
+    (void)self; (void)id; (void)key;
+    return S_OK;
+}
+static IMMNotificationClientVtbl s_device_vtbl = {
+    device_query, device_ref, device_ref, device_state, device_listed, device_listed, device_default, device_property
+};
+static IMMNotificationClient s_device_notify = { &s_device_vtbl };
+
+static HRESULT audio_devices_open(IMMDeviceEnumerator** devices)
+{
+    s_device_step = "CoCreateInstance";
+    HRESULT hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                  &IID_IMMDeviceEnumerator, (void**)devices);
+    if (SUCCEEDED(hr))
+        (*devices)->lpVtbl->RegisterEndpointNotificationCallback(*devices, &s_device_notify);
+    return hr;
+}
+
+static void audio_devices_close(IMMDeviceEnumerator** devices)
+{
+    if (!*devices) return;
+    (*devices)->lpVtbl->UnregisterEndpointNotificationCallback(*devices, &s_device_notify);
+    (*devices)->lpVtbl->Release(*devices);
+    *devices = NULL;
+}
+
+static unsigned __stdcall audio_device_thread_func(void* arg)
+{
+    (void)arg;
+    IMMDeviceEnumerator* devices = NULL;
+    const AudioOutput*   current = NULL;   /* the last one opened, until it comes back */
+    HRESULT              said = S_OK;      /* the failure that was logged last */
+    DWORD                wait = 0;
+
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    for (;;) {
+        WaitForSingleObject(s_device_wake, wait);
+        if (!s_device_running) break;
+
+        AudioOutput* done = (AudioOutput*)InterlockedExchangePointer(&s_out_done, NULL);
+        if (done == current) current = NULL;             /* it stopped working */
+        audio_output_close(done);
+
+        IMMDevice* device = NULL;
+        LPWSTR     id = NULL;
+        HRESULT    hr = devices ? S_OK : audio_devices_open(&devices);
+        if (SUCCEEDED(hr)) {
+            s_device_step = "GetDefaultAudioEndpoint";
+            hr = devices->lpVtbl->GetDefaultAudioEndpoint(devices, eRender, eConsole, &device);
+        }
+        if (SUCCEEDED(hr)) hr = device->lpVtbl->GetId(device, &id);
+        if (SUCCEEDED(hr) && !(current && wcscmp(current->id, id) == 0)) {
+            AudioOutput* out = NULL;
+            hr = audio_output_open(device, &out);
+            if (SUCCEEDED(hr)) {
+                out->id = id;
+                id = NULL;
+                current = out;
+                /* The mixing thread never took the one before: close it here. */
+                audio_output_close((AudioOutput*)InterlockedExchangePointer(&s_out_next, out));
+            }
+        }
+        CoTaskMemFree(id);
+        if (device) device->lpVtbl->Release(device);
+
+        /* Nothing to do until the next change. After a failure (no device at
+         * all, one that is not ready yet) start afresh in a second. */
+        wait = INFINITE;
+        if (FAILED(hr)) {
+            if (hr != said) printf("[cellAudio] No output device, trying again: %s 0x%08lX\n", s_device_step, hr);
+            audio_devices_close(&devices);
+            wait = 1000;
+        }
+        said = hr;
+    }
+
+    /* The mixing thread has ended (cellAudioQuit stops it first). */
+    audio_devices_close(&devices);
+    audio_output_close(s_out);
+    audio_output_close((AudioOutput*)InterlockedExchangePointer(&s_out_next, NULL));
+    audio_output_close((AudioOutput*)InterlockedExchangePointer(&s_out_done, NULL));
+    s_out = NULL;
+    CoUninitialize();
+    return 0;
+}
+
+static int audio_backend_init(void)
+{
+    s_device_running = 1;
+    s_device_wake   = CreateEventW(NULL, FALSE, FALSE, NULL);
+    s_device_thread = (HANDLE)_beginthreadex(NULL, 0, audio_device_thread_func, NULL, 0, NULL);
+    if (!s_device_thread) return -1;
+    ps3_thread_setname((uintptr_t)s_device_thread, "audio_device");
     return 0;
 }
 
 static void audio_backend_shutdown(void)
 {
-    if (s_wasapi_client) {
-        s_wasapi_client->lpVtbl->Stop(s_wasapi_client);
-    }
-    if (s_wasapi_render) {
-        s_wasapi_render->lpVtbl->Release(s_wasapi_render);
-        s_wasapi_render = NULL;
-    }
-    if (s_wasapi_client) {
-        s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-        s_wasapi_client = NULL;
-    }
-    if (s_wasapi_event) {
-        CloseHandle(s_wasapi_event);
-        s_wasapi_event = NULL;
+    if (!s_device_thread) return;
+    s_device_running = 0;
+    SetEvent(s_device_wake);
+    WaitForSingleObject(s_device_thread, INFINITE);
+    CloseHandle(s_device_thread);
+    CloseHandle(s_device_wake);
+    s_device_thread = NULL;
+}
+
+/* Mixing thread, between two blocks: change over to a newly opened output.
+ * One old output at a time waits to be closed. */
+static void audio_backend_update(void)
+{
+    if (!s_out_next || s_out_done) return;
+    AudioOutput* old = s_out;
+    s_out = (AudioOutput*)InterlockedExchangePointer(&s_out_next, NULL);
+    if (old) {
+        InterlockedExchangePointer(&s_out_done, old);
+        SetEvent(s_device_wake);
     }
 }
 
 static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
 {
-    if (!s_wasapi_render) return;
+    if (!s_out) return;
 
     UINT32 padding = 0;
-    s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
+    s_out->client->lpVtbl->GetCurrentPadding(s_out->client, &padding);
 
-    UINT32 available = s_wasapi_buf_frames - padding;
+    UINT32 available = s_out->frames - padding;
     if (num_samples > available) {
         g_audio_dropped += num_samples - available;
         num_samples = available;
@@ -373,33 +512,38 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
     if (num_samples == 0) return;
 
     BYTE* buf = NULL;
-    HRESULT hr = s_wasapi_render->lpVtbl->GetBuffer(s_wasapi_render, num_samples, &buf);
+    HRESULT hr = s_out->render->lpVtbl->GetBuffer(s_out->render, num_samples, &buf);
     if (SUCCEEDED(hr) && buf) {
         memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
-        s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, 0);
+        s_out->render->lpVtbl->ReleaseBuffer(s_out->render, num_samples, 0);
     }
 }
 
 /* Frames the device can take right now; -1 with no device open. */
 static int audio_backend_room(void)
 {
-    if (!s_wasapi_client) return -1;
+    if (!s_out) return -1;
     UINT32 padding = 0;
-    const HRESULT hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
+    const HRESULT hr = s_out->client->lpVtbl->GetCurrentPadding(s_out->client, &padding);
     if (FAILED(hr)) {
-        /* Device gone (AUDCLNT_E_DEVICE_INVALIDATED on a default-device
-         * change, sleep, ...): pace on the clock rather than spin. */
-        static int _n = 0; if (_n++ < 4)
-            fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
+        /* Device gone (AUDCLNT_E_DEVICE_INVALIDATED: unplugged, another format
+         * chosen, sleep, ...): hand it back and pace on the clock until the
+         * device thread has opened the next one. */
+        if (!s_out_done) {
+            fprintf(stderr, "[cellAudio] output device lost 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
+            InterlockedExchangePointer(&s_out_done, s_out);
+            s_out = NULL;
+            SetEvent(s_device_wake);
+        }
         return -1;
     }
-    return (int)(s_wasapi_buf_frames - padding);
+    return (int)(s_out->frames - padding);
 }
 
 /* Block until the device has consumed some of its buffer. */
 static void audio_backend_wait(void)
 {
-    if (s_wasapi_event) WaitForSingleObject(s_wasapi_event, 10);
+    if (s_out && s_out->event) WaitForSingleObject(s_out->event, 10);
     else Sleep(1);
 }
 
@@ -564,11 +708,22 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
      * With no device, pace on the performance counter instead. */
     LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
     unsigned long long blocks = 0;
+    int on_clock = 0;
     while (s_mix_thread_running) {
+#if AUDIO_BACKEND_WASAPI
+        audio_backend_update();
+#endif
         const int room = audio_backend_room();
+        if (room >= 0) on_clock = 0;
         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
         if (room < 0) {
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            /* A device paced the blocks until now, and its clock is not quite
+             * ours: count from here. */
+            if (!on_clock)
+                q0.QuadPart = now.QuadPart -
+                    (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
+            on_clock = 1;
             const long long due = q0.QuadPart +
                 (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
             if (now.QuadPart < due) { Sleep(1); continue; }
@@ -605,7 +760,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                 fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, device buf %u%c",
                         n * 1000.0 / (now - t0), n ? 100.0 * z / n : 0.0, (g_audio_dropped - d0) * 1000.0 / (now - t0),
                 #if AUDIO_BACKEND_WASAPI
-                        (unsigned)s_wasapi_buf_frames, 10);
+                        s_out ? (unsigned)s_out->frames : 0u, 10);
 #else
                         0u, 10);
 #endif
