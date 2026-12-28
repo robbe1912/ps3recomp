@@ -807,14 +807,22 @@ static int rsx_deform_true_size(u32 offset)
     return deform_on() && s_deform.buffer && deform_listed(offset);
 }
 
-/* The sum of the paint sequence numbers. A snapshot path adds it to its
- * check words: a paint between two checks makes the words differ. */
-static u64 rsx_deform_sequence(void)
+/* The sum of the paint sequence numbers of the records whose painted bytes
+ * meet the guest range. A snapshot path adds it to its check words: a paint of
+ * one of them between two checks makes the words differ. A paint of another
+ * record does not matter for the range. deform_surface_get steps
+ * s_cpu_surface_extents when a record gets another place. */
+static u64 rsx_deform_sequence(u32 address, u32 bytes)
 {
     u64 sum = 0;
     if (!deform_buffer_on()) return 0;
-    for (int i = 0; i < s_deform.n_offsets; i++)
-        sum += atomic_load_explicit(&s_deform_surface[i].sequence, memory_order_acquire);
+    for (int i = 0; i < s_deform.n_offsets; i++) {
+        const RsxDeformSurface* s = &s_deform_surface[i];
+        u64 sequence = atomic_load_explicit(&s->sequence, memory_order_acquire);
+        u64 begin = s->guest_address, end = begin + (u64)s->pitch * s->height, last = (u64)address + bytes;
+        u64 mip = s->mip_address, mip_end = mip + s->mip_width;
+        if ((address < end && last > begin) || (address < mip_end && last > mip)) sum += sequence;
+    }
     return sum;
 }
 
@@ -918,6 +926,7 @@ static RsxDeformSurface* deform_surface_get(const D3D12DrawRecord* dr)
         return s;
     u64 sequence = atomic_load_explicit(&s->sequence, memory_order_relaxed);
     atomic_store_explicit(&s->sequence, sequence + 1, memory_order_relaxed);
+    cpu_surface_extents_step();
     /* A reader of the game thread can still hold the private copies of the
      * last binding. They are released at this binding, one binding later. */
     int resized = sequence && (s->pitch != pitch || s->width != dr->rt_w || s->height != dr->rt_h);
@@ -1740,15 +1749,18 @@ static void deform_shadow_compare(RsxDeformSurface* s)
  */
 /* ---- the wait of a read for the end of a paint ---- */
 
-/* Game thread. The record of a listed target that holds the guest address
- * while the renderer changes it now, or 0. deform_surface_of() does not
- * give that record. */
-static RsxDeformSurface* deform_surface_changing(u32 address)
+/* Game thread. The record of a listed target that starts at the guest
+ * address, or 0. It also gives a record that the renderer changes now: the
+ * caller then waits for the even sequence number. One search accepts both
+ * states. Two searches, one for a finished record and then one for a record
+ * that changes, both missed it when the paint ended between them: the game
+ * then read the GPU surface and waited for the renderer, 6 ms in a race of
+ * the Mudpool. */
+static RsxDeformSurface* deform_surface_from(u32 address)
 {
     for (int i = 0; i < s_deform.n_offsets; i++) {
         RsxDeformSurface* s = &s_deform_surface[i];
-        if ((atomic_load_explicit(&s->sequence, memory_order_relaxed) & 1) && s->guest_address == address)
-            return s;
+        if (atomic_load_explicit(&s->sequence, memory_order_acquire) && s->guest_address == address) return s;
     }
     return NULL;
 }
@@ -1795,8 +1807,7 @@ int rsx_deform_sample(uint32_t address, const uint32_t offsets[4], unsigned char
 {
     int mode = rsx_deform_mode();
     if (mode == 0) return 0;
-    RsxDeformSurface* s = deform_surface_of(address, 0);
-    if (!s && mode == 1) s = deform_surface_changing(address);
+    RsxDeformSurface* s = mode == 1 ? deform_surface_from(address) : deform_surface_of(address, 0);
     if (!s || s->guest_address != address) return 0;
     for (int tries = 0; tries < 4096; tries++) {
         u64 sequence = atomic_load_explicit(&s->sequence, memory_order_acquire);
