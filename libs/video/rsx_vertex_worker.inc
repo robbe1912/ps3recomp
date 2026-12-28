@@ -14,6 +14,8 @@
  * so it never waits for more than the one job in work. Only one helper runs:
  * jobs begin in order, and a slot is free when all jobs before it are done. */
 
+#include "rsx_env_once.h"
+
 enum { VW_JOBS = 64, VW_MIN_VERTICES = 48 };
 enum { VW_SUBMIT, VW_GROW, VW_READ = 6, VW_SITES = 8 };   /* 2..5: RsxProgress + 2 */
 
