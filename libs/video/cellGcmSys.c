@@ -1777,7 +1777,6 @@ static void nv3089_blit(void)
 
 static void gcm_2d_method(u32 subch, u32 method, u32 data)
 {
-    rsx_before_progress(RSX_PROGRESS_GUEST_WRITE);
     /* GCM2D_TRACE=1: histogram of (subchannel, method) actually seen. The
      * subchannel a title binds each 2D object to is libgcm-version-specific and
      * SET_OBJECT binds are not tracked, so state landing on an unexpected
@@ -2097,73 +2096,11 @@ static void gcm_rsx_process_fifo_unlocked(void);
  * 16 ms tick per fence was ~0.75 s/frame (the 2 FPS intro). The walker (and
  * the D3D12 backend it feeds) stays on the present thread -- running it from
  * the polling game thread killed the process silently. */
-static _Atomic(HANDLE) s_gcm_kick_ev = NULL;
+static HANDLE s_gcm_kick_ev = NULL;
 void* cellGcm_fifo_kick_event(void)
 {
-    HANDLE event = atomic_load(&s_gcm_kick_ev);
-    if (event) return event;
-    HANDLE created = CreateEventA(NULL, FALSE, FALSE, NULL);
-    if (!created) return NULL;
-    if (atomic_compare_exchange_strong(&s_gcm_kick_ev, &event, created)) return created;
-    CloseHandle(created);
-    return event;
-}
-
-/* Only the present thread drains the FIFO. A producer can notify it after
- * publishing PUT. A missed notification still has the normal timer wait. */
-static int gcm_put_kick_on(void)
-{
-    const char* value = rsx_env_once("GCM_PUT_KICK");
-    return value && value[0] == '1' && !value[1];
-}
-
-static atomic_ullong s_put_kicks;
-static atomic_ullong s_kick_waits;
-
-static void gcm_put_kick_report(void)
-{
-    fprintf(stderr, "[gcm-put-kick] kicks=%llu waits=%llu\n",
-            atomic_load_explicit(&s_put_kicks, memory_order_relaxed),
-            atomic_load_explicit(&s_kick_waits, memory_order_relaxed));
-}
-
-/* The present thread supplies its existing clock sample. Other producers
- * share the auto-reset event. A wake is not proof of a particular submit. */
-void cellGcm_put_kick_stats(int woke, unsigned long long now, unsigned long long frequency)
-{
-    static unsigned long long next;
-    if (!gcm_put_kick_on()) return;
-    if (woke) atomic_fetch_add_explicit(&s_kick_waits, 1, memory_order_relaxed);
-    if (now < next) return;
-    if (!next) atexit(gcm_put_kick_report);
-    else gcm_put_kick_report();
-    next = now + frequency;
-}
-
-void cellGcm_put_kick(void)
-{
-    if (!gcm_put_kick_on()) return;
-    HANDLE event = atomic_load(&s_gcm_kick_ev);
-    if (event && SetEvent(event))
-        atomic_fetch_add_explicit(&s_put_kicks, 1, memory_order_relaxed);
-}
-
-/* Present thread only. Retry once per published GET. A self-jump can
- * leave GET parked until a producer patches the word. Keep the timer
- * wait while a flip is pending, including frames held by a limiter. */
-int cellGcm_fifo_ready(void)
-{
-    static u32 answered = 0xFFFFFFFFu;
-    if (!gcm_put_kick_on()) return 0;
-    if (!s_gcm_context_ea && !s_gcm_syscall_mode) return 0;
-    const u32 get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
-    if (get == vm_read32(GCM_CONTROL_GUEST_ADDR + 0)) {
-        answered = 0xFFFFFFFFu;
-        return 0;
-    }
-    if (s_flip_pending || get == answered) return 0;
-    answered = get;
-    return 1;
+    if (!s_gcm_kick_ev) s_gcm_kick_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    return (void*)s_gcm_kick_ev;
 }
 
 /* The present thread's idle wait. It used to be a flat Sleep(4), which meant
@@ -2942,10 +2879,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     { static int sn = 0; if (rsx_env_once("GCM_RECDBG") && sn++ < 12)
                         fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X\n", m, v, s_sema_offset); }
                     if (m == 0x64u)      s_sema_offset = v;
-                    else if (m == 0x6Cu) {
-                        rsx_before_progress(RSX_PROGRESS_LABEL);
-                        vm_write32(la, v);
-                    }
+                    else if (m == 0x6Cu) vm_write32(la, v);
                     else if (m == 0x68u && vm_read32(la) != v) {
             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
              * the hardware does. Off by default: a title whose label nothing
@@ -3149,7 +3083,6 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     if (m == 0x1800) {
                         const u32 idx = (dval & 0xFFFFFFu) / 16u;
                         { static int rn = 0; if (rn++ < 6) printf("[GET_REPORT] type=%u idx=%u%c", dval >> 24, idx, 10); }
-                        rsx_before_progress(RSX_PROGRESS_LABEL);
                         if (idx < CELL_GCM_MAX_REPORT_COUNT) {
                             s_report_data[idx].timestamp = get_timestamp_ns();
                             s_report_data[idx].value = (dval >> 24) == 1u ? 0xFFFFu : 0u;
@@ -3190,7 +3123,6 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     why, start_off, s_fifo_getoff, s_fifo_getoff - start_off, put);
     }
 
-    rsx_before_progress(RSX_PROGRESS_GET);
     g_gcm_fifo_drained_ea = gcm_io2ea(s_fifo_getoff);
     /* The pass is over with its drained position published: the recycle reads
      * the flag and the position as one state (issue 559, review F2). */

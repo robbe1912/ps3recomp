@@ -2560,12 +2560,9 @@ static int wait_for_gpu(void)
 
 /* Resizing occurs while FIFO recording is serialized, before render_frame
  * builds commands for the queued draws. Old GPU readers must finish first. */
-static void vertex_worker_report(void);
-static void vertex_worker_drain(int site);   /* rsx_vertex_worker.inc */
 static int vp_upload_allocate(void* context, uint64_t bytes, rsx_upload_buffer* b)
 {
     (void)context;
-    vertex_worker_drain(1);   /* the caller copies the old buffer */
     D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
     D3D12_RESOURCE_DESC bd = {0};
     bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = bytes;
@@ -8648,7 +8645,6 @@ static const u8* atlas_source(const u8* memory)
 static void render_frame(void)
 {
     double _rf0 = perf_on() ? perf_now() : 0.0;
-    vertex_worker_drain(0);
     rsx_vertex_profile_finish();
     if (!s_chain_checked) {
         s_chain_checked = 1;
@@ -10749,7 +10745,6 @@ skip_dump_consider: ;
     if (phase_on()) s_phase.next = perf_now() - ph_next;
 
     s_d3d.frame_count++;
-    vertex_worker_report();
 
     /* RPCS3-style titlebar stats, refreshed once a second: presented FPS,
      * draw count of the last frame, and the backbuffer size. render_frame also
@@ -11547,9 +11542,6 @@ static void vp_attrs_dbg(const rsx_state* state)
                   ai, lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], nfin, nnan, 10); } } }
 }
 
-#ifdef PS3RECOMP_RSX_VERTEX_FETCH_H
-#include "rsx_vertex_worker.inc"
-#endif
 static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
 {
     extern uint8_t* vm_base;
@@ -11564,18 +11556,37 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
 #ifdef PS3RECOMP_RSX_VERTEX_FETCH_H
     if (!rsx_env_once("VTX_DUMP")) {
         const u32 nslots = s_vp_layout.count;
-        VertexJob* job = vertex_worker_slot(quads * 4u);
-        if (job) {
-            rsx_vertex_fetch_plan_init(&job->plan, state, s_vp_layout.slot, nslots);
-            job->first = first; job->count = quads * 4u; job->nslots = nslots;
-            job->quads = 1; job->out = (rsx_vertex_value*)out;
-            vertex_worker_push(job);
-            o = quads * 6u;
-        } else {
-            rsx_vertex_fetch_plan fetch_plan;
-            rsx_vertex_fetch_plan_init(&fetch_plan, state, s_vp_layout.slot, nslots);
-            o = vp_expand_quads(&fetch_plan, first, quads, nslots, (rsx_vertex_value*)out);
+        const size_t vbytes = (size_t)nslots * sizeof(rsx_vertex_value);
+        rsx_vertex_fetch_plan fetch_plan;
+        rsx_vertex_fetch_plan_init(&fetch_plan, state, s_vp_layout.slot, nslots);
+        RSX_VPLAN_ALIGN16 rsx_vertex_value vtile[RSX_VPLAN_TILE * 16];
+        RSX_VPLAN_ALIGN16 rsx_vertex_value otile[24 * 16];
+        const int use_stream = (((uintptr_t)out & 15u) == 0u);
+        static const u32 qidx[6] = { 0, 1, 2, 0, 2, 3 };
+        for (u32 q = 0; q < quads; q += 8u) {
+            const u32 qb = (quads - q < 8u) ? (quads - q) : 8u;
+            rsx_fetch_vertex_plan_range(&fetch_plan, first + q * 4u, qb * 4u, nslots, vtile, 0);
+            u32 ot_v = 0;
+            for (u32 qi = 0; qi < qb; ++qi) {
+                const rsx_vertex_value* qv = vtile + (size_t)(qi * 4u) * nslots;
+                for (u32 t = 0; t < 6u; ++t) {
+                    memcpy(otile + (size_t)ot_v * nslots, qv + (size_t)qidx[t] * nslots, vbytes);
+                    ++ot_v;
+                }
+                if (ot_v == 24u) {
+                    rsx_vplan_flush_slots((rsx_vertex_value*)out + (size_t)o * nslots,
+                                          otile, ot_v * nslots, use_stream);
+                    o += ot_v;
+                    ot_v = 0;
+                }
+            }
+            if (ot_v) {
+                rsx_vplan_flush_slots((rsx_vertex_value*)out + (size_t)o * nslots,
+                                      otile, ot_v * nslots, use_stream);
+                o += ot_v;
+            }
         }
+        rsx_vplan_stream_fence(use_stream);
         s_d3d.vp_vb_offset += o * s_vp_layout.stride;
         return o;
     }
@@ -11621,6 +11632,8 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
     if (!state->vertex_attribs[0].enabled) return 0;
 #ifdef PS3RECOMP_RSX_VERTEX_FETCH_H
     const u32 nslots = s_vp_layout.count;
+    rsx_vertex_fetch_plan fetch_plan;
+    rsx_vertex_fetch_plan_init(&fetch_plan, state, s_vp_layout.slot, nslots);
 #else
     rsx_vertex_fetch_batch fetch_batch;
     rsx_vertex_fetch_prepare(&fetch_batch, state);
@@ -11635,17 +11648,7 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
     }
     { double _tv = perf_on() ? perf_now() : 0.0;
 #ifdef PS3RECOMP_RSX_VERTEX_FETCH_H
-      VertexJob* job = s_vc_io.dst ? NULL : vertex_worker_slot(count);
-      if (job) {
-          rsx_vertex_fetch_plan_init(&job->plan, state, s_vp_layout.slot, nslots);
-          job->first = first; job->count = count; job->nslots = nslots;
-          job->quads = 0; job->out = (rsx_vertex_value*)out;
-          vertex_worker_push(job);
-      } else {
-          rsx_vertex_fetch_plan fetch_plan;
-          rsx_vertex_fetch_plan_init(&fetch_plan, state, s_vp_layout.slot, nslots);
-          rsx_fetch_vertex_plan_range(&fetch_plan, first, count, nslots, (rsx_vertex_value*)out, 1);
-      }
+      rsx_fetch_vertex_plan_range(&fetch_plan, first, count, nslots, (rsx_vertex_value*)out, 1);
 #else
       for (u32 k = 0; k < count; k++)
           vp_put_vertex(state, &fetch_batch, first + k, out, k);
@@ -14413,7 +14416,6 @@ static void vc_join_run(u32 rec, u32 rec_buf, u32 emitted)
     /* Growth can replace the mapping and move parity 1. Reserve before
      * taking pointers. A failed reservation stops recording, not the merge. */
     vp_upload_reserve_bytes(prior_bytes + (rec_buf ? cur_bytes : 0));
-    vertex_worker_drain(VW_READ);   /* a helper may still write the vertices of this draw */
     u8* ring = (u8*)s_d3d.vp_vb_mapped +
         (u64)s_d3d.vp_parity * s_d3d.vp_capacity * VP_VERT_STRIDE;
     if (rec_buf)
