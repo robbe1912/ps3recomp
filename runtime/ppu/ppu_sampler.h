@@ -19,6 +19,12 @@
  * PS3_SAMPLE_DUMP=<path> writes one text line per sample to one file:
  *   t_us=<microseconds since process start> tid=<host tid> gt=<guest tid or 0>
  *   pc=0x<address> kind=<guest|host|ntdll|other> name=<function or bucket or ->
+ * With PS3_SAMPLE_CHAIN=<frames> a line also holds the callers of the
+ * sampled function, the caller of the leaf first:
+ *   chain=<name>|<name>|...
+ * A name of the chain is the lifted guest function, or the module of the
+ * code and the exact offset of the return address in it. The field is absent
+ * when the stack of the thread was not available.
  * The file opens once. Its lines reach the disk at each report.
  *
  * scripts/check_sampler_pacing.py builds this header against a fixture.
@@ -42,6 +48,15 @@ extern "C" {
 #define PS3_SAMPLER_PATH 1024
 /* Threads that one round samples at most. */
 #define PS3_SAMPLER_THREADS 256
+/* Callers that one sample names at most: PS3_SAMPLE_CHAIN. */
+#define PS3_SAMPLER_CHAIN 32
+/* Bytes of the stack of one thread that a round copies while the thread is
+ * suspended. The walk of the chain runs after the resume, on the copy. */
+#define PS3_SAMPLER_STACK_COPY (32u * 1024u)
+/* Bytes of one copy slot: the copy, then zero bytes to the end of the slot.
+ * A walk that reads past the copy of a deep stack reads zeros, and a zero
+ * return address ends it. */
+#define PS3_SAMPLER_STACK_SLOT (64u * 1024u)
 
 /* Class of the program counter of a sample. */
 enum ps3_sampler_kind {
@@ -64,6 +79,7 @@ typedef struct ps3_sampler_config {
     unsigned period_us;              /* PS3_SAMPLE in ms; 5000 when the value is 0 */
     int      main_only;              /* PS3_SAMPLE_MAIN is set */
     char     dump_path[PS3_SAMPLER_PATH]; /* PS3_SAMPLE_DUMP; empty when the dump is off */
+    unsigned chain_frames;            /* PS3_SAMPLE_CHAIN; 0: the dump has no chain */
 } ps3_sampler_config;
 
 /* Reads the switches. Returns 0 when PS3_SAMPLE is not set: the profiler is
@@ -71,6 +87,7 @@ typedef struct ps3_sampler_config {
 static int ps3_sampler_config_load(ps3_sampler_config* config)
 {
     const char* sample = getenv("PS3_SAMPLE");
+    const char* chain;
     const char* dump;
     unsigned ms;
     memset(config, 0, sizeof *config);
@@ -79,6 +96,9 @@ static int ps3_sampler_config_load(ps3_sampler_config* config)
     if (!ms) ms = 5;
     config->period_us = ms * 1000u;
     config->main_only = getenv("PS3_SAMPLE_MAIN") != NULL;
+    chain = getenv("PS3_SAMPLE_CHAIN");
+    config->chain_frames = chain ? (unsigned)atoi(chain) : 0;
+    if (config->chain_frames > PS3_SAMPLER_CHAIN) config->chain_frames = PS3_SAMPLER_CHAIN;
     dump = getenv("PS3_SAMPLE_DUMP");
     if (!dump || !*dump) dump = NULL;
     if (dump && strlen(dump) < sizeof config->dump_path)
@@ -221,18 +241,30 @@ static void ps3_sampler_dump_close(ps3_sampler_dump* dump)
 
 static const char* const ps3_sampler_kind_name[] = { "guest", "host", "ntdll", "other" };
 
-/* One sample as one text line:
+/* The start of one line of the dump, without the name of the sample:
  * t_us=<microseconds since process start> tid=<host tid> gt=<guest tid or 0>
- * pc=0x<address> kind=<guest|host|ntdll|other> name=<function or bucket or ->
- */
-static void ps3_sampler_dump_line(ps3_sampler_dump* dump, uint64_t t_us, uint32_t host_tid,
-                                  const ps3_sampler_sample* sample)
+ * pc=0x<address> kind=<guest|host|ntdll|other> and one space. */
+static void ps3_sampler_dump_start(char* text, size_t cap, uint64_t t_us, uint32_t host_tid,
+                                   const ps3_sampler_sample* sample)
 {
-    if (!dump->file) return;
-    fprintf(dump->file, "t_us=%llu tid=%lu gt=%llu pc=0x%016llX kind=%s name=%s\n",
+    snprintf(text, cap, "t_us=%llu tid=%lu gt=%llu pc=0x%016llX kind=%s ",
             (unsigned long long)t_us, (unsigned long)host_tid,
             (unsigned long long)sample->guest_tid, (unsigned long long)sample->pc,
-            ps3_sampler_kind_name[sample->kind], sample->name);
+            ps3_sampler_kind_name[sample->kind]);
+}
+
+/* One sample as one text line: the start, then name=<function or bucket or
+ * ->. The line ends with ` chain=<name>|<name>|...` when chain is not NULL. */
+static void ps3_sampler_dump_line(ps3_sampler_dump* dump, uint64_t t_us, uint32_t host_tid,
+                                  const ps3_sampler_sample* sample, const char* chain)
+{
+    char start[160];
+    if (!dump->file) return;
+    ps3_sampler_dump_start(start, sizeof start, t_us, host_tid, sample);
+    fputs(start, dump->file);
+    fprintf(dump->file, "name=%s", sample->name);
+    if (chain) fprintf(dump->file, " chain=%s", chain);
+    fputc('\n', dump->file);
 }
 
 /* Kind and name of a program counter outside guest code. The main module is
@@ -261,6 +293,121 @@ static void ps3_sampler_module_of(ps3_sampler_sample* sample)
              (unsigned long long)((pc - (uint64_t)module) & ~(uint64_t)15));
 }
 
+/* ---- chain ---------------------------------------------------------------- */
+
+/* NtQueryInformationThread of ntdll gives the basic information of a thread,
+ * with the address of its TEB. It has no SDK header here and no import
+ * library entry. */
+typedef LONG (NTAPI* ps3_sampler_query_thread_t)(HANDLE thread, ULONG information_class,
+                                                 PVOID information, ULONG size, PULONG returned);
+typedef struct ps3_sampler_thread_basic {
+    NTSTATUS  exit_status;
+    PVOID     teb;
+    PVOID     unique_process, unique_thread;
+    ULONG_PTR affinity;
+    LONG      priority;
+    LONG      base_priority;
+} ps3_sampler_thread_basic;
+
+static ps3_sampler_query_thread_t ps3_sampler_query_thread(void)
+{
+    return (ps3_sampler_query_thread_t)(void*)GetProcAddress(
+        GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+}
+
+/* Copies the top of the stack of a suspended thread into one slot. The TEB
+ * of the thread gives the limit and the base of the committed stack of the
+ * thread. The copy holds at most PS3_SAMPLER_STACK_COPY bytes; the rest of
+ * the slot becomes zero. Returns 0 when the stack pointer of the thread is
+ * not in its stack, and -1 when a read raised an exception: the memory of a
+ * thread that ends can go away under the copy. Runs while the thread is
+ * suspended: it takes no lock. */
+static int ps3_sampler_stack_copy_body(const char* teb, uint64_t rsp, unsigned char* slot)
+{
+    /* NT_TIB of x64: ExceptionList, StackBase, StackLimit. */
+    const uint64_t base = *(const uint64_t*)(teb + 8);
+    const uint64_t limit = *(const uint64_t*)(teb + 16);
+    uint64_t size;
+    if (rsp < limit || rsp + sizeof(uint64_t) > base) return 0;
+    size = base - rsp;
+    if (size > PS3_SAMPLER_STACK_COPY) size = PS3_SAMPLER_STACK_COPY;
+    memcpy(slot, (const void*)(uintptr_t)rsp, (size_t)size);
+    memset(slot + size, 0, (size_t)(PS3_SAMPLER_STACK_SLOT - size));
+    return 1;
+}
+
+static int ps3_sampler_stack_copy_guarded(const char* teb, uint64_t rsp, unsigned char* slot)
+{
+    __try {
+        return ps3_sampler_stack_copy_body(teb, rsp, slot);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+static int ps3_sampler_stack_copy(ps3_sampler_query_thread_t query, HANDLE thread,
+                                  const CONTEXT* context, unsigned char* slot)
+{
+    ps3_sampler_thread_basic basic;
+    basic.teb = NULL;
+    if (!query ||
+        query(thread, 0 /* ThreadBasicInformation */, &basic, sizeof basic, NULL) != 0 ||
+        !basic.teb)
+        return 0;
+    return ps3_sampler_stack_copy_guarded((const char*)basic.teb, (uint64_t)context->Rsp, slot);
+}
+
+/* One unwind step under SEH. RtlVirtualUnwind raises an exception for a
+ * return address whose frame does not hold on the copy. Returns 0 then. */
+static int ps3_sampler_unwind(DWORD64 image_base, const PRUNTIME_FUNCTION function, CONTEXT* ctx,
+                              PVOID* handler_data, DWORD64* establisher)
+{
+    __try {
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx->Rip, function, ctx, handler_data,
+                         establisher, NULL);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+/* Walks the chain of callers of the suspended thread on the copy of its
+ * stack. chain takes the return addresses, the caller of the leaf first.
+ * The walk reads the copy and the unwind tables of the modules only, so it
+ * runs after the resume of the threads: a suspended thread can hold a lock
+ * of the loader. A leaf function without unwind information keeps the
+ * return address at the top of the stack. Returns the number of entries, or
+ * -1 when an unwind step raised an exception. */
+static int ps3_sampler_chain_walk(const CONTEXT* context, const unsigned char* slot,
+                                  uint64_t* chain, int max_frames)
+{
+    const uint64_t rsp = (uint64_t)context->Rsp;
+    const uint64_t copy = (uint64_t)slot, end = copy + PS3_SAMPLER_STACK_SLOT;
+    CONTEXT ctx = *context;
+    DWORD64 image_base = 0, establisher;
+    PVOID handler_data;
+    int n = 0;
+    /* Stack addresses of the copied range move into the copy. */
+    ctx.Rsp = copy;
+    if (ctx.Rbp >= rsp && ctx.Rbp < rsp + PS3_SAMPLER_STACK_COPY) ctx.Rbp = copy + (ctx.Rbp - rsp);
+    while (n < max_frames) {
+        PRUNTIME_FUNCTION function;
+        if (ctx.Rsp < copy || ctx.Rsp + sizeof(uint64_t) > end) break;
+        function = RtlLookupFunctionEntry(ctx.Rip, &image_base, NULL);
+        if (!function) {
+            ctx.Rip = *(const uint64_t*)ctx.Rsp;
+            ctx.Rsp += sizeof(uint64_t);
+        } else if (!ps3_sampler_unwind(image_base, function, &ctx, &handler_data, &establisher))
+            return -1;
+        if (!ctx.Rip) break;
+        chain[n++] = ctx.Rip;
+        /* A frame pointer that the walk restored is an address of the stack
+         * of the thread. */
+        if (ctx.Rbp >= rsp && ctx.Rbp < rsp + PS3_SAMPLER_STACK_COPY) ctx.Rbp = copy + (ctx.Rbp - rsp);
+    }
+    return n;
+}
+
 /* ---- loop ----------------------------------------------------------------- */
 
 /* The parts of the profiler that the owner of the guest code adds. */
@@ -286,6 +433,37 @@ typedef struct ps3_sampler_hooks {
     int      (*guest)(void* user, uint32_t host_tid, uint64_t pc, char* name, size_t cap);
 } ps3_sampler_hooks;
 
+/* The chain of one sample as the dump writes it: the names of the callers,
+ * the caller of the leaf first, apart by `|`. A name is the lifted guest
+ * function, or the module and the exact offset of the return address. */
+static void ps3_sampler_chain_text(const ps3_sampler_hooks* hooks, uint32_t host_tid,
+                                   const uint64_t* chain, int count, char* text, size_t cap)
+{
+    size_t used = 0;
+    text[0] = '\0';
+    for (int n = 0; n < count; n++) {
+        ps3_sampler_sample entry;
+        size_t length;
+        memset(&entry, 0, sizeof entry);
+        if (!hooks->guest(hooks->user, host_tid, chain[n], entry.name, sizeof entry.name)) {
+            char* offset;
+            entry.pc = chain[n];
+            ps3_sampler_module_of(&entry);
+            /* The module name ends with the 16-byte bucket. The exact offset
+             * adds the low four bits of the address. */
+            offset = strstr(entry.name, "+0x");
+            if (offset)
+                snprintf(offset + 3, sizeof entry.name - (size_t)(offset + 3 - entry.name), "%08llX",
+                         (unsigned long long)(strtoull(offset + 3, NULL, 16) | (chain[n] & 15)));
+        }
+        length = strlen(entry.name);
+        if (used + length + 2 > cap) break;
+        if (n) text[used++] = '|';
+        memcpy(text + used, entry.name, length + 1);
+        used += length;
+    }
+}
+
 /* NtGetNextThread of ntdll gives the next thread of one process, with the
  * access that the caller names. It has no SDK header and no import library. */
 typedef LONG (NTAPI* ps3_sampler_next_thread_t)(HANDLE process, HANDLE previous,
@@ -306,6 +484,11 @@ typedef struct ps3_sampler_work {
     CONTEXT contexts[PS3_SAMPLER_THREADS];
     DWORD   tids[PS3_SAMPLER_THREADS];       /* host thread id; 0: no sample */
     int     suspended[PS3_SAMPLER_THREADS];  /* 1: the last pass resumes the thread */
+    /* The chain of the sample, when PS3_SAMPLE_CHAIN is set and the dump is on. */
+    uint64_t chain[PS3_SAMPLER_THREADS][PS3_SAMPLER_CHAIN]; /* return addresses, the leaf's caller first */
+    int      chain_n[PS3_SAMPLER_THREADS];   /* entries of chain; -1: the stack was not copied or the walk stopped */
+    unsigned chain_copy_faults, chain_walk_faults; /* reads and unwind steps that raised an exception */
+    __declspec(align(16)) unsigned char stacks[PS3_SAMPLER_THREADS][PS3_SAMPLER_STACK_SLOT]; /* stack tops of pass 2 */
 } ps3_sampler_work;
 
 /* One round: each thread of the process that select takes gets one sample.
@@ -319,6 +502,7 @@ typedef struct ps3_sampler_work {
  * and the round took 26 ms. The three passes took 0.54 ms for 16 threads. */
 static void ps3_sampler_round(const ps3_sampler_hooks* hooks, const ps3_sampler_pacer* pacer,
                               ps3_sampler_dump* dump, ps3_sampler_next_thread_t next_thread,
+                              ps3_sampler_query_thread_t query_thread, unsigned chain_frames,
                               ps3_sampler_work* work)
 {
     HANDLE* threads = work->threads;
@@ -336,6 +520,7 @@ static void ps3_sampler_round(const ps3_sampler_hooks* hooks, const ps3_sampler_
         const DWORD tid = GetThreadId(threads[i]);
         work->tids[i] = 0;
         work->suspended[i] = 0;
+        work->chain_n[i] = 0;
         if (tid == self || !hooks->select(hooks->user, tid)) continue;
         work->tids[i] = tid;
         work->suspended[i] = SuspendThread(threads[i]) != (DWORD)-1;
@@ -346,10 +531,22 @@ static void ps3_sampler_round(const ps3_sampler_hooks* hooks, const ps3_sampler_
         CONTEXT* context = &work->contexts[i];
         if (!work->suspended[i]) work->tids[i] = 0;
         if (!work->tids[i]) continue;
-        context->ContextFlags = CONTEXT_CONTROL;
-        if (GetThreadContext(threads[i], context))
+        /* The integer registers complete the context that the chain walk
+         * unwinds: a frame can hold its base in a register other than Rbp. */
+        context->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(threads[i], context)) {
             hooks->suspended(hooks->user, work->tids[i], context);
-        else
+            /* The stack holds still here. The chain keeps a copy of its top;
+             * the walk runs after the resume. */
+            if (chain_frames) {
+                const int copied = ps3_sampler_stack_copy(query_thread, threads[i], context,
+                                                          work->stacks[i]);
+                /* 0: the stack is in the slot and the walk is due. -1: no
+                 * copy, so no walk. */
+                work->chain_n[i] = copied > 0 ? 0 : -1;
+                if (copied < 0) work->chain_copy_faults++;
+            }
+        } else
             work->tids[i] = 0;
     }
     /* Pass 3: resume. Module lookups and the dump run after the resume: a
@@ -359,6 +556,7 @@ static void ps3_sampler_round(const ps3_sampler_hooks* hooks, const ps3_sampler_
     for (i = 0; i < count; i++) {
         CONTEXT* context = &work->contexts[i];
         const DWORD tid = work->tids[i];
+        char chain_text[PS3_SAMPLER_CHAIN * (PS3_SAMPLER_NAME + 1) + 1];
         if (!tid) continue;
         if (dump->file) {
             ps3_sampler_sample sample;
@@ -369,7 +567,16 @@ static void ps3_sampler_round(const ps3_sampler_hooks* hooks, const ps3_sampler_
                 sample.kind = PS3_SAMPLER_GUEST;
             else
                 ps3_sampler_module_of(&sample);
-            ps3_sampler_dump_line(dump, t_us, tid, &sample);
+            chain_text[0] = '\0';
+            if (chain_frames && work->chain_n[i] == 0) {
+                work->chain_n[i] = ps3_sampler_chain_walk(context, work->stacks[i], work->chain[i],
+                                                          chain_frames);
+                if (work->chain_n[i] < 0) work->chain_walk_faults++;
+            }
+            if (work->chain_n[i] > 0)
+                ps3_sampler_chain_text(hooks, tid, work->chain[i], work->chain_n[i],
+                                       chain_text, sizeof chain_text);
+            ps3_sampler_dump_line(dump, t_us, tid, &sample, chain_text[0] ? chain_text : NULL);
         }
         hooks->count(hooks->user, tid, context);
     }
@@ -385,11 +592,15 @@ static int ps3_sampler_run(const ps3_sampler_config* config, const ps3_sampler_h
     ps3_sampler_dump dump;
     ps3_sampler_work* work = (ps3_sampler_work*)calloc(1, sizeof(ps3_sampler_work));
     ps3_sampler_next_thread_t next_thread = ps3_sampler_next_thread();
+    const unsigned chain_frames = config->chain_frames;
+    ps3_sampler_query_thread_t query_thread = chain_frames ? ps3_sampler_query_thread() : NULL;
     int dump_on;
     if (!next_thread) {
         fprintf(stderr, "[samp] NtGetNextThread is not in ntdll: the sampler does not start\n");
         return 1;
     }
+    if (chain_frames && !query_thread)
+        fprintf(stderr, "[samp] NtQueryInformationThread is not in ntdll: the dump has no chain\n");
     if (!ps3_sampler_pacer_open(&pacer, config->period_us)) {
         fprintf(stderr, "[samp] no waitable timer: the sampler does not start\n");
         return 1;
@@ -409,7 +620,7 @@ static int ps3_sampler_run(const ps3_sampler_config* config, const ps3_sampler_h
         fprintf(stderr, "[samp] dump: cannot open %s\n", config->dump_path);
     if (dump_on) fprintf(stderr, "[samp] dump: %s\n", config->dump_path);
     for (;;) {
-        ps3_sampler_round(hooks, &pacer, &dump, next_thread, work);
+        ps3_sampler_round(hooks, &pacer, &dump, next_thread, query_thread, chain_frames, work);
         if (!ps3_sampler_pacer_wait(&pacer)) {
             fprintf(stderr, "[samp] the timer does not arm: the sampler stops\n");
             break;
@@ -417,6 +628,9 @@ static int ps3_sampler_run(const ps3_sampler_config* config, const ps3_sampler_h
         if (hooks->report_due(hooks->user)) {
             hooks->report(hooks->user);
             ps3_sampler_dump_flush(&dump);
+            if (chain_frames)
+                fprintf(stderr, "[samp] chain: copy_faults=%lu walk_faults=%lu\n",
+                        (unsigned long)work->chain_copy_faults, (unsigned long)work->chain_walk_faults);
         }
         if (hooks->stop && hooks->stop(hooks->user)) break;
     }

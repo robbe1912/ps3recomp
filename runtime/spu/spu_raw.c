@@ -239,8 +239,7 @@ static DWORD WINAPI raw_spu_thread(LPVOID arg)
     publish(s);
 
     int halted = spu_run_with_halt(s->entry, c);
-    /* Execution has stopped. Retire private DMA state before restart or
-     * destruction can reuse this context. Raw LS uses plain-copy DMA. */
+    /* Execution has stopped. Retire private state before a restart. */
     spu_coh_unregister(c);
     spu_mfc_release(c);
 
@@ -335,8 +334,10 @@ static void raw_spu_start(raw_spu* s)
               l[pc],l[pc+1],l[pc+2],l[pc+3], nz); }
     fflush(stderr);
 
+#include "../platform/thread_name.h"   /* ps3_thread_setname: CPU-time attribution */
 #ifdef _WIN32
     s->thread = CreateThread(NULL, 1u << 20, raw_spu_thread, s, 0, NULL);
+    ps3_thread_setname((uintptr_t)s->thread, "spu_raw");
     if (!s->thread) InterlockedExchange(&s->started, 0);
 #endif
 }

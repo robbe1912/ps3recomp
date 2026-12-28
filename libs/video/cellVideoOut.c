@@ -207,24 +207,28 @@ s32 cellVideoOutGetDeviceInfo(u32 videoOut, u32 deviceIndex,
     info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_480;
     info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
     info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
+    info->availableModes[idx].refreshRates = ps3_bswap16(CELL_VIDEO_OUT_REFRESH_RATE_59_94HZ);
     idx++;
 
     /* 576p */
     info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_576;
     info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
     info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
+    info->availableModes[idx].refreshRates = ps3_bswap16(CELL_VIDEO_OUT_REFRESH_RATE_50HZ);
     idx++;
 
     /* 720p */
     info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_720;
     info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
     info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
+    info->availableModes[idx].refreshRates = ps3_bswap16(CELL_VIDEO_OUT_REFRESH_RATE_59_94HZ);
     idx++;
 
     /* 1080p */
     info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_1080;
     info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
     info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
+    info->availableModes[idx].refreshRates = ps3_bswap16(CELL_VIDEO_OUT_REFRESH_RATE_59_94HZ);
     idx++;
 
     info->availableModeCount = (u8)idx;

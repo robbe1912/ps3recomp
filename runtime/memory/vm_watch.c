@@ -1,5 +1,4 @@
-/* From sp00nznet/ps3recomp e85647a33ce5f9391788f0e3f52ab395a7fe6a89, PRs #727 and #728.
- * MIT; Copyright (c) 2026 Ned Heller / sp00nznet. See LICENSE. */
+/* Ported from sp00nznet/ps3recomp runtime/memory (PRs #727, #728; MIT), master e85647a3. */
 /*
  * ps3recomp - guest write watch. See vm_watch.h.
  *
@@ -188,7 +187,7 @@ static __thread unsigned t_retries;
 /* Whether a write fault at host address `at` was ours (the write may retry). */
 static int claim(uintptr_t at)
 {
-    if (!__atomic_load_n(&s_active, __ATOMIC_ACQUIRE)) return 0;
+    if (!s_active) return 0;
     uintptr_t base = (uintptr_t)vm_base;
     if (at < base || (uint64_t)(at - base) >= SPACE) return 0;
     size_t p = (size_t)((uint64_t)(at - base) >> s_shift);
@@ -302,13 +301,13 @@ int vm_watch_enable(void)
     s_prev_valid[0] = sigaction(SIGSEGV, &sa, &s_prev[0]) == 0;
     s_prev_valid[1] = sigaction(SIGBUS, &sa, &s_prev[1]) == 0;
 #endif
-    __atomic_store_n(&ps3_vm_watch_hook.forget, forget, __ATOMIC_RELEASE);
-    __atomic_store_n(&ps3_vm_watch_hook.forget_host, forget_host, __ATOMIC_RELEASE);
-    __atomic_store_n(&ps3_vm_watch_hook.change_begin, change_begin, __ATOMIC_RELEASE);
-    __atomic_store_n(&ps3_vm_watch_hook.change_end, change_end, __ATOMIC_RELEASE);
-    __atomic_store_n(&ps3_vm_watch_hook.note_write, note_write, __ATOMIC_RELEASE);
-    __atomic_store_n(&ps3_vm_watch_hook.note_host_write, note_host_write, __ATOMIC_RELEASE);
-    __atomic_store_n(&ps3_vm_watch_hook.note_write_check, note_write_check, __ATOMIC_RELEASE);
+    ps3_vm_watch_hook.forget = forget;
+    ps3_vm_watch_hook.forget_host = forget_host;
+    ps3_vm_watch_hook.change_begin = change_begin;
+    ps3_vm_watch_hook.change_end = change_end;
+    ps3_vm_watch_hook.note_write = note_write;
+    ps3_vm_watch_hook.note_host_write = note_host_write;
+    ps3_vm_watch_hook.note_write_check = note_write_check;
     __atomic_store_n(&s_active, 1, __ATOMIC_RELEASE);
     fprintf(stderr, "[vm-watch] guest write watch active (host page %llu bytes%s)\n",
             (unsigned long long)s_page, s_strict ? ", strict" : "");
@@ -348,7 +347,7 @@ static uint64_t watch(uint32_t ea, uint32_t len, int keep)
             /* Claimed BUSY until protected: WATCHED, with its arming epoch,
              * only once a write would fault. */
             while (!(st & (WATCHED | PINNED | BUSY | KERNEL_WRITER))) {
-                if (CAS8(&s_state[p], &st, (uint8_t)(st | BUSY | (keep ? PRESERVE : 0)))) {
+                if (CAS8(&s_state[p], &st, (uint8_t)(st | BUSY | EVER | (keep ? PRESERVE : 0)))) {
                     take = 1;
                     break;
                 }
@@ -378,7 +377,7 @@ static uint64_t watch(uint32_t ea, uint32_t len, int keep)
             for (size_t q = start; q < p; ++q) {
                 __atomic_store_n(&s_arm[q], armed, __ATOMIC_RELEASE);
                 uint8_t st = LOAD8(&s_state[q]);
-                STORE8(&s_state[q], (uint8_t)((st & ~BUSY) | WATCHED | EVER));
+                STORE8(&s_state[q], (uint8_t)((st & ~BUSY) | WATCHED));
             }
             protected_pages += run;
             run = 0;
@@ -404,7 +403,7 @@ int vm_clean_since(uint32_t ea, uint32_t len, uint64_t epoch)
     return 1;
 }
 
-/* Release watch ownership before an external writer changes the page. */
+/* Remove watch ownership before another writer or protection change. */
 static int retire_page(size_t p, uint8_t set, uint8_t clear)
 {
     uint8_t st, next;
@@ -428,7 +427,7 @@ static void note_write(uint32_t ea, size_t len)
     size_t first, last;
     if (!vm_watch_active() || !span(ea, len, &first, &last)) return;
     size_t released = 0;
-    /* A kernel writer can retain its destination after this call returns. */
+    /* No user-space fault tracks a kernel write. Keep these pages unwatched. */
     for (size_t p = first; p <= last; ++p)
         released += (size_t)retire_page(p, KERNEL_WRITER, 0);
     if (released) COUNT(notes, released);
@@ -453,7 +452,7 @@ static void note_write_check(int failed_access, const char* site)
     abort();
 }
 
-/* Pin pages owned by an external protection mechanism. */
+/* Pin a range owned by an external protection, such as the PPU write guard. */
 static void forget(uint32_t addr, uint32_t size, int writable)
 {
     size_t first, last;

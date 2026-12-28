@@ -10,6 +10,9 @@
 #include "spu_context.h"
 #include <setjmp.h>
 #include <stdatomic.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 /* See spu_context.h `irq_frame`. */
 typedef struct spu_irq_frame {
@@ -53,22 +56,8 @@ extern void spu_halt(spu_context*);
  * ended where it should not have (spurs_policy.c, [pm-end]). */
 static _Thread_local uint32_t t_recent[32];
 static _Thread_local uint32_t t_recent_n;
-/* The opt-in fast path has no complete recent-PC history. */
-static int s_fast_dispatch = -1;
-static int spu_fast_dispatch_init(void)
-{
-    const char* e = getenv("SPU_FAST_DISPATCH");
-    int fast = e && e[0] == '1';
-    const char* probes[] = {"MOTORSTORM_WWS_WAIT_TRACE", "SPU_NO_LS0_END", "SPU_EXITTRACE",
-                            "SPU_STEPTRACE", "SPU_STEPTRACE_FROM", "SPU_JOBDRAIN"};
-    for (unsigned i = 0; i < sizeof probes / sizeof probes[0]; ++i)
-        if (getenv(probes[i])) fast = 0;
-    __atomic_store_n(&s_fast_dispatch, fast, __ATOMIC_RELAXED);
-    return fast;
-}
 unsigned spu_recent_pcs(uint32_t* out, unsigned max)
 {
-    if (__atomic_load_n(&s_fast_dispatch, __ATOMIC_RELAXED) == 1) return 0;
     unsigned n = t_recent_n < 32 ? t_recent_n : 32, k = n < max ? n : max;
     for (unsigned i = 0; i < k; i++) out[i] = t_recent[(t_recent_n - k + i) & 31];
     return k;
@@ -154,7 +143,7 @@ static inline int spu_launch_flags(void)
     return __builtin_expect(flags != 0, 1) ? flags : spu_launch_flags_init();
 }
 
-static void spu_task_launch_slow(spu_context* ctx, void* fn)
+void spu_task_launch_check(spu_context* ctx, void* fn)
 {
     const int flags = spu_launch_flags();
     if (__builtin_expect(flags & SPU_LAUNCH_EXITTRACE, 0)) {
@@ -233,21 +222,6 @@ static void spu_task_launch_slow(spu_context* ctx, void* fn)
         fprintf(stderr, "[pm-jobdrain] ring-full spin: marked %d pending records done\n", marked);
 }
 
-void spu_task_launch_check(spu_context* ctx, void* fn)
-{
-    int fast = __atomic_load_n(&s_fast_dispatch, __ATOMIC_RELAXED);
-    if (fast < 0) fast = spu_fast_dispatch_init();
-    if (fast && (ctx->pc & SPU_LS_MASK) && g_pm_flow_ctx != (void*)ctx) {
-        if (!ctx->policy_mode && ctx->host_depth && !(g_spu_admission & SPU_ADM_NO_STACK_RESET)) {
-            extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
-            spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
-        }
-        ++ctx->steps;
-        return;
-    }
-    spu_task_launch_slow(ctx, fn);
-}
-
 /* Restore the active image after a lifted call bracket. The brsl/bisl emission
  * saves image_id in a call-site local and hands it back here so an image
  * adopted inside the callee cannot leak into the caller's continuation. A
@@ -320,7 +294,7 @@ unsigned spu_sn_defer_ticks(void)
  * the irete). State the handler legitimately publishes lives in LS/channels
  * and is untouched. Per-ctx slots; no nesting (interrupts stay disabled
  * until iret). */
-static void spu_irq_regs_save(spu_context* ctx)
+void spu_irq_regs_save(spu_context* ctx)
 {
     ctx->irq_saved = 1;
     ctx->irq_resume_pc = ctx->srr0;
@@ -378,6 +352,22 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
     }
     return 0;
 }
+/* Forced full-interpreter dispatch (SPU_PM_INTERP, policy modules)
+ * -- the mode spu_run_with_halt arms spu_pm_interp_trampoline under. A taken
+ * interrupt in that mode must enter the handler, and after iret resume the
+ * srr0 continuation, through the interpreter trampoline -- never the lift
+ * resolver. The policy image sits at RAW LS 0xA00 while its lifts register at
+ * image-relative label addresses, so spu_indirect_branch resolves a rawLS pc
+ * onto numerically colliding lift labels (rawLS 0x2B18 -> label 0x2B18; the
+ * img_ls_base retry -> label 0x2118) and the handler runs label-space code at
+ * rawLS addresses: the m61 malformed MFC commands (0x2B98/0x00, registers
+ * sliding through LSA/EA/size at pcs 0x2AE8/0x2B18) were exactly that. */
+static int pm_interp_forced(const spu_context* ctx)
+{
+    static int s_on = -1;
+    if (s_on < 0) s_on = getenv("SPU_PM_INTERP") ? 1 : 0;
+    return s_on && ctx->policy_mode;
+}
 
 void (*spu_take_interrupt(spu_context* ctx,
                           void (*tf)(spu_context*)))(spu_context*)
@@ -404,6 +394,11 @@ void (*spu_take_interrupt(spu_context* ctx,
                     ctx->event_status, ctx->event_mask, w);
         return tf;
     }
+    /* Kernel-home pass: a lifted iret arms the register restore for the next
+     * dispatch. A pending event takes the next interrupt before that
+     * dispatch, so restore the file here first: else the save below
+     * replaces the saved registers with the registers of the handler. */
+    if (spu_pm_home_pass(ctx) && ctx->irq_saved && ctx->int_enable) spu_irq_regs_maybe_restore(ctx);
     ctx->srr0 = ctx->pc;             /* resume point for iret */
     ctx->int_enable = 0;
     spu_irq_regs_save(ctx);          /* hardware contract: handler preserves regs */
@@ -428,7 +423,24 @@ void (*spu_take_interrupt(spu_context* ctx,
                   ctx->list_stall_stat, ctx->list_stall_mask,
                   js[0],js[1],js[2],js[3], js[4],js[5],js[6],js[7],
                   js[8],js[9],js[10],js[11], js[12],js[13],js[14],js[15]); } }
-    return spu_indirect_branch;
+    { static int _n2 = 0;
+      if (_n2++ < 8) {
+          /* M18: dump the kernel-home bytes the vector lands in -- the SN
+           * handler at 0xA2C loops at 0xA68/0xA6C (stqx/brnz r3=1) and never
+           * reaches WrListStallAck; the raw words decide whether our decoder
+           * misreads them or the guest really spins there. */
+          const uint8_t* kb = ctx->ls + 0xA00;
+          fprintf(stderr, "[spu-int] VECDump A2C..A7C:");
+        for (uint32_t _o = 0x2C; _o <= 0xDC; _o += 4) {
+            uint32_t _w2 = ((uint32_t)kb[_o] << 24) | ((uint32_t)kb[_o+1] << 16) |
+                           ((uint32_t)kb[_o+2] << 8) | kb[_o+3];
+            fprintf(stderr, " %05X=%08X", 0xA00 + _o, _w2);
+        }
+          fprintf(stderr, "\n"); fflush(stderr); } }
+    /* Taken: forced-interp PM re-enters through the caller's interpreter
+     * trampoline (tf) so the handler stays in rawLS pc space; every other
+     * mode dispatches through the lift resolver as before. */
+    return pm_interp_forced(ctx) ? tf : spu_indirect_branch;
 }
 
 /* See the declaration in spu_context.h. */
@@ -448,7 +460,9 @@ static inline uint32_t spu_depth_limit(void)
 
 /* Ring of recent drain sites. When the depth trips, the useful question is
  * not "where are we" but "what cycle got us here" -- one pc names a point,
- * a ring names the loop. */
+ * a ring names the loop. One ring per thread: a ring shared by every SPU
+ * thread is written on every lifted call and bounces its cache line
+ * between them (#327), and the cycle that trips is this thread's own. */
 enum { SPU_DEPTH_RING = 24 };
 static SPU_THREAD_LOCAL uint32_t s_depth_ring[SPU_DEPTH_RING];
 static SPU_THREAD_LOCAL uint32_t s_depth_n;
@@ -509,9 +523,171 @@ int spu_tailret_enabled(void)
  * reaches return_pc; only a pc with no lifted code behind it is unwound. */
 typedef void (*spu_drain_fn)(spu_context*);
 extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
+extern void (*spu_lifted_lookup(const spu_context* ctx, uint32_t lsa))(spu_context*); /* spu_channels.c */
 
-static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
+#ifdef _WIN32
+/* SPU_INTERP_STATS=1 also times the drain loop. When no timed frame is
+ * active and one second has passed, the thread prints one head line and then
+ * one line per dispatch entry with the most self time:
+ *   [lanetime] tid=<n> qpc=<ticks> win_ms=<ms> cycles=<c> outer_ms=<ms>
+ *            outer_n=<n> all_n=<n> drain_ms=<ms> drain_n=<n> unwinds=<n>
+ *            d1= d2= d3= d4= d5=
+ *   [lanetime] tid=<n> img=<i> pc=0x<ls> ms=<self ms> n=<n>
+ * A dispatch is one call of a lifted function or of the resolver
+ * spu_indirect_branch (img 4294967295) from a drain body. outer: the
+ * dispatches of depth 1, inclusive. all: the dispatches at every depth; d1 to
+ * d5 count them by depth 1, 2, 3 to 4, 5 to 8, 9 and more. The self time of a
+ * dispatch is its inclusive time less the inclusive time of the dispatches
+ * that it started. drain: the time inside the drain bodies that is not inside
+ * their own dispatches. A drain body that starts inside a dispatch is part of
+ * the inclusive time of that dispatch. unwinds: the halts and the restarts
+ * that dropped every timed frame of the thread. The clock is the TSC,
+ * calibrated once per thread on QPC. The epoch of a thread does not change. */
+#include <intrin.h>
+enum { LT_SLOTS = 64, LT_TOP = 12, LT_DB = 5 };
+typedef struct { uint32_t image, pc, n; double ms; } LtSlot;
+static SPU_THREAD_LOCAL int           lt_on = -1;
+static SPU_THREAD_LOCAL double        lt_hz;          /* TSC ticks per second */
+static SPU_THREAD_LOCAL int64_t       lt_tsc0;        /* TSC at the epoch of the thread */
+static SPU_THREAD_LOCAL ULONGLONG     lt_cycles;      /* thread cycles at the window start */
+static SPU_THREAD_LOCAL double        lt_due;         /* next report time in seconds */
+static SPU_THREAD_LOCAL int32_t       lt_depth, lt_bodies;
+static SPU_THREAD_LOCAL uint32_t      lt_n, lt_all, lt_drain_n, lt_unwinds;
+static SPU_THREAD_LOCAL uint32_t      lt_depth_n[LT_DB];
+static SPU_THREAD_LOCAL double        lt_ms;          /* inclusive time of the depth 1 dispatches */
+static SPU_THREAD_LOCAL double        lt_child_ms;    /* inclusive time of the dispatches that the running dispatch started */
+static SPU_THREAD_LOCAL double        lt_disp_ms;     /* inclusive time of the dispatches of the running drain body */
+static SPU_THREAD_LOCAL double        lt_drain_ms;
+static SPU_THREAD_LOCAL LtSlot        lt_slot[LT_SLOTS];
+
+static int lt_enabled(void)
 {
+    if (lt_on < 0) { const char* e = getenv("SPU_INTERP_STATS"); lt_on = e && atoi(e) != 0; }
+    return lt_on;
+}
+
+static void lt_init(void)
+{
+    LARGE_INTEGER q0, q1, f;
+    ULONGLONG t0, t1;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&q0);
+    t0 = __rdtsc();
+    Sleep(2);
+    t1 = __rdtsc();
+    QueryPerformanceCounter(&q1);
+    lt_hz = q1.QuadPart > q0.QuadPart
+        ? (double)(t1 - t0) * (double)f.QuadPart / (double)(q1.QuadPart - q0.QuadPart) : 3.5e9;
+    QueryThreadCycleTime(GetCurrentThread(), &lt_cycles);
+    lt_tsc0 = (int64_t)__rdtsc();
+    lt_due = 1.0;
+}
+
+static double lt_now(void)             /* seconds since the epoch of the thread */
+{
+    return (double)((int64_t)__rdtsc() - lt_tsc0) / lt_hz;
+}
+
+static void lt_report(void)
+{
+    LARGE_INTEGER qpc;
+    ULONGLONG cycles = 0;
+    const double now = lt_now();
+    QueryPerformanceCounter(&qpc);
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    fprintf(stderr, "[lanetime] tid=%lu qpc=%lld win_ms=%.1f cycles=%llu outer_ms=%.3f outer_n=%u all_n=%u "
+            "drain_ms=%.3f drain_n=%u unwinds=%u d1=%u d2=%u d3=%u d4=%u d5=%u\n",
+            GetCurrentThreadId(), (long long)qpc.QuadPart, (now - (lt_due - 1.0)) * 1000.0,
+            (unsigned long long)(cycles - lt_cycles), lt_ms * 1000.0, lt_n, lt_all,
+            lt_drain_ms * 1000.0, lt_drain_n, lt_unwinds,
+            lt_depth_n[0], lt_depth_n[1], lt_depth_n[2], lt_depth_n[3], lt_depth_n[4]);
+    for (int shown = 0; shown < LT_TOP; shown++) {
+        int best = -1;
+        for (int j = 0; j < LT_SLOTS; j++)
+            if (lt_slot[j].n && (best < 0 || lt_slot[best].ms < lt_slot[j].ms)) best = j;
+        if (best < 0) break;
+        fprintf(stderr, "[lanetime] tid=%lu img=%u pc=0x%05X ms=%.3f n=%u\n",
+                GetCurrentThreadId(), lt_slot[best].image, lt_slot[best].pc,
+                lt_slot[best].ms * 1000.0, lt_slot[best].n);
+    }
+    for (int j = 0; j < LT_SLOTS; j++) { lt_slot[j].n = 0; lt_slot[j].ms = 0; }
+    lt_ms = lt_child_ms = lt_drain_ms = 0;
+    lt_n = lt_all = lt_drain_n = lt_unwinds = 0;
+    for (int j = 0; j < LT_DB; j++) lt_depth_n[j] = 0;
+    lt_due = now + 1.0;
+    lt_cycles = cycles;
+}
+
+/* A halt or a restart of the thread dropped every timed frame. */
+void spu_lt_unwind(void)
+{
+    if (!lt_enabled()) return;
+    lt_depth = 0; lt_bodies = 0;
+    lt_child_ms = 0; lt_disp_ms = 0;
+    lt_unwinds++;
+}
+
+/* The timed body of one dispatch. lt_dispatch calls it only with the timing on. */
+static __attribute__((noinline)) void lt_timed(spu_context* ctx, void (*fn)(spu_context*))
+{
+    uint32_t image, pc, h, d;
+    int j, k;
+    double child_saved, a, b, inc, self;
+    if (!lt_hz) lt_init();
+    /* The entry is read before the call: the callee moves pc and image. */
+    image = fn == spu_indirect_branch ? 0xFFFFFFFFu : (uint32_t)ctx->image_id;
+    pc = ctx->pc & SPU_LS_MASK;
+    child_saved = lt_child_ms;
+    lt_child_ms = 0;
+    lt_depth++;
+    d = (uint32_t)lt_depth;
+    lt_depth_n[d <= 2 ? d - 1 : d <= 4 ? 2 : d <= 8 ? 3 : 4]++;
+    a = lt_now();
+    fn(ctx);
+    b = lt_now();
+    inc = b - a;
+    self = inc - lt_child_ms;
+    if (self < 0) self = 0;
+    lt_child_ms = child_saved + inc;
+    lt_disp_ms += inc;
+    if (lt_depth > 0) lt_depth--;
+    lt_all++;
+    /* The entry goes to the slot of its hash, or to the next free slot. */
+    h = (pc >> 2) * 2654435761u;
+    for (j = 0; j < LT_SLOTS; j++) {
+        k = (int)((h + (uint32_t)j) & (LT_SLOTS - 1));
+        if (!lt_slot[k].n || (lt_slot[k].image == image && lt_slot[k].pc == pc)) break;
+    }
+    if (j == LT_SLOTS) { k = 0; lt_slot[0].n = 0; lt_slot[0].ms = 0; }
+    lt_slot[k].image = image; lt_slot[k].pc = pc;
+    lt_slot[k].ms += self; lt_slot[k].n++;
+    if (!lt_depth) { lt_ms += inc; lt_n++; }
+    /* A report runs only when no timed frame is active. */
+    if (!lt_depth && !lt_bodies && b >= lt_due) lt_report();
+}
+
+/* One dispatch. Without SPU_INTERP_STATS the call of the lifted function is
+ * the only work. spu_drain_call reads the switch of the thread before a
+ * drain body runs, so lt_on is 0 or 1 here. */
+static inline void lt_dispatch(spu_context* ctx, void (*fn)(spu_context*))
+{
+    if (__builtin_expect(lt_on > 0, 0)) lt_timed(ctx, fn);
+    else fn(ctx);
+}
+#else
+#define lt_dispatch(ctx, fn) (fn)(ctx)
+void spu_lt_unwind(void) {}
+#endif
+
+
+static void spu_drain_call_scoped_body_impl(spu_context* ctx, uint32_t return_pc)
+{
+#ifdef _WIN32
+    /* Timing state at the interrupt frame of this body. The iret landing
+     * abandons every timed frame that is deeper than that frame. */
+    uint32_t lt_snap_depth = 0, lt_snap_bodies = 0;
+    double lt_snap_child = 0, lt_snap_disp = 0, lt_snap_t = 0;
+#endif
     spu_depth_guard(ctx);
     /* The frame an interrupt taken in THIS loop returns to. It stays armed
      * after the handler's first host function returns -- the handler keeps
@@ -522,7 +698,7 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
 #define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = 0; } while (0)
     for (;;) {
         while (g_spu_trampoline_fn) {
-            /* A queued owned-job tail may name the caller continuation directly. */
+            /* Owned tails may name the genuine native caller continuation. */
             /* The policy test is made one time per iteration. No guest code
              * runs before the gate below, so the value cannot change. */
             const int owned = spu_native_owned_policy(ctx);
@@ -545,6 +721,200 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
             PS3_SPU_DISPATCH_BASE(fn);
             ctx->drain_ret_pc = (return_pc & SPU_LS_MASK) ? (return_pc & SPU_LS_MASK) : SPU_LS_SIZE;   /* re-set: a nested drain changed it */
             spu_hop_lockstep(ctx);
+            /* M12 [pm-clm]: explicit-trampoline probe. The pm-op probe in
+             * spu_indirect_branch only sees DYNAMIC dispatches (jump-table
+             * ops); the claim chain (0x2AA8 GETLLAR/PUTLLC on the spurs
+             * instance line), the post-claim continuation 0x1AB4, the module
+             * launch bi to LS[0x14C0]&0x3FFFF (0x4380) and the scan return
+             * 0x2244 are all EXPLICIT trampolines -- visible only here.
+             * pc space: lifted PM = label space, module launch = LS space. */
+            { static int s_clm = -1;
+              if (s_clm < 0) s_clm = getenv("SPU_PM_CLM") ? 1 : 0;
+              if (s_clm && ctx->policy_mode && ctx->image_id == 200) {
+                  static const uint32_t _w[38] = {
+                      0x2218, 0x1048, 0x2AA8, 0x2AC0, 0x2AE8, 0x2B08, 0x2B18,
+                      0x1AB4, 0x4380, 0x4390, 0x0288, 0x2258, 0x2244, 0x2250,
+                      0x26B8, 0x2B50, 0x2190, 0x24C4, 0x1A24, 0x260C,
+                      0x2498, 0x2050, 0x2098,
+                      /* M24: the module-loader candidates -- poller post-DMA
+                       * parse (0x24F0/0x260C already in), module fetch helper
+                       * (0x1F74/0x1F80), queue-refresh op (0x1B88) and the
+                       * op1 post-claim decision (0x1A6C). */
+                      0x2498, 0x2050, 0x2098,
+                      /* M25: the scheduler hub (0x2140) + its state-dispatch
+                       * targets (0x20C0/0x20C8) and the batch processor entry
+                       * (0x1F80 C-call is invisible here; its trampoline
+                       * continuations 0x2180/0x2184 wait event 0x20). */
+                      0x2140, 0x20C0, 0x20C8, 0x2180, 0x2184,
+                      /* M26: the module-mapper chain -- scanner op28 special
+                       * (0x17C0/0x1790 write LS 0x1330 = slot<<10), the
+                       * bufferSet selector (0x12A8/0x1398) and the op
+                       * dispatcher's claim staging (0x22C0). If none of
+                       * these ever fire, no op28 MAP record reached the
+                       * scan and the module slot stays empty. */
+                      0x17C0, 0x1790, 0x12A8, 0x1398, 0x22C0,
+                      0x24F0, 0x1F74, 0x1F80, 0x1B88, 0x1A6C,
+                      /* M27: launch-vector writers + launch path. 0x1A30
+                       * (claim chain head, writes LS 0x14C0 = r0), 0x21D8/
+                       * 0x21E0 (the 0x17D0 trampoline target: drain counter
+                       * r2 by r5, launch r0 when empty), 0x220C (bi to the
+                       * vector after the 0x29C0 kernel yield). If none of
+                       * these fire before the first scan, the pre-scan
+                       * vector update is our missing trigger. */
+                      0x1A30, 0x21D8, 0x21E0, 0x220C };
+                  uint32_t _p = ctx->pc & SPU_LS_MASK;
+                  for (int _i = 0; _i < 38; _i++) {
+                      if (_p == _w[_i]) {
+                          static int _c[38];
+                          static int s_clmmax = -1;
+                          if (s_clmmax < 0) { const char* m = getenv("SPU_PM_CLM_MAX"); s_clmmax = m ? atoi(m) : 60; }
+                          if (_c[_i]++ < s_clmmax) {
+                              fprintf(stderr, "[pm-clm] #%d pc=0x%05X dyn=%d "
+                                      "r3=%08X r0=%08X astat=%d ie=%d dep=%d "
+                                      "ret=0x%05X ev=%X/%X",
+                                      _c[_i] - 1, _p,
+                                      fn == spu_indirect_branch,
+                                      ctx->gpr[3]._u32[0], ctx->gpr[0]._u32[0],
+                                      ctx->atomic_stat, (int)ctx->int_enable,
+                                      ctx->host_depth,
+                                      return_pc & SPU_LS_MASK,
+                                      ctx->event_status, ctx->event_mask);
+                          /* M15: at the poller/entry/scan pcs dump the
+                           * state machine word (LS 0x12A0), the claim
+                           * param (LS 0x1400) and the queue-header status
+                           * word the poller cached (LS 0x1420) -- dating
+                           * the state-2 wedge needs the state value at
+                           * each pass. */
+                          /* M24: loader-path regs -- the poller's post-DMA
+                           * parse (0x24F0), the module-fetch helper (0x1F74/
+                           * 0x1F80), the queue-refresh op (0x1B88) and the
+                           * op1 post-claim decision (0x1A6C) get their
+                           * operand regs so the never-firing module fetch
+                           * is attributable at the dispatch that skips it. */
+                          /* M25: hub state table -- the three pipeline words
+                           * batch index 0x1300 decide which hub branch runs;
+                           * dating the never-taken else (batch processor =
+                           * module stager) needs their values at each pass. */
+                          if (_p == 0x2140 || _p == 0x20C0 || _p == 0x20C8) {
+                              const uint8_t* _H = ctx->ls;
+                              #define _HW(o) ((uint32_t)(_H[(o)]<<24)|((uint32_t)_H[(o)+1]<<16)|((uint32_t)_H[(o)+2]<<8)|_H[(o)+3])
+                              fprintf(stderr, " hub12A0=%08X 12C0=%08X 12F0=%08X 1300=%08X",
+                                      _HW(0x12A0), _HW(0x12C0), _HW(0x12F0), _HW(0x1300));
+                          }
+                          if (_p == 0x24F0 || _p == 0x1F74 || _p == 0x1F80 ||
+                              _p == 0x1B88 || _p == 0x1A6C) {
+                              fprintf(stderr, " r2=%08X r4=%08X r5=%08X r8=%08X",
+                                      ctx->gpr[2]._u32[0], ctx->gpr[4]._u32[0],
+                                      ctx->gpr[5]._u32[0], ctx->gpr[8]._u32[0]);
+                          }
+                          /* M27: launch-vector writers -- dump the vector
+                           * candidate (r0), the drain counter (r2) and the
+                           * step (r5), plus the current LS 0x14C0 vector. */
+                          if (_p == 0x1A30 || _p == 0x21D8 || _p == 0x21E0 || _p == 0x220C) {
+                              uint32_t _v = ((uint32_t)ctx->ls[0x14C0]<<24)|((uint32_t)ctx->ls[0x14C1]<<16)|((uint32_t)ctx->ls[0x14C2]<<8)|ctx->ls[0x14C3];
+                              fprintf(stderr, " r0=%08X r2=%08X r5=%08X r6=%08X vec14C0=%08X",
+                                      ctx->gpr[0]._u32[0], ctx->gpr[2]._u32[0],
+                                      ctx->gpr[5]._u32[0], ctx->gpr[6]._u32[0], _v);
+                          }
+                          /* M26: at the op dispatcher dump the scan cursor
+                           * (r2) and the 8 record bytes at it -- the op
+                           * sequence the scanner walks, record by record. */
+                          if (_p == 0x2258 || _p == 0x22C0) {
+                              uint32_t _cu = ctx->gpr[2]._u32[0] & 0x3FFFCu;
+                              uint32_t _r0 = ((uint32_t)ctx->ls[_cu]<<24)|((uint32_t)ctx->ls[_cu+1]<<16)|((uint32_t)ctx->ls[_cu+2]<<8)|ctx->ls[_cu+3];
+                              uint32_t _r1 = ((uint32_t)ctx->ls[_cu+4]<<24)|((uint32_t)ctx->ls[_cu+5]<<16)|((uint32_t)ctx->ls[_cu+6]<<8)|ctx->ls[_cu+7];
+                              fprintf(stderr, " cur=%05X w0=%08X w1=%08X", _cu, _r0, _r1);
+                          }
+                          /* M27: once, dump the FULL op jump table
+                           * 0x1590..0x15B8 -- entries 4-7 (op16/20/24/28)
+                           * are undumped and rec5 is op20. */
+                          if (_p == 0x2258) {
+                              static int _jt;
+                              if (_jt < 3) {
+                                  _jt++;
+                                  fprintf(stderr, " jt1590:");
+                                  for (int _o = 0; _o <= 0x28; _o += 4)
+                                      fprintf(stderr, " %08X", ((uint32_t)ctx->ls[0x1590+_o]<<24)|((uint32_t)ctx->ls[0x1591+_o]<<16)|((uint32_t)ctx->ls[0x1592+_o]<<8)|ctx->ls[0x1593+_o]);
+                              }
+                          }
+                          if (_p == 0x2498 || _p == 0x2050 ||
+                              _p == 0x2098 || _p == 0x2218) {
+                              uint32_t _st = ((uint32_t)ctx->ls[0x12A0]<<24)|((uint32_t)ctx->ls[0x12A1]<<16)|((uint32_t)ctx->ls[0x12A2]<<8)|ctx->ls[0x12A3];
+                              uint32_t _cp = ((uint32_t)ctx->ls[0x1400]<<24)|((uint32_t)ctx->ls[0x1401]<<16)|((uint32_t)ctx->ls[0x1402]<<8)|ctx->ls[0x1403];
+                              uint32_t _qh = ((uint32_t)ctx->ls[0x1420]<<24)|((uint32_t)ctx->ls[0x1421]<<16)|((uint32_t)ctx->ls[0x1422]<<8)|ctx->ls[0x1423];
+                              fprintf(stderr, " st=%08X cp=%08X qh=%08X",
+                                      _st, _cp, _qh);
+                              fprintf(stderr, " vec14C0=%08X",
+                                      ((uint32_t)ctx->ls[0x14C0]<<24)|((uint32_t)ctx->ls[0x14C1]<<16)|((uint32_t)ctx->ls[0x14C2]<<8)|ctx->ls[0x14C3]);
+                          }
+                              /* M14: at the claim preamble dump the two EA
+                               * sources the claim chain reads -- LS 0x1C0/4
+                               * (staged spurs EA, BE64) and LS 0x13F0/4
+                               * (entry r4 word1 = queue EA) -- so the
+                               * provenance of a claim's target line is
+                               * readable directly. */
+                              if (_p == 0x2AC0) {
+                                  uint32_t _l1c = ((uint32_t)ctx->ls[0x1C0]<<24)|((uint32_t)ctx->ls[0x1C1]<<16)|((uint32_t)ctx->ls[0x1C2]<<8)|ctx->ls[0x1C3];
+                                  uint32_t _l1c4 = ((uint32_t)ctx->ls[0x1C4]<<24)|((uint32_t)ctx->ls[0x1C5]<<16)|((uint32_t)ctx->ls[0x1C6]<<8)|ctx->ls[0x1C7];
+                                  uint32_t _l3f0 = ((uint32_t)ctx->ls[0x13F0]<<24)|((uint32_t)ctx->ls[0x13F1]<<16)|((uint32_t)ctx->ls[0x13F2]<<8)|ctx->ls[0x13F3];
+                                  uint32_t _l3f4 = ((uint32_t)ctx->ls[0x13F4]<<24)|((uint32_t)ctx->ls[0x13F5]<<16)|((uint32_t)ctx->ls[0x13F6]<<8)|ctx->ls[0x13F7];
+                                  fprintf(stderr, " ls1C0=%08X:%08X ls13F0=%08X:%08X",
+                                          _l1c, _l1c4, _l3f0, _l3f4);
+                              }
+                          /* M23: at the scan dispatch dump the command buffer
+                           * ops from 0xC00; naming the cmds it sees vs the
+                           * queue's pending batch decides whether the module
+                           * fetch op ever arrives. */
+                          if (_p == 0x2258) {
+                              const uint8_t* _L = ctx->ls;
+                              #define _BW(o) ((uint32_t)(_L[(o)]<<24)|((uint32_t)_L[(o)+1]<<16)|((uint32_t)_L[(o)+2]<<8)|_L[(o)+3])
+                              fprintf(stderr, " bufC00=%08X %08X %08X %08X q12A0=%08X %08X %08X %08X tgt14C0=%08X qh1420=%08X",
+                                      _BW(0xC00), _BW(0xC04), _BW(0xC08), _BW(0xC0C),
+                                      _BW(0x12A0), _BW(0x12A4), _BW(0x12A8), _BW(0x12AC),
+                                      _BW(0x14C0), _BW(0x1420));
+                              { /* M24: diff the LIVE guest queue vs the stale
+                                 * LS copy -- the queue EA is LS 0x13F0. */
+                                extern uint8_t* vm_base;
+                                uint32_t _qea = _BW(0x13F0);
+                                if (vm_base && _qea > 0x1000 && _qea != 0xFFFFFFFFu) {
+                                    fprintf(stderr, " gQ+0=%08X %08X %08X %08X",
+                                            (uint32_t)vm_base[_qea]<<24 | (uint32_t)vm_base[_qea+1]<<16 | (uint32_t)vm_base[_qea+2]<<8 | vm_base[_qea+3],
+                                            (uint32_t)vm_base[_qea+4]<<24 | (uint32_t)vm_base[_qea+5]<<16 | (uint32_t)vm_base[_qea+6]<<8 | vm_base[_qea+7],
+                                            (uint32_t)vm_base[_qea+8]<<24 | (uint32_t)vm_base[_qea+9]<<16 | (uint32_t)vm_base[_qea+10]<<8 | vm_base[_qea+11],
+                                            (uint32_t)vm_base[_qea+12]<<24 | (uint32_t)vm_base[_qea+13]<<16 | (uint32_t)vm_base[_qea+14]<<8 | vm_base[_qea+15]);
+                                }
+                              }
+                          }
+                              /* M12 boot2: at 0x2B18 dump the merge operands so
+                               * the claimed byte index and written value are
+                               * readable: r14 = r3-3 (rot index), r13 = cbx
+                               * control (byte0 of merge), r4 = new-value word,
+                               * r5 = old byte, r16 = merged line (SPU bytes). */
+                              if (_p == 0x2B18)
+                                  fprintf(stderr, " ea=0x%08X r3=%u r14=%X r13=%02X%02X%02X%02X "
+                                          "r4=%02X%02X%02X%02X r5=%02X r16=%02X%02X%02X%02X.%02X%02X%02X%02X.%02X%02X%02X%02X.%02X%02X%02X%02X",
+                                          ctx->resv_ea,
+                                          ctx->gpr[3]._u32[0],
+                                          ctx->gpr[14]._u32[0] & 0xF,
+                                          ctx->gpr[13]._u8[3], ctx->gpr[13]._u8[2],
+                                          ctx->gpr[13]._u8[1], ctx->gpr[13]._u8[0],
+                                          ctx->gpr[4]._u8[3], ctx->gpr[4]._u8[2],
+                                          ctx->gpr[4]._u8[1], ctx->gpr[4]._u8[0],
+                                          ctx->gpr[5]._u8[0],
+                                          ctx->gpr[16]._u8[3], ctx->gpr[16]._u8[2],
+                                          ctx->gpr[16]._u8[1], ctx->gpr[16]._u8[0],
+                                          ctx->gpr[16]._u8[7], ctx->gpr[16]._u8[6],
+                                          ctx->gpr[16]._u8[5], ctx->gpr[16]._u8[4],
+                                          ctx->gpr[16]._u8[11], ctx->gpr[16]._u8[10],
+                                          ctx->gpr[16]._u8[9], ctx->gpr[16]._u8[8],
+                                          ctx->gpr[16]._u8[15], ctx->gpr[16]._u8[14],
+                                          ctx->gpr[16]._u8[13], ctx->gpr[16]._u8[12]);
+                              fprintf(stderr, "\n"); fflush(stderr);
+                          }
+                          break;
+                      }
+                  }
+              } }
             spu_hop_launch(ctx, (void*)fn);
             if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {
                 void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
@@ -558,31 +928,66 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
                         ctx->irq_frame = &f;
                     }
                     if (setjmp(f.env) == 0) {
-                        if (spu_native_owned_policy(ctx) && !spu_native_owned_can_run(ctx,ctx->pc))
+#ifdef _WIN32
+                        if (lt_on > 0) {
+                            lt_snap_depth = lt_depth; lt_snap_bodies = lt_bodies;
+                            lt_snap_child = lt_child_ms; lt_snap_disp = lt_disp_ms; lt_snap_t = lt_now();
+                        }
+#endif
+                        if (owned && !spu_native_owned_run_ok(ctx,ctx->pc))
                             vf=spu_indirect_branch;
                         PS3_SPU_DISPATCH(ctx, vf);
-                        vf(ctx);
+                    vf(ctx);
+                    { static int _vt = 0; if (ctx->policy_mode && ctx->image_id == 200 && _vt++ < 24) fprintf(stderr, "[vfret] post-take pc=0x%05X tramp=%d r0=0x%05X\n", ctx->pc & SPU_LS_MASK, g_spu_trampoline_fn != 0, ctx->gpr[0]._u32[0] & SPU_LS_MASK); }
                     } else {
                         /* iret fired deeper: registers restored, pc = srr0 */
+#ifdef _WIN32
+                        if (lt_on > 0) {
+                            /* The abandoned frames count as one dispatch of this body. */
+                            lt_depth = lt_snap_depth; lt_bodies = lt_snap_bodies;
+                            lt_child_ms = lt_snap_child;
+                            lt_disp_ms = lt_snap_disp + (lt_now() - lt_snap_t);
+                        }
+#endif
                         ctx->host_depth = f.depth;
                         ctx->image_id = f.image_id;
-                        g_spu_trampoline_fn = spu_indirect_branch;
+                        /* Forced-interp PM resumes the srr0 continuation
+                         * through the interpreter trampoline that was pending
+                         * at the take (fn); the resolver would run image-
+                         * relative lift labels at the rawLS continuation. */
+                        g_spu_trampoline_fn = pm_interp_forced(ctx)
+                                            ? fn : spu_indirect_branch;
                         SPU_DRAIN_POP_IRQ();
                     }
                     continue;
                 }
             }
             PS3_SPU_DISPATCH(ctx, fn);
-            fn(ctx);
+            lt_dispatch(ctx, fn);
         }
         if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
             SPU_DRAIN_POP_IRQ();
             return;
         }
+        /* M12b: the op1->0x1AB4 handoff dies between the claim's SPU_RET and
+         * this exit. If the claim returned a WRONG pc (r0 clobbered), this is
+         * where it shows: log the mismatch for the PM image before the
+         * resume/restart machinery papers over it. */
+        { static int s_x = -1;
+          if (s_x < 0) s_x = getenv("SPU_PM_CLM") ? 1 : 0;
+          if (s_x && ctx->policy_mode && ctx->image_id == 200) {
+              static int _n = 0;
+              if (_n++ < 40)
+                  fprintf(stderr, "[pm-exit] drain exit pc=0x%05X != ret=0x%05X r0=0x%05X dep=%d ie=%d ev=%X/%X\n",
+                          ctx->pc & SPU_LS_MASK, return_pc & SPU_LS_MASK,
+                          ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->host_depth,
+                          (int)ctx->int_enable, ctx->event_status, ctx->event_mask),
+                  fflush(stderr);
+          } }
         {
             uint32_t pc = ctx->pc & SPU_LS_MASK;
             spu_drain_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
-            if (!fn) fn = spu_lookup(pc, ctx->image_id);
+            if (!fn) fn = (spu_drain_fn)spu_lifted_lookup(ctx, pc);
             if (fn) {
                 { static int _n = 0; if (_n++ < 8)
                     fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",
@@ -602,6 +1007,30 @@ static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
 #undef SPU_DRAIN_POP_IRQ
 }
 
+#ifdef _WIN32
+/* Timed entry of the drain body. A nested body restores the dispatch time of
+ * its parent and adds nothing: the dispatch that runs the body holds that
+ * time. The report waits for the end of the outermost body. */
+static void spu_drain_call_scoped_body(spu_context* ctx, uint32_t return_pc)
+{
+    double disp_saved, a, inc;
+    if (!lt_enabled()) { spu_drain_call_scoped_body_impl(ctx, return_pc); return; }
+    if (!lt_hz) lt_init();
+    disp_saved = lt_disp_ms;
+    lt_disp_ms = 0;
+    lt_bodies++;
+    a = lt_now();
+    spu_drain_call_scoped_body_impl(ctx, return_pc);
+    inc = lt_now() - a;
+    lt_drain_ms += inc - lt_disp_ms;
+    lt_disp_ms = disp_saved;
+    lt_bodies--;
+    lt_drain_n++;
+    if (!lt_depth && !lt_bodies && lt_now() >= lt_due) lt_report();
+}
+#else
+#define spu_drain_call_scoped_body(ctx, return_pc) spu_drain_call_scoped_body_impl(ctx, return_pc)
+#endif
 void spu_drain_call(spu_context* ctx, uint32_t return_pc) {
     /* Fast return (upstream PR #888): a direct lifted call that returned
      * cleanly to return_pc with no explicit trampoline pending and well below
@@ -613,6 +1042,9 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc) {
             (uint32_t)ctx->host_depth < (dlim >> 1) &&
             (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK) &&
             (!g_spu_trampoline_fn || g_spu_trampoline_fn == spu_indirect_branch)
+#ifdef _WIN32
+            && !lt_enabled()
+#endif
             , 1)) {
         g_spu_trampoline_fn = 0;
         ctx->drain_ret_pc = 0;

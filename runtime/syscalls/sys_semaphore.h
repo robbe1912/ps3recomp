@@ -34,6 +34,9 @@ typedef struct sys_semaphore_info {
     int32_t  value;      /* current count; the single source of truth */
     int32_t  max_value;
     int32_t  waiters;    /* threads currently parked in wait() */
+    /* SEMAPHORE_WAIT_TRACE: the last post, written under value_lock / mtx */
+    unsigned long long last_post_ticks;
+    unsigned long long last_post_tid;
 
 #ifdef _WIN32
     HANDLE   sem_handle;

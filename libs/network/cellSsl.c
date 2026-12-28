@@ -5,10 +5,9 @@
  * return empty data, and RNG uses host OS entropy.
  */
 
+#include "../../runtime/memory/vm_watch_hooks.h"   /* OS writes into guest memory are announced */
 #include "cellSsl.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 -- out-params are guest EAs */
-#include "../../runtime/memory/vm_watch_hooks.h"
-#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -116,12 +115,10 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
 {
     if (!buf || size == 0)
         return (s32)CELL_SSL_ERROR_INVALID_ARG;
-    vm_note_host_write(buf, size);
 
 #ifdef _WIN32
     NTSTATUS status = BCryptGenRandom(NULL, buf, size,
                                        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    vm_note_write_check((uint32_t)status == 0xC0000005u, "cellSsl BCryptGenRandom");
     if (status != 0) {
         /* Fallback: fill with pseudo-random */
         for (u32 i = 0; i < size; i++)
@@ -130,8 +127,8 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
 #else
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd >= 0) {
-        ssize_t got = read(fd, buf, size);
-        vm_note_write_check(got < 0 && errno == EFAULT, "cellSsl random read");
+        vm_note_host_write(buf, (size_t)size);
+        read(fd, buf, size);
         close(fd);
     } else {
         for (u32 i = 0; i < size; i++)

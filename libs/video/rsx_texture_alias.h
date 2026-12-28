@@ -1,7 +1,11 @@
 /* ps3recomp: sample guest XY16F words stored through an RGBA8 render target.
  * The guest A,R,G,B bytes are host texel lanes W,X,Y,Z. Decode each half
  * before filtering; filtering packed bytes first changes the represented value.
- * This adapter serves two one-mip sampler policies selected from guest state.
+ * Y16_X16_FLOAT presents X from the low half of the guest word (G,B bytes)
+ * and Y from the high half (A,R bytes), as its name orders them. Reference:
+ * RPCS3 views this format with an R/G swap (swizzle G,R,0,1 at remap 29E4).
+ * The reverse order turned MotorStorm's motion blur by 90 degrees (#546).
+ * This adapter serves the backend's existing one-mip static sampler states.
  */
 #ifndef PS3RECOMP_RSX_TEXTURE_ALIAS_H
 #define PS3RECOMP_RSX_TEXTURE_ALIAS_H
@@ -13,25 +17,6 @@
 static int rsx_texture_alias_xy16(unsigned texture_format, int rgba8_surface)
 {
     return rgba8_surface && (texture_format & 0x9fu) == 0x9fu;
-}
-
-/* The existing adapter implements these two one-mip policies. Choose from
- * recorded state, never from the texture-unit number. Unsupported combinations
- * remain explicit errors pending the complete sampler implementation. */
-static int rsx_texture_alias_guest_policy(unsigned mask, const unsigned address[16],
-    const unsigned filter[16], unsigned* point_clamp_mask)
-{
-    if (!address || !filter || !point_clamp_mask) return 0;
-    unsigned points = 0;
-    for (unsigned u = 0; u < 16; ++u) {
-        if (!(mask & (1u << u))) continue;
-        unsigned uv = address[u] & 0x0f0fu;
-        unsigned min = (filter[u] >> 16) & 15u, mag = (filter[u] >> 24) & 15u;
-        if (uv == 0x0303u && min == 1 && mag == 1) points |= 1u << u;
-        else if (uv != 0x0101u || min != 2 || mag != 2) return 0;
-    }
-    *point_clamp_mask = points;
-    return 1;
 }
 
 static unsigned long long rsx_texture_alias_key(unsigned mask,
@@ -72,7 +57,7 @@ static int rsx_texture_alias_apply(char* hlsl, size_t capacity, unsigned mask,
     const unsigned remap[16], unsigned cube_mask, unsigned point_clamp_mask)
 {
     if (!mask) return 0;
-    if (!hlsl || !remap || (mask & cube_mask)) return -1;
+    if (!hlsl || !remap || (mask & (cube_mask | (cube_mask >> 16)))) return -1;   /* cube or 3D unit */
     char* helpers = (char*)calloc(1, 65536);
     if (!helpers) return -1;
     size_t used = 0;
@@ -80,8 +65,8 @@ static int rsx_texture_alias_apply(char* hlsl, size_t capacity, unsigned mask,
     const char* shared =
         "float4 rsx_alias_half(float4 c) {\n"
         " uint4 b = (uint4)round(saturate(c) * 255.0);\n"
-        " return float4(f16tof32((b.w << 8) | b.x),\n"
-        "               f16tof32((b.y << 8) | b.z), 0.0, 1.0);\n}\n"
+        " return float4(f16tof32((b.y << 8) | b.z),\n"
+        "               f16tof32((b.w << 8) | b.x), 0.0, 1.0);\n}\n"
         "float4 rsx_alias_read(Texture2D<float4> t, int2 p, int2 n, bool is_point) {\n"
         " p = is_point ? clamp(p, int2(0,0), n-1) : ((p % n + n) % n);\n"
         " return rsx_alias_half(t.Load(int3(p,0)));\n}\n";
@@ -93,9 +78,11 @@ static int rsx_texture_alias_apply(char* hlsl, size_t capacity, unsigned mask,
         if (strstr(hlsl, "rsx_tex[16]")) snprintf(tex, sizeof tex, "rsx_tex[%u]", u);
         else snprintf(tex, sizeof tex, "rsx_tex%u", u);
         const char* methods[] = {"Sample", "SampleLevel", "SampleBias"};
-        for (unsigned m = 0; m < 3; ++m) {
-            snprintf(before, sizeof before, "%s.%s(rsx_samp[%u],", tex, methods[m], u);
-            snprintf(after, sizeof after, "rsx_alias_%u%s(", u, m ? "_lod" : "");
+        for (unsigned m = 0; m < 6; ++m) {
+            /* m >= 3: individual sampler names (programs with native depth units). */
+            snprintf(before, sizeof before, m < 3 ? "%s.%s(rsx_samp[%u]," : "%s.%s(rsx_samp%u,",
+                     tex, methods[m % 3], u);
+            snprintf(after, sizeof after, "rsx_alias_%u%s(", u, m % 3 ? "_lod" : "");
             int n = rsx_alias_replace(hlsl, capacity, before, after);
             if (n < 0) { free(helpers); return -1; }
             count += n;

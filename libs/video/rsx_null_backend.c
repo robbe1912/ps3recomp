@@ -94,10 +94,8 @@ static LRESULT CALLBACK null_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) {
-            s_state.window_closed = 1;
-            DestroyWindow(hwnd);
-        }
+        /* Swallowed. Esc is the pad's START key (see libs/input/cellPad.c
+         * keyboard map); quit with the close button or Alt+F4 (WM_CLOSE). */
         return 0;
     }
 

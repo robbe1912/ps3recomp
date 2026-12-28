@@ -4,6 +4,7 @@
 #define RSX_SHADER_POOL_BACKEND_H
 #include "rsx_fxc_pool.h"
 #include "rsx_prefetch_seen.h"
+#include "rsx_pso_stage_trace.h"
 static INIT_ONCE s_shader_pool_once=INIT_ONCE_STATIC_INIT;
 static rsx_fxc_pool* s_shader_pool;
 static int shader_prefetch_active;
@@ -13,8 +14,10 @@ static rsx_prefetch_seen s_shader_seen;
 static int shader_worker_compile(void* user,const rsx_shader_key* key,void** output,size_t* bytes)
 {
     (void)user;ID3DBlob *blob=NULL,*error=NULL;
+    uint64_t pso_mark=rsx_pso_trace_worker_mark();
     HRESULT hr=D3DCompile(key->source,key->bytes,key->name,NULL,NULL,key->entry,key->target,
                           key->flags1,key->flags2,&blob,&error);
+    rsx_pso_trace_worker(pso_mark);
     if(error)error->lpVtbl->Release(error);
     if(FAILED(hr) || !blob){if(blob)blob->lpVtbl->Release(blob);return 0;}
     *output=blob;*bytes=blob->lpVtbl->GetBufferSize(blob);return 1;
@@ -37,11 +40,16 @@ static BOOL CALLBACK shader_pool_initialize(PINIT_ONCE once,PVOID arg,PVOID* res
 static int shader_pool_on(void)
 { InitOnceExecuteOnce(&s_shader_pool_once,shader_pool_initialize,NULL,NULL);return s_shader_pool!=NULL; }
 static void shader_enqueue(const rsx_shader_key* key)
-{ if(s_shader_pool && rsx_fxc_pool_enqueue(s_shader_pool,key,shader_prefetch_generation))shader_queued++; }
+{ if(s_shader_pool && rsx_fxc_pool_enqueue(s_shader_pool,key,shader_prefetch_generation)){shader_queued++;rsx_pso_trace_count(RSX_PSO_COUNT_SPECQUEUE);} }
 static int shader_claim(const rsx_shader_key* key,ID3DBlob** blob)
 {
     void* result=NULL;
-    if(!rsx_fxc_pool_claim(s_shader_pool,key,&result))return 0;
+    /* Worker wait: only the caller's wait is charged here. The worker's own
+     * compile time is charged once, by the worker (shader_worker_compile). */
+    uint64_t pso_mark=rsx_pso_trace_mark();
+    int claimed=rsx_fxc_pool_claim(s_shader_pool,key,&result);
+    rsx_pso_trace_add(RSX_PSO_STAGE_WAIT,pso_mark);
+    if(!claimed)return 0;
     *blob=(ID3DBlob*)result;shader_claimed++;return 1;
 }
 

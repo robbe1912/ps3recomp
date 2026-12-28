@@ -49,6 +49,31 @@ int rsx_d3d12_backend_pump_messages(void);
 /* Force a present (useful for debugging). */
 void rsx_d3d12_backend_present(void);
 
+#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
+/* Issue #333: consumer of the native shadow pass. The producer is
+ * src/motorstorm/shadow_pass.cpp; the pass is MsNativeDrawPass of
+ * motorstorm/native_draw_list.h. Only cellGcmSys.c and the backend compile
+ * with this macro. */
+#include "motorstorm/native_draw_list.h"
+/* Native mode. Replays one compiled pass onto st and gives each draw to the
+ * draw callback of the backend. The decoder state after the call is the
+ * state after the guest words. Returns 1 when the pass ran. */
+int rsx_d3d12_submit_native_pass(rsx_state* st, const MsNativeDrawPass* pass);
+/* Compare mode. begin at the first word of the span: the guest words run
+ * and compare_guest_draw holds one row per guest draw. end at the first word
+ * after the span: the pass is walked on a copy of the state, then the rows
+ * and the state after the span are compared. */
+void rsx_d3d12_compare_native_pass_begin(rsx_state* st, const MsNativeDrawPass* pass);
+void rsx_d3d12_compare_guest_draw(rsx_state* st, int indexed, u32 primitive, u32 first, u32 count);
+void rsx_d3d12_compare_native_pass_end(rsx_state* st);
+
+/* Group fast path of the native pass (issue 333): the record side. The
+ * consumer calls them for the draws after the first of a group. Each
+ * returns 0 when the draw cannot join. */
+u32 np_join_upload(const rsx_state* st, u32 first, u32 count, u32* rec, u32* buf);
+int np_join_draw(const rsx_state* st, u32 host_epoch, u32 rec, u32 buf, u32 verts);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

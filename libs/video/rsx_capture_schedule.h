@@ -14,8 +14,7 @@ typedef struct rsx_capture_schedule {
     uint32_t burst_remaining;
     int burst_seen;
     int screen_only;
-    int presented_mode;
-    uint64_t presented_frames;
+    int pending_draws;
     /* RSX_CAP_WALL_MS=<ms>: the schedule counts wall-clock time, not frames. */
     uint32_t wall_ms;
     uint64_t next_ms;
@@ -48,20 +47,6 @@ static inline int rsx_capture_schedule_arm(rsx_capture_schedule* s, uint32_t cou
     return 1;
 }
 
-/* Switch once to a bounded late phase; preserve capture indices and burst state. */
-static inline int rsx_capture_schedule_presented(rsx_capture_schedule* s,
-    uint32_t count, uint32_t stride)
-{
-    if (s->presented_mode || !count || count > RSX_CAPTURE_BURST_MAX || !stride || stride > 10000u) return 0;
-    s->presented_mode = 1;
-    s->presented_frames = 0;
-    s->start = 1;
-    s->done = 0;
-    s->count = count;
-    s->stride = stride;
-    return 1;
-}
-
 /* RSX_CAP_WALL_MS=<ms>: 1..60000. A scheduled capture is due when the
  * interval has passed since the last scheduled capture. An invalid value
  * leaves the mode unchanged. */
@@ -81,13 +66,14 @@ static inline int rsx_capture_schedule_wall_clock(rsx_capture_schedule* s,
 static inline unsigned rsx_capture_schedule_next(rsx_capture_schedule* s,
     uint64_t frame, int has_draws, int presenting, uint64_t now_ms, uint32_t* index)
 {
-    if (!has_draws) return 0;
-    /* A due screen sample stays due across offscreen capacity drains. */
-    if (s->screen_only && !presenting) return 0;
-    if (s->presented_mode) {
+    /* A drain can submit all draws before a separate present batch. */
+    if (s->screen_only) {
+        s->pending_draws |= has_draws;
         if (!presenting) return 0;
-        frame = ++s->presented_frames;
+        has_draws = s->pending_draws;
+        s->pending_draws = 0;
     }
+    if (!has_draws) return 0;
     unsigned reason = 0;
     if (s->done < s->count && (s->wall_ms ? now_ms >= s->next_ms
                                           : frame >= (uint64_t)s->start + (uint64_t)s->done * s->stride))

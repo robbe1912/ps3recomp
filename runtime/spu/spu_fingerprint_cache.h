@@ -158,13 +158,9 @@ static inline void spu_fp_thread_release(void) {
         else fprintf(stderr, "[SPUFP] detach failed; cache remains owned by thread destructor\n");
     }
 }
-static inline uint64_t spu_fp_cached(const void* data, size_t n, spu_fp_raw_fn raw) {
-    static SPU_FP_THREAD_LOCAL int mode = -1;
-    if (mode < 0) {
-        const char* e = getenv("SPU_FINGERPRINT_CACHE");
-        mode = e && *e && strcmp(e, "0");
-    }
-    if (!mode) return raw(data, n); /* Default: no cache allocation or byte comparisons. */
+/* The cache with its switch on: one cache per thread, or the raw hash when the cache
+ * cannot be made. */
+static inline uint64_t spu_fp_cached_on(const void* data, size_t n, spu_fp_raw_fn raw) {
     spu_fp_cache* c = spu_fp_thread_get();
     if (!c) {
         c = (spu_fp_cache*)SPU_FP_ALLOC(sizeof(*c));
@@ -189,5 +185,27 @@ static inline uint64_t spu_fp_cached(const void* data, size_t n, spu_fp_raw_fn r
      * Powers of two produce at most64 lines per cache lifetime, no clocks. */
     if (c->stats && !(c->calls & (c->calls - 1))) spu_fp_report(c);
     return result;
+}
+static inline uint64_t spu_fp_cached(const void* data, size_t n, spu_fp_raw_fn raw) {
+    static SPU_FP_THREAD_LOCAL int mode = -1;
+    if (mode < 0) {
+        const char* e = getenv("SPU_FINGERPRINT_CACHE");
+        mode = e && *e && strcmp(e, "0");
+    }
+    if (!mode) return raw(data, n); /* Default: no cache allocation or byte comparisons. */
+    return spu_fp_cached_on(data, n, raw);
+}
+/* SPU_TASK_FINGERPRINT_MEMO=1: the exact-byte cache for one caller only, the task
+ * dispatch of cellSpursCreateTask (spu_workload_fingerprint_task). The other callers
+ * keep the full hash unless SPU_FINGERPRINT_CACHE is on: with the cache for all callers
+ * each miss copies the image before it hashes, and that was slower on the Steam Deck
+ * (docs/VENDOR.md). The two switches have their own off state. */
+static inline int spu_fp_task_memo_on(void) {
+    static SPU_FP_THREAD_LOCAL int mode = -1;
+    if (mode < 0) {
+        const char* e = getenv("SPU_TASK_FINGERPRINT_MEMO");
+        mode = e && *e && strcmp(e, "0");
+    }
+    return mode;
 }
 #endif
