@@ -12,7 +12,13 @@
 #define RSX_SHADER_DISK_SOURCE_MAX (1024u*1024u)
 #define RSX_SHADER_DISK_BLOB_MAX (16u*1024u*1024u)
 #define RSX_SHADER_DISK_HEADER 120u
-typedef struct { wchar_t directory[1024];unsigned char compiler[32];int enabled;SRWLOCK io; } rsx_shader_disk_cache;
+#define RSX_SHADER_DISK_BLOCKS 16u
+typedef struct {
+    wchar_t directory[1024];unsigned char compiler[32];int enabled;SRWLOCK io;
+    /* io protects failed deletions. Never evict a block to admit another. */
+    unsigned char blocked[RSX_SHADER_DISK_BLOCKS][32];
+    unsigned blocked_count;int stop_reads;
+} rsx_shader_disk_cache;
 static INIT_ONCE rsx_disk_hash_once=INIT_ONCE_STATIC_INIT;
 static BCRYPT_ALG_HANDLE rsx_disk_algorithm;
 static volatile LONG64 rsx_disk_temp_counter;
@@ -152,6 +158,20 @@ static int rsx_disk_write(HANDLE file,const void* data,size_t size)
   if(size>MAXDWORD)return rsx_disk_error(ERROR_INVALID_PARAMETER);
   if(!WriteFile(file,data,(DWORD)size,&n,NULL))return 0;
   return n==size?1:rsx_disk_error(ERROR_WRITE_FAULT); }
+/* The digest identifies the final file. Call only while holding io. */
+static unsigned rsx_disk_block_index(const rsx_shader_disk_cache* c,const unsigned char digest[32])
+{
+    for(unsigned i=0;i<c->blocked_count;i++)
+        if(!memcmp(c->blocked[i],digest,32))return i;
+    return c->blocked_count;
+}
+static void rsx_disk_unblock(rsx_shader_disk_cache* c,const unsigned char digest[32])
+{
+    unsigned i=rsx_disk_block_index(c,digest);
+    if(i==c->blocked_count)return;
+    --c->blocked_count;
+    if(i!=c->blocked_count)memcpy(c->blocked[i],c->blocked[c->blocked_count],32);
+}
 static int rsx_shader_disk_load(rsx_shader_disk_cache* c,const rsx_shader_key* k,
                                 void** output,size_t* output_bytes)
 {
@@ -160,6 +180,7 @@ static int rsx_shader_disk_load(rsx_shader_disk_cache* c,const rsx_shader_key* k
     size_t key_bytes=0;wchar_t path[1200];HANDLE file=INVALID_HANDLE_VALUE;int ok=0,locked=0;
     if(!rsx_shader_disk_key(c,k,&key,&key_bytes,digest) || !rsx_shader_disk_path(c,digest,path))goto done;
     AcquireSRWLockShared(&c->io);locked=1;
+    if(c->stop_reads || (c->blocked_count && rsx_disk_block_index(c,digest)<c->blocked_count))goto done;
     file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,
                      FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
     if(file==INVALID_HANDLE_VALUE)goto done;
@@ -216,6 +237,7 @@ static int rsx_shader_disk_store(rsx_shader_disk_cache* c,const rsx_shader_key* 
         AcquireSRWLockExclusive(&c->io);
         ok=MoveFileExW(temporary,path,MOVEFILE_REPLACE_EXISTING)!=0;
         if(!ok)error=GetLastError();
+        else if(c->blocked_count)rsx_disk_unblock(c,digest);
         ReleaseSRWLockExclusive(&c->io);
     }
 done:
@@ -224,13 +246,30 @@ done:
     if(!ok && temporary[0])DeleteFileW(temporary);
     free(key);if(!ok)SetLastError(error?error:ERROR_GEN_FAILURE);return ok;
 }
-static void rsx_shader_disk_remove(rsx_shader_disk_cache* c,const rsx_shader_key* k)
+static void rsx_shader_disk_invalidate(rsx_shader_disk_cache* c,const rsx_shader_key* k,int block_failure)
 {
     unsigned char* key=NULL,digest[32];size_t size=0;wchar_t path[1200];
-    if(rsx_shader_disk_key(c,k,&key,&size,digest) && rsx_shader_disk_path(c,digest,path)){
-        AcquireSRWLockExclusive(&c->io);DeleteFileW(path);ReleaseSRWLockExclusive(&c->io);
-    }
+    if(!c || !c->enabled)return;
+    int known=rsx_shader_disk_key(c,k,&key,&size,digest) && rsx_shader_disk_path(c,digest,path);
     free(key);
+    AcquireSRWLockExclusive(&c->io);
+    if(!block_failure){
+        if(known)DeleteFileW(path);
+    }else if(!known)c->stop_reads=1;
+    else{
+        DWORD error=DeleteFileW(path)?ERROR_SUCCESS:GetLastError();
+        if(error==ERROR_SUCCESS || error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND){
+            if(c->blocked_count)rsx_disk_unblock(c,digest);
+        }else if(rsx_disk_block_index(c,digest)==c->blocked_count){
+            /* A new worker can start before the retry writes its replacement.
+             * If the table fills, refuse reads for this cache's lifetime. */
+            if(c->blocked_count==RSX_SHADER_DISK_BLOCKS)c->stop_reads=1;
+            else memcpy(c->blocked[c->blocked_count++],digest,32);
+        }
+    }
+    ReleaseSRWLockExclusive(&c->io);
 }
+static void rsx_shader_disk_remove(rsx_shader_disk_cache* c,const rsx_shader_key* k)
+{ rsx_shader_disk_invalidate(c,k,0); }
 #endif
 #endif

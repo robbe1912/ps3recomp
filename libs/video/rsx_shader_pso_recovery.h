@@ -23,6 +23,21 @@ static HRESULT shader_retry_vs_disk(int index,ID3DBlob** current)
     }else if(blob)blob->lpVtbl->Release(blob);
     return hr;
 }
+#ifdef RSX_SHADER_PREPARE_BACKEND_H
+/* Only the text store can republish a rejected disk read. Block a failed
+ * deletion before advancing the worker generation. */
+static void shader_reject_fp(const rsx_shader_key* key)
+{
+    rsx_shader_disk_invalidate(&s_shader_disk,key,1);
+    rsx_shader_cache_remove(&s_fp_bytecode,key,&s_fp_blob_ops);
+    fp_text_reject(key->source,key->bytes);
+}
+#endif
+static void shader_store_fresh_fp(const rsx_shader_key* key,ID3DBlob* blob)
+{
+    shader_disk_store(key,blob);
+    rsx_shader_cache_put(&s_fp_bytecode,key,blob,blob->lpVtbl->GetBufferSize(blob),&s_fp_blob_ops);
+}
 static HRESULT shader_create_pso(D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
     const char* fp_source,int vs_index,ID3DBlob** vs,ID3DBlob** ps,
     unsigned fp_disk,ID3D12PipelineState** output,double* driver_seconds)
@@ -38,6 +53,12 @@ static HRESULT shader_create_pso(D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
     if(notices++<16)fprintf(stderr,"[SHADERCACHE] cached PSO rejected %08lX; retrying original sources once (FP=%u VS=%d)\n",
         (unsigned long)hr,fp_disk,vs_disk);
     if(*output){(*output)->lpVtbl->Release(*output);*output=NULL;}
+    rsx_shader_key key={fp_source,fp_disk?strlen(fp_source):0,"guest_fp","main","ps_5_0",0,0};
+    int reject_saved=0;
+#ifdef RSX_SHADER_PREPARE_BACKEND_H
+    reject_saved=fp_disk && fp_text_mode();
+    if(reject_saved)shader_reject_fp(&key);
+#endif
     if(vs_disk){
         hr=shader_retry_vs_disk(vs_index,vs);
         if(FAILED(hr))return hr;
@@ -45,9 +66,11 @@ static HRESULT shader_create_pso(D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
         desc->VS.BytecodeLength=(*vs)->lpVtbl->GetBufferSize(*vs);
     }
     if(fp_disk){
-        rsx_shader_key key={fp_source,strlen(fp_source),"guest_fp","main","ps_5_0",0,0};
-        rsx_shader_disk_remove(&s_shader_disk,&key);
-        rsx_shader_cache_remove(&s_fp_bytecode,&key,&s_fp_blob_ops);
+        /* Without saved text a failed VS retry leaves the FP caches intact. */
+        if(!reject_saved){
+            rsx_shader_disk_remove(&s_shader_disk,&key);
+            rsx_shader_cache_remove(&s_fp_bytecode,&key,&s_fp_blob_ops);
+        }
         ID3DBlob *replacement=NULL,*error=NULL;begin=perf_now();
         hr=fp_compile_uncached(&key,&replacement,&error);
         (void)begin;
@@ -61,8 +84,7 @@ static HRESULT shader_create_pso(D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
             return FAILED(hr)?hr:E_FAIL;
         }
         (*ps)->lpVtbl->Release(*ps);*ps=replacement;
-        shader_disk_store(&key,*ps);
-        rsx_shader_cache_put(&s_fp_bytecode,&key,*ps,(*ps)->lpVtbl->GetBufferSize(*ps),&s_fp_blob_ops);
+        shader_store_fresh_fp(&key,*ps);
         desc->PS.pShaderBytecode=(*ps)->lpVtbl->GetBufferPointer(*ps);
         desc->PS.BytecodeLength=(*ps)->lpVtbl->GetBufferSize(*ps);
     }

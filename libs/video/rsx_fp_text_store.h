@@ -25,7 +25,9 @@
 #define RSX_FP_TEXT_BYTES (96u*1024u*1024u)
 #endif
 #define RSX_FP_TEXT_PROGRAM 16384u             /* the longest program of the renderer */
-#define RSX_FP_TEXT_CTRL 0x4Eu                 /* the bits that the translator reads */
+/* AUTO infers the export file and never exports depth. It is not 0x4E. */
+static u32 rsx_fp_text_control(u32 ctrl)
+{ return ctrl==RSX_FP_CTRL_AUTO ? ctrl : ctrl&0x4Eu; }
 typedef struct {uint64_t structural,depth_key;u32 ctrl,cube_mask;} rsx_fp_text_key;
 typedef struct {
     rsx_fp_text_key key;
@@ -37,7 +39,7 @@ typedef struct {
 typedef struct {
     rsx_fp_text_entry* entries[RSX_FP_TEXT_ENTRIES]; /* oldest first */
     unsigned count;size_t bytes;
-    unsigned long long hits,code_hits,misses,evicted,refused;
+    unsigned long long hits,misses,evicted,refused;
 } rsx_fp_text_store;
 
 /* The depth view as the text shows it. The comparison function and the filter belong
@@ -55,7 +57,7 @@ static int rsx_fp_text_find(const rsx_fp_text_store* s,const rsx_fp_text_key* ke
     for(unsigned i=s->count;i--;){
         const rsx_fp_text_entry* e=s->entries[i];
         if(e->key.structural==key->structural && e->key.depth_key==key->depth_key &&
-           e->key.ctrl==(key->ctrl&RSX_FP_TEXT_CTRL) && e->key.cube_mask==key->cube_mask &&
+           e->key.ctrl==rsx_fp_text_control(key->ctrl) && e->key.cube_mask==key->cube_mask &&
            e->program_bytes==bytes && !memcmp(e->program,program,bytes))return (int)i;
     }
     return -1;
@@ -69,18 +71,27 @@ static void rsx_fp_text_drop(rsx_fp_text_store* s,unsigned i)
     memmove(s->entries+i,s->entries+i+1u,(s->count-i-1u)*sizeof(e));s->count--;
     free(e->code);free(e->program);free(e);
 }
-/* Keeps a copy. code may be NULL; it is added to an entry that has none. */
+/* Only a fresh renderer translation can replace a different saved text. */
 static int rsx_fp_text_put(rsx_fp_text_store* s,const rsx_fp_text_key* key,const u8* program,u32 bytes,
-    const char* text,int instructions,u32 sampler_mask,const void* code,size_t code_bytes)
+    const char* text,int instructions,u32 sampler_mask,const void* code,size_t code_bytes,int repair)
 {
     u8 canonical[RSX_FP_TEXT_PROGRAM];
     if(!key->structural || !bytes || instructions<=0 ||
        rsx_fp_canonical_program(program,bytes,canonical,sizeof(canonical))!=bytes)return 0;
     program=canonical;
-    const int found=rsx_fp_text_find(s,key,program,bytes);
+    int found=rsx_fp_text_find(s,key,program,bytes);
     unsigned char* copy=NULL;
     if(!code)code_bytes=0;
-    if(found>=0 && (!code_bytes || s->entries[found]->code_bytes))return 1;
+    if(found>=0){
+        const rsx_fp_text_entry* e=s->entries[found];
+        if(!repair && (!code_bytes || e->code_bytes))return 1;
+        if(e->instructions!=instructions || e->sampler_mask!=sampler_mask || strcmp(e->text,text)){
+            /* A late worker must not attach its code to another translation. */
+            if(!repair)return 0;
+            rsx_fp_text_drop(s,(unsigned)found);
+            found=-1;
+        }else if(repair)return 1; /* A worker already replaced the old entry. */
+    }
     /* A late bytecode copy must fit beside the text already in the store.
      * Reject a single oversized entry before allocating or evicting anything. */
     const size_t length=found>=0?0:strlen(text);
@@ -100,7 +111,7 @@ static int rsx_fp_text_put(rsx_fp_text_store* s,const rsx_fp_text_key* key,const
     rsx_fp_text_entry* e=(rsx_fp_text_entry*)calloc(1,sizeof(*e));
     unsigned char* block=(unsigned char*)malloc(bytes+length+1u);
     if(!e || !block){free(e);free(block);free(copy);s->refused++;return 0;}
-    e->key=*key;e->key.ctrl&=RSX_FP_TEXT_CTRL;e->program_bytes=bytes;e->text_bytes=(u32)length;
+    e->key=*key;e->key.ctrl=rsx_fp_text_control(key->ctrl);e->program_bytes=bytes;e->text_bytes=(u32)length;
     e->instructions=instructions;e->sampler_mask=sampler_mask;e->code=copy;e->code_bytes=code_bytes;
     e->program=block;memcpy(block,program,bytes);
     e->text=(char*)block+bytes;memcpy(e->text,text,length+1u);
@@ -111,20 +122,33 @@ static int rsx_fp_text_put(rsx_fp_text_store* s,const rsx_fp_text_key* key,const
     s->entries[s->count++]=e;s->bytes+=size;
     return 1;
 }
-/* Copies the text. Returns the number of instructions, or 0. *code gets a
- * copy of the bytecode that the caller frees, or NULL. */
+/* A disk key names the exact HLSL. Several program keys can share it. */
+static void rsx_fp_text_remove_code(rsx_fp_text_store* s,const char* text,size_t length)
+{
+    for(unsigned i=0;i<s->count;i++){
+        rsx_fp_text_entry* e=s->entries[i];
+        if(e->code_bytes && e->text_bytes==length && !memcmp(e->text,text,length)){
+            s->bytes-=e->code_bytes;
+            free(e->code);e->code=NULL;e->code_bytes=0;
+        }
+    }
+}
+/* Copies the text. Returns the number of instructions, or 0. Pass NULL for
+ * code to query the size without copying. Otherwise the caller frees *code. */
 static int rsx_fp_text_get(rsx_fp_text_store* s,const rsx_fp_text_key* key,const u8* program,u32 bytes,
     char* text,size_t capacity,u32* sampler_mask,void** code,size_t* code_bytes)
 {
-    *code=NULL;*code_bytes=0;
+    if(code)*code=NULL;
+    *code_bytes=0;
     u8 canonical[RSX_FP_TEXT_PROGRAM];
     const int found=rsx_fp_canonical_program(program,bytes,canonical,sizeof(canonical))==bytes
         ? rsx_fp_text_find(s,key,canonical,bytes) : -1;
     if(found<0 || s->entries[found]->text_bytes>=capacity){s->misses++;return 0;}
     const rsx_fp_text_entry* e=s->entries[found];
     memcpy(text,e->text,e->text_bytes+1u);*sampler_mask=e->sampler_mask;
-    if(e->code_bytes && (*code=malloc(e->code_bytes))!=NULL){
-        memcpy(*code,e->code,e->code_bytes);*code_bytes=e->code_bytes;s->code_hits++;
+    if(!code)*code_bytes=e->code_bytes;
+    else if(e->code_bytes && (*code=malloc(e->code_bytes))!=NULL){
+        memcpy(*code,e->code,e->code_bytes);*code_bytes=e->code_bytes;
     }
     s->hits++;return e->instructions;
 }

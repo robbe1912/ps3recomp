@@ -32,18 +32,44 @@ typedef struct shader_prepare_job {
 static SRWLOCK s_fp_text_lock=SRWLOCK_INIT;
 static rsx_fp_text_store s_fp_text;
 static unsigned long long s_fp_text_compared,s_fp_text_mismatches; /* renderer only */
+static unsigned long long s_fp_text_submits,s_fp_text_code_compared;
+/* The renderer advances this after disk removal or a text repair. A worker
+ * records it before translation and checks it under the store lock. */
+static uint64_t s_fp_text_generation;
 static int fp_text_mode(void) /* 0 off, 1 on, 2 verify */
 {
     static __declspec(thread) int mode=-1;
     if(mode<0){const char* e=getenv("RSX_FP_TEXT_STORE");mode=e && !strcmp(e,"verify")?2:e && !strcmp(e,"1");}
     return mode;
 }
-static void fp_text_keep(const rsx_fp_text_key* key,const u8* program,u32 bytes,const char* text,
-                         int instructions,u32 sampler_mask,const void* code,size_t code_bytes)
+static void fp_text_reject(const char* text,size_t length)
 {
     if(!fp_text_mode())return;
     AcquireSRWLockExclusive(&s_fp_text_lock);
-    rsx_fp_text_put(&s_fp_text,key,program,bytes,text,instructions,sampler_mask,code,code_bytes);
+    ++s_fp_text_generation;
+    rsx_fp_text_remove_code(&s_fp_text,text,length);
+    ReleaseSRWLockExclusive(&s_fp_text_lock);
+}
+static void fp_text_repair(const rsx_fp_text_key* key,const u8* program,u32 bytes,const char* text,
+                           int instructions,u32 sampler_mask)
+{
+    AcquireSRWLockExclusive(&s_fp_text_lock);
+    ++s_fp_text_generation;
+    rsx_fp_text_put(&s_fp_text,key,program,bytes,text,instructions,sampler_mask,NULL,0,1);
+    ReleaseSRWLockExclusive(&s_fp_text_lock);
+}
+static void fp_text_keep(const rsx_fp_text_key* key,const u8* program,u32 bytes,const char* text,
+                         int instructions,u32 sampler_mask,const void* code,size_t code_bytes,
+                         const uint64_t* worker_generation)
+{
+    if(!fp_text_mode())return;
+    AcquireSRWLockExclusive(&s_fp_text_lock);
+    /* In verify mode the translation itself may have changed during the job. */
+    if(worker_generation && *worker_generation!=s_fp_text_generation){
+        if(fp_text_mode()==2){ReleaseSRWLockExclusive(&s_fp_text_lock);return;}
+        code=NULL;
+    }
+    rsx_fp_text_put(&s_fp_text,key,program,bytes,text,instructions,sampler_mask,code,code_bytes,0);
     static int reported_limit;
     if(!reported_limit && (s_fp_text.count==RSX_FP_TEXT_ENTRIES || s_fp_text.bytes==RSX_FP_TEXT_BYTES ||
                            s_fp_text.evicted || s_fp_text.refused)){
@@ -71,7 +97,7 @@ static void fp_text_miss(const rsx_fp_text_key* key,u32 fp,u32 used,u32 depth_un
     for(unsigned i=0;i<s_fp_text.count;i++)
         if(s_fp_text.entries[i]->key.structural==key->structural){same++;other=&s_fp_text.entries[i]->key;}
     fprintf(stderr,"[FPTEXT] miss fp=0x%08X hash=%016llX units=0x%X ctrl=0x%X cube=0x%X depth=0x%X; kept %u",fp,
-        (unsigned long long)key->structural,used,key->ctrl&RSX_FP_TEXT_CTRL,key->cube_mask,depth_units,same);
+        (unsigned long long)key->structural,used,rsx_fp_text_control(key->ctrl),key->cube_mask,depth_units,same);
     if(other)fprintf(stderr," (ctrl=0x%X cube=0x%X depth view %s)",other->ctrl,other->cube_mask,
         other->depth_key==key->depth_key?"equal":other->depth_key?"differs":"none");
     fputc(10,stderr);
@@ -82,8 +108,9 @@ static void fp_text_report(void)
     if(!fp_text_mode())return;
     AcquireSRWLockExclusive(&s_fp_text_lock);
     fprintf(stderr,"[FPTEXT] programs=%u bytes=%llu hits=%llu code_hits=%llu misses=%llu evicted=%llu refused=%llu"
-        " compared=%llu mismatches=%llu\n",s_fp_text.count,(unsigned long long)s_fp_text.bytes,s_fp_text.hits,
-        s_fp_text.code_hits,s_fp_text.misses,s_fp_text.evicted,s_fp_text.refused,s_fp_text_compared,s_fp_text_mismatches);
+        " compared=%llu mismatches=%llu code_compared=%llu\n",s_fp_text.count,(unsigned long long)s_fp_text.bytes,
+        s_fp_text.hits,s_fp_text_submits,s_fp_text.misses,s_fp_text.evicted,s_fp_text.refused,
+        s_fp_text_compared,s_fp_text_mismatches,s_fp_text_code_compared);
     ReleaseSRWLockExclusive(&s_fp_text_lock);
 }
 static struct {
@@ -118,7 +145,10 @@ static int shader_prepare_remember(uint64_t id)
     return 0;
 }
 static uint64_t shader_prepare_id(uint64_t structural,u32 ctrl,u32 cube_mask,int depth)
-{ return structural^(depth?0x165667B19E3779F9ull:0u)^((uint64_t)(ctrl&0x4Eu)*0x9E3779B97F4A7C15ull)^((uint64_t)cube_mask*0xC2B2AE3D27D4EB4Full); }
+{
+    const u32 control=fp_text_mode()?rsx_fp_text_control(ctrl):(ctrl&0x4Eu);
+    return structural^(depth?0x165667B19E3779F9ull:0u)^((uint64_t)control*0x9E3779B97F4A7C15ull)^((uint64_t)cube_mask*0xC2B2AE3D27D4EB4Full);
+}
 
 static int vp_compact_on(void);
 /* The HLSL text of a vertex program, for the renderer and the workers.
@@ -158,6 +188,13 @@ static void shader_prepare_compile(unsigned slot,const shader_prepare_job* job,c
                                    rsx_fp_constant_block* block)
 {
     unsigned* result=&s_shader_prepare.failed;u32 inputs;uint64_t depth_key=0;
+    const int keep=!job->vertex && fp_text_mode();
+    uint64_t generation=0;
+    if(keep){
+        AcquireSRWLockShared(&s_fp_text_lock);
+        generation=s_fp_text_generation;
+        ReleaseSRWLockShared(&s_fp_text_lock);
+    }
     int n=job->vertex ? vp_renderer_text(job->ucode,job->bytes,job->slot,hlsl,RSX_SHADER_PREPARE_HLSL,&inputs)
                       : shader_prepare_fragment_text(job,hlsl,block,&depth_key);
     if(n>0){
@@ -167,7 +204,6 @@ static void shader_prepare_compile(unsigned slot,const shader_prepare_job* job,c
         uint64_t hash=shader_prepare_nonzero(rsx_shader_key_hash(&key));
         void* bytes=NULL;size_t count=0;
         rsx_fp_text_key text={0};u32 extent=0,mask=0;
-        const int keep=!job->vertex && fp_text_mode();
         if(keep){
             text.structural=rsx_fp_structural_hash_sized(job->ucode,job->bytes,0,&extent);
             text.depth_key=depth_key;text.ctrl=job->ctrl;text.cube_mask=job->cube_mask;
@@ -177,7 +213,7 @@ static void shader_prepare_compile(unsigned slot,const shader_prepare_job* job,c
         s_shader_prepare.compiling[slot]=hash;
         LeaveCriticalSection(&s_shader_prepare.lock);
         if(rsx_shader_disk_load(&s_shader_disk,&key,&bytes,&count)){
-            if(keep)fp_text_keep(&text,job->ucode,extent,hlsl,n,mask,bytes,count);
+            if(keep)fp_text_keep(&text,job->ucode,extent,hlsl,n,mask,bytes,count,&generation);
             free(bytes);result=&s_shader_prepare.cached;
         }
         else{
@@ -187,7 +223,7 @@ static void shader_prepare_compile(unsigned slot,const shader_prepare_job* job,c
             if(error)error->lpVtbl->Release(error);
             if(keep && SUCCEEDED(hr) && blob)
                 fp_text_keep(&text,job->ucode,extent,hlsl,n,mask,blob->lpVtbl->GetBufferPointer(blob),
-                             blob->lpVtbl->GetBufferSize(blob));
+                             blob->lpVtbl->GetBufferSize(blob),fp_text_mode()==2?&generation:NULL);
             if(SUCCEEDED(hr) && blob &&
                rsx_shader_disk_store(&s_shader_disk,&key,blob->lpVtbl->GetBufferPointer(blob),
                                      blob->lpVtbl->GetBufferSize(blob)))result=&s_shader_prepare.compiled;
