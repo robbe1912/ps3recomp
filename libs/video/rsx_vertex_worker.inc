@@ -37,6 +37,7 @@ static struct {
     int on;                 /* -1 not read yet */
     u32 spin;               /* polls before the helper sleeps */
     u64 jobs, vertices, direct, stolen, wakes, waits, drains[VW_SITES];
+    u64 second[4];         /* jobs, stolen jobs, waits and drains of the running second */
     double wait_s;
 } s_vw = { .on = -1 };
 
@@ -111,11 +112,13 @@ static void vertex_worker_drain(int site)
     const u32 tail = atomic_load_explicit(&s_vw.tail, memory_order_relaxed);
     if (atomic_load_explicit(&s_vw.done, memory_order_acquire) == tail) return;
     s_vw.drains[site]++;
-    while (vertex_worker_step()) s_vw.stolen++;
+    s_vw.second[3]++;
+    while (vertex_worker_step()) s_vw.stolen++, s_vw.second[1]++;
     if (atomic_load_explicit(&s_vw.done, memory_order_acquire) == tail) return;
     const double start = perf_now();
     while (atomic_load_explicit(&s_vw.done, memory_order_acquire) != tail) _mm_pause();
     s_vw.waits++;
+    s_vw.second[2]++;
     s_vw.wait_s += perf_now() - start;
 }
 
@@ -170,6 +173,7 @@ static void vertex_worker_push(VertexJob* j)
         return;
     }
     s_vw.jobs++;
+    s_vw.second[0]++;
     s_vw.vertices += j->count;
     atomic_fetch_add(&s_vw.tail, 1u);
     if (atomic_load(&s_vw.sleeping) && atomic_exchange(&s_vw.sleeping, 0u)) {
@@ -178,11 +182,23 @@ static void vertex_worker_push(VertexJob* j)
     }
 }
 
-/* Once a present. */
+/* Once a present. With the switch on, one line each second of the process clock
+ * holds the jobs, the stolen jobs, the waits and the drains of that second. */
 static void vertex_worker_report(void)
 {
     static u32 presents;
-    if (s_vw.on != 1 || ++presents % 1000u) return;
+    static double second_at;
+    if (s_vw.on != 1) return;
+    const double now = perf_now();
+    if (second_at == 0.0) second_at = now;
+    if (now - second_at >= 1.0) {
+        fprintf(stderr, "[VTXWORKER] jobs=%llu stolen=%llu waits=%llu drains=%llu\n",
+                (unsigned long long)s_vw.second[0], (unsigned long long)s_vw.second[1],
+                (unsigned long long)s_vw.second[2], (unsigned long long)s_vw.second[3]);
+        memset(s_vw.second, 0, sizeof s_vw.second);
+        second_at = now;
+    }
+    if (++presents % 1000u) return;
     fprintf(stderr, "[VTXWORKER] per present: jobs=%.1f vertices=%.0f direct=%.1f stolen=%.1f wakes=%.2f"
                     " waits=%.2f wait_us=%.1f drains submit=%.2f grow=%.2f label=%.2f ref=%.2f get=%.2f blit=%.2f read=%.2f\n",
             s_vw.jobs / 1000.0, s_vw.vertices / 1000.0, s_vw.direct / 1000.0, s_vw.stolen / 1000.0,
