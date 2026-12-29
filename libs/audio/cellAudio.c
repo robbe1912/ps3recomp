@@ -260,10 +260,8 @@ static HANDLE         s_device_wake;     /* something changed, look at the devic
 static volatile LONG  s_device_running;
 static const char*    s_device_step;     /* what the device thread tried last */
 
-static void audio_output_close(AudioOutput* out)
+static void audio_output_release(AudioOutput* out)
 {
-    if (!out) return;
-    if (out->client) out->client->lpVtbl->Stop(out->client);
     if (out->render) out->render->lpVtbl->Release(out->render);
     if (out->client) out->client->lpVtbl->Release(out->client);
     if (out->event)  CloseHandle(out->event);
@@ -271,9 +269,17 @@ static void audio_output_close(AudioOutput* out)
     free(out);
 }
 
+static void audio_output_close(AudioOutput* out)
+{
+    if (!out) return;
+    out->client->lpVtbl->Stop(out->client);
+    audio_output_release(out);
+}
+
 static HRESULT audio_output_open(IMMDevice* device, AudioOutput** opened)
 {
     HRESULT hr;
+    s_device_step = "Allocate output";
     AudioOutput* out = (AudioOutput*)calloc(1, sizeof(*out));
     if (!out) return E_OUTOFMEMORY;
 
@@ -281,7 +287,7 @@ static HRESULT audio_output_open(IMMDevice* device, AudioOutput** opened)
     hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL,
                                    NULL, (void**)&out->client);
     if (FAILED(hr)) {
-        audio_output_close(out);
+        audio_output_release(out);
         return hr;
     }
 
@@ -296,7 +302,13 @@ static HRESULT audio_output_open(IMMDevice* device, AudioOutput** opened)
 
     /* Request event-driven mode with a ~20ms buffer */
     REFERENCE_TIME buf_duration = 200000; /* 20ms in 100ns units */
+    s_device_step = "CreateEvent";
     out->event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!out->event) {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        audio_output_release(out);
+        return hr;
+    }
 
     /* Shared mode takes only the device's own mix format unless Windows is
      * asked to convert, and the next device may run at another one. */
@@ -314,17 +326,23 @@ static HRESULT audio_output_open(IMMDevice* device, AudioOutput** opened)
             out->client,
             AUDCLNT_SHAREMODE_SHARED,
             convert, buf_duration, 0, &wfx, NULL);
-        if (FAILED(hr)) {
-            audio_output_close(out);
-            return hr;
-        }
         CloseHandle(out->event);
         out->event = NULL;
     } else {
-        out->client->lpVtbl->SetEventHandle(out->client, out->event);
+        s_device_step = "SetEventHandle";
+        hr = out->client->lpVtbl->SetEventHandle(out->client, out->event);
     }
 
-    out->client->lpVtbl->GetBufferSize(out->client, &out->frames);
+    if (SUCCEEDED(hr)) {
+        s_device_step = "GetBufferSize";
+        hr = out->client->lpVtbl->GetBufferSize(out->client, &out->frames);
+        /* The mixer waits until it can submit a whole block. */
+        if (SUCCEEDED(hr) && out->frames < CELL_AUDIO_BLOCK_SAMPLES) hr = E_FAIL;
+    }
+    if (FAILED(hr)) {
+        audio_output_release(out);
+        return hr;
+    }
 
     /* Host test preference only: keep guest PCM, recording and device timing
      * intact, and mute only this process's Windows audio session. */
@@ -343,12 +361,14 @@ static HRESULT audio_output_open(IMMDevice* device, AudioOutput** opened)
     s_device_step = "GetService";
     hr = out->client->lpVtbl->GetService(
         out->client, &IID_IAudioRenderClient, (void**)&out->render);
+    if (SUCCEEDED(hr)) {
+        s_device_step = "Start";
+        hr = out->client->lpVtbl->Start(out->client);
+    }
     if (FAILED(hr)) {
-        audio_output_close(out);
+        audio_output_release(out);
         return hr;
     }
-
-    out->client->lpVtbl->Start(out->client);
     printf("[cellAudio] Output device open: %u frames, %s\n", out->frames, out->event ? "event" : "polled");
     *opened = out;
     return S_OK;
@@ -385,13 +405,13 @@ static IMMNotificationClientVtbl s_device_vtbl = {
 };
 static IMMNotificationClient s_device_notify = { &s_device_vtbl };
 
-static HRESULT audio_devices_open(IMMDeviceEnumerator** devices)
+static HRESULT audio_devices_open(IMMDeviceEnumerator** devices, HRESULT* registration)
 {
     s_device_step = "CoCreateInstance";
     HRESULT hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
                                   &IID_IMMDeviceEnumerator, (void**)devices);
     if (SUCCEEDED(hr))
-        (*devices)->lpVtbl->RegisterEndpointNotificationCallback(*devices, &s_device_notify);
+        *registration = (*devices)->lpVtbl->RegisterEndpointNotificationCallback(*devices, &s_device_notify);
     return hr;
 }
 
@@ -422,12 +442,16 @@ static unsigned __stdcall audio_device_thread_func(void* arg)
 
         IMMDevice* device = NULL;
         LPWSTR     id = NULL;
-        HRESULT    hr = devices ? S_OK : audio_devices_open(&devices);
+        HRESULT    registration = S_OK;
+        HRESULT    hr = devices ? S_OK : audio_devices_open(&devices, &registration);
         if (SUCCEEDED(hr)) {
             s_device_step = "GetDefaultAudioEndpoint";
             hr = devices->lpVtbl->GetDefaultAudioEndpoint(devices, eRender, eConsole, &device);
         }
-        if (SUCCEEDED(hr)) hr = device->lpVtbl->GetId(device, &id);
+        if (SUCCEEDED(hr)) {
+            s_device_step = "GetId";
+            hr = device->lpVtbl->GetId(device, &id);
+        }
         if (SUCCEEDED(hr) && !(current && wcscmp(current->id, id) == 0)) {
             AudioOutput* out = NULL;
             hr = audio_output_open(device, &out);
@@ -442,11 +466,19 @@ static unsigned __stdcall audio_device_thread_func(void* arg)
         CoTaskMemFree(id);
         if (device) device->lpVtbl->Release(device);
 
-        /* Nothing to do until the next change. After a failure (no device at
-         * all, one that is not ready yet) start afresh in a second. */
+        /* A failed callback does not prevent playback. Check the default
+         * again on the next retry. Only unregister a callback we installed. */
+        if (FAILED(registration)) {
+            devices->lpVtbl->Release(devices);
+            devices = NULL;
+            if (SUCCEEDED(hr)) {
+                s_device_step = "RegisterEndpointNotificationCallback";
+                hr = registration;
+            }
+        }
         wait = INFINITE;
         if (FAILED(hr)) {
-            if (hr != said) printf("[cellAudio] No output device, trying again: %s 0x%08lX\n", s_device_step, hr);
+            if (hr != said) printf("[cellAudio] Retrying output: %s 0x%08lX\n", s_device_step, hr);
             audio_devices_close(&devices);
             wait = 1000;
         }
