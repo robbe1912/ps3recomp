@@ -97,6 +97,7 @@ extern uint32_t spu_coh_wait_gen(uint32_t ea);
 extern void     spu_coh_wait_enter(uint32_t ea);
 extern void     spu_coh_wait_leave(uint32_t ea);
 extern int      spu_coh_wait_key(uint32_t ea, uint32_t gen, unsigned ms, long long* timeouts);
+extern void     spu_coh_wait_word_park(void);   /* counts the park for spu_coh_wait_stat_get */
 extern void     spu_coh_wake_word(uint32_t ea);
 #ifdef SPU_COH_WAIT_TEST_HOOKS
 /* scripts/check_lock_wait.py names the point where a test forces the order of
@@ -136,8 +137,10 @@ static void sync_wait_ticket(CellSyncMutex* m, uint32_t ea, uint16_t ticket)
     spu_lockline_lock();
     uint32_t g = sync_bswap32(atomic_load(&m->lock));
     spu_lockline_unlock();
-    if ((uint16_t)(g >> 16) != ticket)
+    if ((uint16_t)(g >> 16) != ticket) {
+        spu_coh_wait_word_park();
         (void)spu_coh_wait_key(ea, gen, SYNC_WAIT_MS, (long long*)&g_sync_wait_timeouts);
+    }
     spu_coh_wait_leave(ea);
 }
 

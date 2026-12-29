@@ -80,7 +80,15 @@ unsigned long spu_coh_wait_test_ms(int kind);
 enum { SPU_COH_ST_LOCK_WAITS, SPU_COH_ST_LOCK_TIMEOUTS, SPU_COH_ST_LOCK_YIELDS, SPU_COH_ST_LOCK_REENTRY,
        SPU_COH_ST_WORD_WAITS, SPU_COH_ST_WORD_TIMEOUTS, SPU_COH_ST_SPIN_WAITS, SPU_COH_ST_SPIN_TIMEOUTS };
 static SPU_COH_ALIGN64 volatile LONG64 g_coh_st[8];
-#define COH_ST(i) _InterlockedIncrement64(&g_coh_st[i])
+/* Log the first wait of each kind. A timed run can end without exit handlers. */
+static void coh_st_count(int i)
+{
+    const char* kind = i == SPU_COH_ST_LOCK_WAITS ? "lockline" : i == SPU_COH_ST_WORD_WAITS ? "mutex"
+                     : i == SPU_COH_ST_SPIN_WAITS ? "getllar" : NULL;
+    if (_InterlockedIncrement64(&g_coh_st[i]) == 1 && kind)
+        fprintf(stderr, "[LOCKWAIT] first park: %s\n", kind);
+}
+#define COH_ST(i) coh_st_count(i)
 
 /* SPU_LOCKLINE_WAIT=0 keeps the spin-and-yield wait of the lock-line lock and of the cellSync mutex. Default 1. */
 int spu_coh_wait_on(void)
@@ -210,6 +218,7 @@ void spu_coh_wait_stat_get(spu_coh_wait_stat* out)
     out->spin_waits = g_coh_st[SPU_COH_ST_SPIN_WAITS];
     out->spin_timeouts = g_coh_st[SPU_COH_ST_SPIN_TIMEOUTS];
 }
+void spu_coh_wait_word_park(void) { COH_ST(SPU_COH_ST_WORD_WAITS); }
 
 /* SPU_GETLLAR_WAIT=0 keeps the busy loop of an SPU task that polls one line. Default 1. */
 int spu_coh_spin_wait_on(void)
@@ -303,6 +312,7 @@ int spu_coh_wait_key(uint32_t ea, uint32_t gen, unsigned ms, long long* timeouts
 }
 void spu_coh_wake_word(uint32_t ea) { (void)ea; }
 void spu_coh_wait_stat_get(spu_coh_wait_stat* out) { memset(out, 0, sizeof *out); }
+void spu_coh_wait_word_park(void) {}
 void spu_coh_spin_backoff(spu_context* ctx, uint32_t ea, const uint8_t* ls_line, const uint8_t* mem_line)
 {
     (void)ctx; (void)ea; (void)ls_line; (void)mem_line;
