@@ -2,7 +2,6 @@
  * recompile, except device loss/OOM. No cache failure changes guest shaders. */
 #ifndef RSX_SHADER_PSO_RECOVERY_H
 #define RSX_SHADER_PSO_RECOVERY_H
-#include "rsx_pso_stage_trace.h"
 static HRESULT shader_retry_vs_disk(int index,ID3DBlob** current)
 {
     VPVSEntry* entry=&s_d3d.vp_vs[index];
@@ -44,10 +43,8 @@ static HRESULT shader_create_pso(D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
     unsigned fp_disk,ID3D12PipelineState** output,double* driver_seconds)
 {
     double begin=perf_now();*driver_seconds=0;
-    uint64_t pso_mark=rsx_pso_trace_mark();rsx_pso_trace_count(RSX_PSO_COUNT_CREATES);
     HRESULT hr=s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
         s_d3d.device,desc,&IID_ID3D12PipelineState,(void**)output);
-    rsx_pso_trace_add(RSX_PSO_STAGE_CREATE,pso_mark);
     *driver_seconds+=perf_now()-begin;
     int vs_disk=vs_index>=0 && vs_index<s_d3d.vp_vs_n && s_d3d.vp_vs[vs_index].disk_source!=NULL;
     if(SUCCEEDED(hr) || (!fp_disk && !vs_disk) || hr==E_OUTOFMEMORY ||
@@ -55,7 +52,6 @@ static HRESULT shader_create_pso(D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
     static unsigned notices;
     if(notices++<16)fprintf(stderr,"[SHADERCACHE] cached PSO rejected %08lX; retrying original sources once (FP=%u VS=%d)\n",
         (unsigned long)hr,fp_disk,vs_disk);
-    rsx_pso_trace_count(RSX_PSO_COUNT_RETRIES);
     if(*output){(*output)->lpVtbl->Release(*output);*output=NULL;}
     rsx_shader_key key={fp_source,fp_disk?strlen(fp_source):0,"guest_fp","main","ps_5_0",0,0};
     int reject_saved=0;
@@ -87,16 +83,14 @@ static HRESULT shader_create_pso(D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
             if(replacement)replacement->lpVtbl->Release(replacement);
             return FAILED(hr)?hr:E_FAIL;
         }
-        rsx_pso_trace_note(RSX_PSO_HIT_COMPILE);
         (*ps)->lpVtbl->Release(*ps);*ps=replacement;
         shader_store_fresh_fp(&key,*ps);
         desc->PS.pShaderBytecode=(*ps)->lpVtbl->GetBufferPointer(*ps);
         desc->PS.BytecodeLength=(*ps)->lpVtbl->GetBufferSize(*ps);
     }
-    begin=perf_now();pso_mark=rsx_pso_trace_mark();rsx_pso_trace_count(RSX_PSO_COUNT_CREATES);
+    begin=perf_now();
     hr=s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
         s_d3d.device,desc,&IID_ID3D12PipelineState,(void**)output);
-    rsx_pso_trace_add(RSX_PSO_STAGE_CREATE,pso_mark);
     *driver_seconds+=perf_now()-begin;return hr;
 }
 #endif

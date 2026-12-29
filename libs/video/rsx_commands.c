@@ -15,20 +15,11 @@
  */
 
 #include "rsx_commands.h"
-#include "rsx_fifo_block.h"     /* rsx_process_block -- the FIFO block decode (issue 333) */
 #include "ps3emu/milestone.h"   /* ps3_ms -- boot milestone log */
-#include <time.h>               /* time -- one histogram line per wall second */
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
-
-/* The cold half of the method ladder: never inlined into the hot function. */
-#if defined(_MSC_VER)
-#define RSX_COLD_NOINLINE __declspec(noinline)
-#else
-#define RSX_COLD_NOINLINE __attribute__((noinline))
-#endif
 
 /* ---------------------------------------------------------------------------
  * Global backend
@@ -41,6 +32,7 @@ static rsx_backend* s_backend = NULL;
  * reports it as reached; cellGcmSys mirrors this into the guest control
  * register after each drain so those waits (cellGcmFinish / wait-label) unblock. */
 u32 g_rsx_last_reference = 0;
+void (*g_rsx_before_progress)(int what);
 
 void rsx_set_backend(rsx_backend* backend)
 {
@@ -52,16 +44,12 @@ rsx_backend* rsx_get_backend(void)
     return s_backend;
 }
 
-static void rsx_dispatch_init(void);
-static RSX_COLD_NOINLINE int rsx_process_method_cold(rsx_state* state, u32 method, u32 data);
-
 /* ---------------------------------------------------------------------------
  * State initialization
  * -----------------------------------------------------------------------*/
 
 void rsx_state_init(rsx_state* state)
 {
-    rsx_dispatch_init();
     memset(state, 0, sizeof(rsx_state));
     /* RSX reset value for the constant vertex attributes is (0,0,0,1); a zeroed
      * struct would leave w at 0. */
@@ -356,235 +344,6 @@ static int process_vertex_attrib_method(rsx_state* state, u32 method, u32 data)
  * Main method dispatch
  * -----------------------------------------------------------------------*/
 
-/* RSX_METHOD_STATS=1: count the words by method. Once per second of wall
- * time one line holds the methods with the most words. Off: one static test
- * per word. The table index is the method offset divided by four. */
-#define RSX_METHOD_STATS_SLOTS 2048
-static u32 s_method_words[RSX_METHOD_STATS_SLOTS];
-static int rsx_method_stats_on(void)
-{
-    static int on = -1;
-    if (on < 0) { const char* e = getenv("RSX_METHOD_STATS"); on = e ? atoi(e) : 0; }
-    return on;
-}
-static void rsx_method_stats_line(void)
-{
-    unsigned long long total = 0;
-    for (u32 i = 0; i < RSX_METHOD_STATS_SLOTS; i++) total += s_method_words[i];
-    fprintf(stderr, "[rsxmstat] words=%llu", total);
-    /* the 24 methods with the most words */
-    for (int n = 0; n < 24; n++) {
-        u32 best = 0;
-        for (u32 i = 1; i < RSX_METHOD_STATS_SLOTS; i++)
-            if (s_method_words[i] > s_method_words[best]) best = i;
-        if (!s_method_words[best]) break;
-        fprintf(stderr, " 0x%04X=%u", best * 4u, s_method_words[best]);
-        s_method_words[best] = 0;
-    }
-    fprintf(stderr, "\n");
-    memset(s_method_words, 0, sizeof s_method_words);
-}
-static void rsx_method_stats_word(u32 method)
-{
-    static unsigned long long since;
-    static time_t last_s;
-    const u32 index = method >> 2;
-    if (index < RSX_METHOD_STATS_SLOTS) ++s_method_words[index];
-    /* The clock after each 16,384 words: no line per word, and at the rate of
-     * the race (about 60,000 words per second) one line per wall second. */
-    if (++since < 16384) return;
-    since = 0;
-    const time_t now = time(NULL);
-    if (last_s && now != last_s) rsx_method_stats_line();
-    last_s = now;
-}
-/* Dispatch table of rsx_process_method (issue 333). Index: method >> 2.
- * K_LADDER (0) sends the word to the ladder of the function, which stays the
- * reference for every method. A hot kind jumps to the same handler inside the
- * ladder. A word that reaches the end of the ladder returns -1 and writes
- * nothing: its slot becomes K_NONE, and the next word of that method returns
- * at once. Every block of the ladder returns, so -1 does not depend on the
- * data. check_rsx_decode_table.py holds the two paths equal for each slot.
- * RSX_DECODE_TABLE=0 keeps every slot at K_LADDER. */
-#define RSX_METHOD_SLOTS 8192
-enum { K_LADDER = 0, K_NONE, K_VP_LOAD, K_VP_START, K_VP_WORD,
-       K_ATTRIB, K_TEX, K_TEX_CONTROL3, K_BEGIN_END, K_DRAW_ARRAYS, K_DRAW_INDEX };
-static unsigned char s_kind[RSX_METHOD_SLOTS];
-static int s_decode_table = 0;
-static int s_method_stats = 0;
-
-static void rsx_kind_fill(u32 first, u32 methods, unsigned char kind)
-{
-    for (u32 m = first; m < first + methods * 4u; m += 4) s_kind[m >> 2] = kind;
-}
-
-/* Runs in rsx_state_init, before the thread of the FIFO starts. Every caller
- * passes a method of at most 15 bits, so the index stays inside the table. */
-static void rsx_dispatch_init(void)
-{
-    const char* e;
-    s_method_stats = rsx_method_stats_on();
-    e = getenv("RSX_DECODE_TABLE");
-    s_decode_table = !(e && !strcmp(e, "0"));
-    memset(s_kind, 0, sizeof s_kind);
-    if (!s_decode_table) return;
-    s_kind[NV4097_SET_TRANSFORM_PROGRAM_LOAD >> 2] = K_VP_LOAD;
-    s_kind[NV4097_SET_TRANSFORM_PROGRAM_START >> 2] = K_VP_START;
-    rsx_kind_fill(NV4097_SET_TRANSFORM_PROGRAM, 32, K_VP_WORD);
-    rsx_kind_fill(0x1740, RSX_MAX_VERTEX_ATTRIBS, K_ATTRIB);   /* vertex attrib FORMAT */
-    rsx_kind_fill(0x1680, RSX_MAX_VERTEX_ATTRIBS, K_ATTRIB);   /* vertex attrib OFFSET */
-    rsx_kind_fill(0x1A00, RSX_MAX_TEXTURES * 8, K_TEX);        /* 0x20 bytes per texture */
-    rsx_kind_fill(NV4097_SET_TEXTURE_CONTROL3, RSX_MAX_TEXTURES, K_TEX_CONTROL3);
-    s_kind[NV4097_SET_BEGIN_END >> 2] = K_BEGIN_END;
-    s_kind[NV4097_DRAW_ARRAYS >> 2] = K_DRAW_ARRAYS;
-    s_kind[NV4097_DRAW_INDEX_ARRAY >> 2] = K_DRAW_INDEX;
-}
-
-/* process_surface_method returns -1 for a method outside its switch, before it
- * writes. The result depends on the method alone, so the slot is trained. */
-static inline int rsx_train_none(u32 method, int result)
-{
-    if (s_decode_table && result < 0) s_kind[method >> 2] = K_NONE;
-    return result;
-}
-
-/* One value per microcode word, for all states. */
-static u64 s_vp_ucode_epoch;
-/* Vertex program packet: the words of one inline array packet of the FIFO
- * with increasing methods, all inside NV4097_SET_TRANSFORM_PROGRAM, in one
- * copy. This title uploads its vertex programs again for most draws. The
- * state after the packet equals the state after rsx_process_method per word:
- * the bytes, the write cursor, the highest byte, the epoch and the dirty
- * flag. check_rsx_program_packets.py holds the two equal. Returns 1 when it
- * applied the packet. Returns 0 when a debug switch prints per word, or when
- * the words do not all fit: the caller runs the per-word loop. */
-int rsx_transform_program_packet(rsx_state* state, u32 method, const u32* words, u32 count)
-{
-    static int s_program_packet_off = -1;
-    if (s_program_packet_off < 0)
-        s_program_packet_off = (getenv("RSX_TRACE") || getenv("RSX_METHOD_STATS")) ? 1 : 0;
-    const u32 base = NV4097_SET_TRANSFORM_PROGRAM;
-    const u32 span = NV4097_SET_TRANSFORM_PROGRAM_DWORDS * 4u;
-    if (s_program_packet_off || !count || count > NV4097_SET_TRANSFORM_PROGRAM_DWORDS || method < base ||
-        method - base >= span || method - base + (count - 1u) * 4u >= span)
-        return 0;
-    const u32 w = state->vp_ucode_write;
-    const u32 bytes = count * 4u;
-    if (w > sizeof(state->vp_ucode) - bytes) return 0;
-    u8* out = state->vp_ucode + w;
-    for (u32 i = 0; i < count; i++) {   /* little-endian bytes, as in the per-word path */
-        const u32 v = words[i];
-        const u8 b[4] = { (u8)v, (u8)(v >> 8), (u8)(v >> 16), (u8)(v >> 24) };
-        memcpy(out + i * 4u, b, 4);
-    }
-    state->vp_ucode_write = w + bytes;
-    if (w + bytes > state->vp_ucode_bytes) state->vp_ucode_bytes = w + bytes;
-    s_vp_ucode_epoch += count;
-    state->vp_ucode_epoch = s_vp_ucode_epoch;
-    state->vp_dirty = 1;
-    return 1;
-}
-/* Transform constant packet (issue 333): the words of one inline array
- * packet of the FIFO with increasing methods, all inside
- * NV4097_SET_TRANSFORM_CONSTANT, in one loop and one update of the write
- * counters. The state after the packet equals the state after
- * rsx_process_method per word: the bytes, vertex_constants_lo and hi,
- * vertex_constants_seq, and the sequence of each slot (the value after its
- * last word). check_rsx_const_packets.py holds the two equal.
- * One word costs about 7 ns in the per-word path and about 1.7 ns here (host,
- * Zen 3). Returns 1 when it applied the packet. Returns 0 when a debug switch
- * prints per word, or when the words do not all land in a slot: the caller
- * runs the per-word loop. */
-int rsx_transform_constant_packet(rsx_state* state, u32 method, const u32* words, u32 count)
-{
-    /* The debug switches of the constant branch of rsx_process_method read
-     * each word: TCONST_ALL and TCONST_MAX act only with TCONST_DBG. */
-    static int s_packet_off = -1;
-    if (s_packet_off < 0) {
-        s_packet_off = (getenv("RSX_TRACE") || getenv("RSX_METHOD_STATS") ||
-                        getenv("TCONST_DBG") || getenv("SEQ_DBG")) ? 1 : 0;
-    }
-    const u32 base = NV4097_SET_TRANSFORM_CONSTANT;
-    const u32 span = NV4097_SET_TRANSFORM_CONSTANT_DWORDS * 4u;
-    if (s_packet_off || !count || count > NV4097_SET_TRANSFORM_CONSTANT_DWORDS || method < base ||
-        method - base >= span || method - base + (count - 1u) * 4u >= span)
-        return 0;
-    const u32 first = (method - base) >> 2;
-    const u32 last = first + count - 1u;
-    const u32 slot_first = state->transform_constant_load + (first >> 2);
-    const u32 slot_last = state->transform_constant_load + (last >> 2);
-    /* Every word must land in a slot: no wrap of the slot number, and the
-     * last slot below the limit. The slots grow with the words. */
-    if (slot_last < state->transform_constant_load || slot_last >= RSX_MAX_VERTEX_CONSTANTS)
-        return 0;
-    const u32 seq0 = state->vertex_constants_seq;
-    for (u32 i = 0; i < count; i++) {
-        const u32 reg = first + i;
-        const u32 slot = state->transform_constant_load + (reg >> 2);
-        unsigned char* cell = (unsigned char*)&state->vertex_constants[slot][reg & 3u];
-        memcpy(cell, &words[i], 4);
-    }
-    /* One update of the counters: a word adds one to the write counter, a
-     * slot keeps the counter after its last word. */
-    state->vertex_constants_seq = seq0 + count;
-    for (u32 slot = slot_first; ; slot++) {
-        const u32 reg_last = (slot - state->transform_constant_load) * 4u + 3u;
-        const u32 i_last = reg_last < last ? reg_last - first : count - 1u;
-        state->vertex_constants_slot_seq[slot] = seq0 + i_last + 1u;
-        if (slot == slot_last) break;
-    }
-    if (!state->vertex_constants_dirty) {
-        state->vertex_constants_dirty = 1;
-        state->vertex_constants_lo = slot_first;
-        state->vertex_constants_hi = slot_first;
-    } else if (slot_first < state->vertex_constants_lo) {
-        state->vertex_constants_lo = slot_first;
-    }
-    if (slot_last > state->vertex_constants_hi) state->vertex_constants_hi = slot_last;
-    return 1;
-}
-
-/* The kind table of the methods for the counter line of the FIFO (issue 333).
- * The table itself, not a copy: rsx_dispatch_init clears it, and the ladder
- * trains its slots while the game runs. */
-const unsigned char* rsx_method_kinds(void)
-{
-    return s_kind;
-}
-
-/* The value of the kind that rsx_process_block does not pass. */
-u32 rsx_method_none_kind(void)
-{
-    return K_NONE;
-}
-
-/* FIFO block decode (issue 333): the words of one packet of the FIFO, read
- * by the caller per IO page. The method increases by step for each word
- * (type 0), or stays (type 2, step 0). rsx_process_method returns -1 at
- * once for a word whose slot is K_NONE, before it writes anything, so the
- * block path does not call it for that word. The per-word path gives the
- * same state. RSX_TRACE and RSX_METHOD_STATS count or print each word
- * inside rsx_process_method: when one is set, every word goes there.
- * *none is the number of words with the slot K_NONE, in both modes. The
- * answer is the number of calls of rsx_process_method. */
-u32 rsx_process_block(rsx_state* state, u32 method, u32 step, const unsigned char* words, u32 count, u32* none)
-{
-    static int s_trace = -1;
-    const unsigned char* kind = s_kind;
-    u32 skipped = 0;
-    if (s_trace < 0) s_trace = getenv("RSX_TRACE") ? 1 : 0;
-    for (u32 i = 0; i < count; i++, method += step, words += 4u) {
-        if (kind[method >> 2] != K_NONE) {
-            rsx_process_method(state, method, rsx_fifo_block_word(words));
-        } else {
-            skipped++;
-            if (s_trace || s_method_stats) rsx_process_method(state, method, rsx_fifo_block_word(words));
-        }
-    }
-    *none = skipped;
-    return (s_trace || s_method_stats) ? count : count - skipped;
-}
-
 int rsx_process_method(rsx_state* state, u32 method, u32 data)
 {
     /* RSX_TRACE=<N>: trace the first N methods (bare "1" keeps the old 250).
@@ -593,7 +352,6 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     { static int _rt=-1; if(_rt<0){ const char* e=getenv("RSX_TRACE");
         _rt = e ? (atoi(e) > 1 ? atoi(e) : 250) : 0; }
       if(_rt){ static int _m=0; if(_m++<_rt) fprintf(stderr,"[rsxm] method=0x%04X data=0x%08X\n", method, data); } }
-    if (s_method_stats) rsx_method_stats_word(method);
 
     /* Hot-path dispatch: transform constants, vertex attributes, textures,
      * and draw/begin-end dominate MotorStorm's RSX FIFO stream. Handle them
@@ -607,7 +365,6 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
             float f;
             memcpy(&f, &data, 4);
             state->vertex_constants[slot][lane] = f;
-            state->vertex_constants_slot_seq[slot] = ++state->vertex_constants_seq;
             if (!state->vertex_constants_dirty) {
                 state->vertex_constants_lo = slot;
                 state->vertex_constants_hi = slot;
@@ -658,38 +415,20 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     }
 
-    /* The two blocks above are the head of the ladder. The table routes every
-     * other method: K_NONE returns at once, a hot kind jumps to its handler. */
-    { const unsigned char kind = s_kind[method >> 2];
-      if (kind == K_NONE) return -1;
-      switch (kind) {
-      case K_VP_LOAD: goto lab_transform_program_load;
-      case K_VP_START: goto lab_transform_program_start;
-      case K_VP_WORD: goto lab_transform_program;
-      case K_ATTRIB: goto lab_vertex_attrib;
-      case K_TEX: goto lab_texture;
-      case K_TEX_CONTROL3: goto lab_texture_control3;
-      case K_BEGIN_END: goto lab_begin_end;
-      case K_DRAW_ARRAYS: goto lab_draw_arrays;
-      case K_DRAW_INDEX: goto lab_draw_index;
-      default: break;
-      } }
-
     /* Vertex attribute FORMAT: 0x1740..0x177C and OFFSET: 0x1680..0x16BC */
     if ((method >= 0x1740 && method < 0x1740 + RSX_MAX_VERTEX_ATTRIBS * 4) ||
         (method >= 0x1680 && method < 0x1680 + RSX_MAX_VERTEX_ATTRIBS * 4))
-        lab_vertex_attrib: return process_vertex_attrib_method(state, method, data);
+        return process_vertex_attrib_method(state, method, data);
 
     /* Texture methods: 0x1A00..0x1A00 + 16*0x20 - 1 and CONTROL3: 0x1840..0x187C */
     if (method >= 0x1A00 && method < 0x1A00 + RSX_MAX_TEXTURES * 0x20)
-        lab_texture: return process_texture_method(state, method, data);
+        return process_texture_method(state, method, data);
     if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
         method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4)
-        lab_texture_control3: return process_texture_control3(state, method, data);
+        return process_texture_control3(state, method, data);
 
     /* Draw / Begin-End */
     if (method == NV4097_SET_BEGIN_END) {
-        lab_begin_end: ;
         if (data != 0) {
             state->primitive_type = data;
             state->in_begin_end = 1;
@@ -742,7 +481,6 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     }
 
     if (method == NV4097_DRAW_ARRAYS) {
-        lab_draw_arrays: ;
         u32 first = data & 0xFFFFFF;
         u32 count = ((data >> 24) & 0xFF) + 1;
         { static int _d=0; if (_d++ < 32) fprintf(stderr, "[RSX] DRAW_ARRAYS prim=%u first=%u count=%u\n", state->primitive_type, first, count); }
@@ -769,7 +507,6 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     }
 
     if (method == NV4097_DRAW_INDEX_ARRAY) {
-        lab_draw_index: ;
         u32 first = data & 0xFFFFFF;
         u32 count = ((data >> 24) & 0xFF) + 1;
         { static int _d=0; if (_d++ < 8) fprintf(stderr, "[RSX] DRAW_INDEX_ARRAY prim=%u first=%u count=%u idxoff=0x%X dma=0x%X\n", state->primitive_type, first, count, state->index_array_offset, state->index_array_dma); }
@@ -780,56 +517,6 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     }
 
-
-    if (method == NV4097_SET_TRANSFORM_PROGRAM_LOAD) {
-        lab_transform_program_load: ;
-        /* Vertex program load slot — instruction index (each = 16 bytes).
-         * Following NV4097_SET_TRANSFORM_PROGRAM words fill from here. */
-        state->transform_program_load = data;
-        state->vp_ucode_write = data * 16;
-        state->shader_dirty = 1;
-        return 0;
-    }
-
-    if (method == NV4097_SET_TRANSFORM_PROGRAM_START) {
-        lab_transform_program_start: ;
-        if (state->transform_program_start != data) state->vp_dirty = 1;
-        state->transform_program_start = data;
-        state->shader_dirty = 1;
-        return 0;
-    }
-
-    /* NV4097_SET_TRANSFORM_PROGRAM[0..31] — a run of 32-bit vertex-program
-     * microcode words appended at the current write cursor. Capture them so the
-     * backend can decompile the real VP (4 words = one NV40 instruction). */
-    if (method >= NV4097_SET_TRANSFORM_PROGRAM &&
-        method <  NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
-        lab_transform_program: ;
-        u32 w = state->vp_ucode_write;
-        if (w + 4 <= sizeof(state->vp_ucode)) {
-            /* data is host-endian already; store as little-endian bytes. */
-            state->vp_ucode[w+0] = (u8)(data);
-            state->vp_ucode[w+1] = (u8)(data >> 8);
-            state->vp_ucode[w+2] = (u8)(data >> 16);
-            state->vp_ucode[w+3] = (u8)(data >> 24);
-            state->vp_ucode_write = w + 4;
-            if (w + 4 > state->vp_ucode_bytes) state->vp_ucode_bytes = w + 4;
-            state->vp_ucode_epoch = ++s_vp_ucode_epoch;
-            state->vp_dirty = 1;
-        }
-        return 0;
-    }
-
-    return rsx_process_method_cold(state, method, data);
-}
-
-/* The rest of the ladder of rsx_process_method, after the hot methods.
- * Its own function: the register saves of this code stay out of the path
- * of the hot methods. check_rsx_decode_table.py holds it equal to the
- * ladder of one function. It stands after the hot function, so the packet
- * section before rsx_process_method stays one block. */
-static RSX_COLD_NOINLINE int rsx_process_method_cold(rsx_state* state, u32 method, u32 data)
-{
     /* Back-end write label / semaphore (cellGcmSetWriteBackEndLabel): the RSX
      * writes a value to a report/label the CPU polls for CPU<->RSX sync (double
      * buffering). Real hardware DOES this; without it the game's frame-fence
@@ -854,12 +541,14 @@ static RSX_COLD_NOINLINE int rsx_process_method_cold(rsx_state* state, u32 metho
          * 0x00010000 != 1 and spun forever (gcm/cube sample hang after init).
          * Apply the same swap the hardware does so the pre-swap cancels out. */
         u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
+        rsx_before_progress(RSX_PROGRESS_LABEL);
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
         { static int _l=0; if(_l++<8) fprintf(stderr,"[RSX] label write @0x%08X = 0x%08X (sync fence, raw 0x%08X)\n", VM_HLE_INJECT_BASE+(s_sem_off&0xFFFFFF), val, data); }
         return 0;
       }
       if (method == 0x1D74) {
         extern void vm_write32(uint32_t a, uint32_t v);
+        rsx_before_progress(RSX_PROGRESS_LABEL);
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
         return 0;
       } }
@@ -867,7 +556,7 @@ static RSX_COLD_NOINLINE int rsx_process_method_cold(rsx_state* state, u32 metho
         method == NV4097_SET_CONTEXT_DMA_COLOR_C || method == NV4097_SET_CONTEXT_DMA_COLOR_D ||
         (method >= 0x200 && method <= 0x23C) ||
         (method >= 0x280 && method <= 0x28C))
-        return rsx_train_none(method, process_surface_method(state, method, data));
+        return process_surface_method(state, method, data);
 
 
     /* Vertex texture units: 0x0900..0x097C */
@@ -1102,6 +791,41 @@ static RSX_COLD_NOINLINE int rsx_process_method_cold(rsx_state* state, u32 metho
         state->shader_dirty = 1;
         return 0;
     }
+    if (method == NV4097_SET_TRANSFORM_PROGRAM_LOAD) {
+        /* Vertex program load slot — instruction index (each = 16 bytes).
+         * Following NV4097_SET_TRANSFORM_PROGRAM words fill from here. */
+        state->transform_program_load = data;
+        state->vp_ucode_write = data * 16;
+        state->shader_dirty = 1;
+        return 0;
+    }
+
+    if (method == NV4097_SET_TRANSFORM_PROGRAM_START) {
+        if (state->transform_program_start != data) state->vp_dirty = 1;
+        state->transform_program_start = data;
+        state->shader_dirty = 1;
+        return 0;
+    }
+
+    /* NV4097_SET_TRANSFORM_PROGRAM[0..31] — a run of 32-bit vertex-program
+     * microcode words appended at the current write cursor. Capture them so the
+     * backend can decompile the real VP (4 words = one NV40 instruction). */
+    if (method >= NV4097_SET_TRANSFORM_PROGRAM &&
+        method <  NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
+        u32 w = state->vp_ucode_write;
+        if (w + 4 <= sizeof(state->vp_ucode)) {
+            /* data is host-endian already; store as little-endian bytes. */
+            state->vp_ucode[w+0] = (u8)(data);
+            state->vp_ucode[w+1] = (u8)(data >> 8);
+            state->vp_ucode[w+2] = (u8)(data >> 16);
+            state->vp_ucode[w+3] = (u8)(data >> 24);
+            state->vp_ucode_write = w + 4;
+            if (w + 4 > state->vp_ucode_bytes) state->vp_ucode_bytes = w + 4;
+            { static u64 s_vp_ucode_epoch; state->vp_ucode_epoch = ++s_vp_ucode_epoch; }
+            state->vp_dirty = 1;
+        }
+        return 0;
+    }
     if (method == NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK) {
         state->vertex_attrib_output_mask = data;
         return 0;
@@ -1225,6 +949,7 @@ static RSX_COLD_NOINLINE int rsx_process_method_cold(rsx_state* state, u32 metho
      * GCM control register can report completion back to the guest and unblock
      * the spin. Class 0 (software) method, no subchannel state needed here. */
     if (method == 0x0050) {
+        rsx_before_progress(RSX_PROGRESS_REFERENCE);
         g_rsx_last_reference = data;
         return 0;
     }
@@ -1233,8 +958,7 @@ static RSX_COLD_NOINLINE int rsx_process_method_cold(rsx_state* state, u32 metho
      * The draw engine handles the actual present; suppress the unknown log. */
     if (method == 0xE920 || method == 0xE924) return 0;
 
-    /* Unrecognized method -- log in debug builds. Every block above returns,
-     * so this method has no handler: the next word of it returns at once. */
+    /* Unrecognized method -- log in debug builds */
 #ifndef NDEBUG
     static int s_unknown_count = 0;
     if (s_unknown_count < 50) {
@@ -1242,7 +966,6 @@ static RSX_COLD_NOINLINE int rsx_process_method_cold(rsx_state* state, u32 metho
         s_unknown_count++;
     }
 #endif
-    if (s_decode_table) s_kind[method >> 2] = K_NONE;
 
     return -1;
 }

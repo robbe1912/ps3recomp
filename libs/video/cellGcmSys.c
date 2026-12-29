@@ -15,22 +15,10 @@
 #include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 (translate + byte-swap, OOB-safe) */
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
-#include "../../runtime/syscalls/sys_timer.h"   /* lv2_sync_wake (GCM sync wait) */
 #include "rsx_commands.h"                    /* rsx_state, rsx_process_command_buffer */
-#include "rsx_fifo_block.h"                   /* rsx_fifo_block_read -- the FIFO block decode */
-#include "ps3emu/endian.h"                     /* ps3_bswap32 */
-#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
-#include "rsx_d3d12_backend.h"               /* rsx_d3d12_submit_native_pass, compare mode (issue 333) */
-#include "motorstorm/native_draw_list.h"    /* the producer -> consumer ABI of the native shadow pass */
-#endif
 #include "../../include/ps3emu/guest_call.h" /* g_ps3_guest_caller for direct handler dispatch */
 #include "rsx_fps_stats.h"                   /* FPS_STATS=1 flip-rate counter */
-#ifdef MOTORSTORM_MAIN_SPLIT
-#include "motorstorm/main_split.h"    /* MS_MAIN_SPLIT: the flip wait section */
-#endif
 #include "rsx_env_once.h"                   /* read-once debug switches on hot paths */
-#define RSX_FIFO_FAULT_HISTORY
-#include "rsx_fifo_fault.h"                 /* GCM_FIFO_FAULT: the PSO hook of the fault record */
 
 /* Guest EA of the GCM context (begin/end/current/callback) the title writes its
  * command stream into; recorded by cellGcmSetupContext, drained by the RSX. */
@@ -196,20 +184,6 @@ static void flip_lat_edge(u64* edge, u64 now)
  *                        the title through every present, so one slow present
  *                        (225 ms in a traced race) became a ~340 ms frame;
  *                        the beat never waited for the present either.
- * GCM_FLIP_WAIT_HOLD=1   the 64 waits of cellGcmSetWaitFlip do not count
- *                        while a drain pass is open. The frame clock runs the
- *                        beat and the take on the thread of the drain, so a
- *                        long pass (pipeline creation in a cold start) is a
- *                        busy ticker, not a missed beat. Measured in the Deck
- *                        run of issue 559: a drain pass of 6189.6 ms, a guest
- *                        PUT inside that pass, and a bad JUMP at t
- *                        175092687946 us from IO 0x001728E0. [INFERENCE] The
- *                        cap ended the wait inside the pass, and the PUT of
- *                        the next kick overwrote the list the walker read. A
- *                        record with put0, pub_lr and pub_tid (GCM_FIFO_FAULT)
- *                        can confirm or refute that chain. The count runs as
- *                        before once the pass closes. A pass that never
- *                        closes holds the wait, as it holds rendering.
  * GCM_FLIP_LIMIT_FPS=<N>  turns both on and holds the present of a frame
  *                        that came early to 1 / N s a frame (see
  *                        cellGcm_flip_limit_fps).
@@ -271,7 +245,6 @@ static int gcm_flip_switch(_Atomic int* value, const char* name)
 }
 static int gcm_flip_prompt(void) { static _Atomic int value = -1; return gcm_flip_switch(&value, "GCM_FLIP_PROMPT"); }
 static int gcm_flip_at_take(void) { static _Atomic int value = -1; return gcm_flip_switch(&value, "GCM_FLIP_AT_TAKE"); }
-static int gcm_flip_wait_hold(void) { return rsx_env_once("GCM_FLIP_WAIT_HOLD") != NULL; }
 /* Caller holds s_flip_lock through the corresponding status/frame publication. */
 static void gcm_flip_wait_opened(void)
 {
@@ -588,142 +561,6 @@ static u32 s_labels[CELL_GCM_MAX_LABEL_COUNT];
  * wait for the RSX to catch up before recycling the ring (else the frame's
  * just-written commands are lost). Updated in cellGcm_rsx_process_fifo. */
 volatile u32 g_gcm_fifo_drained_ea = 0;
-/* 1: the last drain pass ended parked (self-JUMP or on a semaphore acquire)
- * or stopped (bad branch, no IO mapping). 0: the drain is live and resumes
- * without the producer (a pass runs, a handler or the flip holds it). Only
- * the walker writes it and only the recycle reads it, with the C11 atomic
- * operations of this file. */
-static _Atomic u32 s_fifo_park = 0;
-/* NULL while the drain consumer can run. The owner of the drain thread
- * publishes one reason when the consumer is unavailable for the rest of the
- * process: the backend init failed, the window closed, the drain thread was
- * not started or ended. The first reason stays. Only the recycle reads it. */
-static _Atomic(const char*) s_fifo_consumer_why = NULL;
-/* 1 while a drain pass runs: the walker sets it before its put read and
- * clears it after it publishes the drained position of the pass. The recycle
- * and GCM_FLIP_WAIT_HOLD=1 read it in their waits. Only the walker writes it,
- * with the C11 atomic operations of this file. */
-static _Atomic u32 s_fifo_pass_open = 0;
-
-/* The guest wait for the reference of its kick (issue 559, round 5).
- * GcKernel::SyncPreviousFrameInternal polls the reference every 30 us and
- * ends at its own budget of four seconds: it prints "GcKernel::Present()
- * Timeout!" and runs the callback of the timeout. In a cold start the frame
- * clock thread is still inside the drain pass that publishes that reference
- * (shader compilation), so the guest ends a wait that the host was about to
- * complete. The binding of the game (native_game_binding.py, contract
- * GCM_REF_WAIT) puts the two wrappers below at the two lifted call sites of
- * the clock read of the wait. Each wrapper gets the clock of the guest.
- *
- * GCM_REF_WAIT_HOLD=1 (opt-in, read once, default off). While a drain pass
- *   is open (the flag the flip wait hold reads), the ticks since the last
- *   clock read of the wait do not count: the poll wrapper returns the clock
- *   less those ticks. The wait ends when the reference passes.
- * GCM_REF_WAIT_CAP_MS=<n>. The wall time of one wait, from its start read,
- *   at which the hold ends (default 60000; 1000 to 600000). One line, then
- *   the guest loop takes its own path: with the default cap its budget is
- *   over. Another value prints one line and stops the run.
- * One line per wait of 400 ms or more. It prints at the start read of the
- *   next wait of the same thread: "[GCMREF] wait ms=<n> held=<0|1>
- *   pass_open_ms=<n> cap=<ms>".
- * With GCM_FIFO_FAULT=1 the record why=ref-wait follows the wait of one
- *   thread: it prints when the ticks that count cover four seconds.
- * With the switch off each wrapper returns the clock it was given: no clock
- * read, no state and no line. */
-#define GCM_REF_WAIT_TB_HZ 79800000ull   /* PS3_TIMEBASE_FREQ of sys_timer.h; this unit does not include it */
-#define GCM_REF_WAIT_TICKS_PER_MS (GCM_REF_WAIT_TB_HZ / 1000u)
-#ifndef GCM_REF_WAIT_LINE_MS
-#define GCM_REF_WAIT_LINE_MS 400u        /* one line per wait of this length or more */
-#endif
-#define GCM_REF_WAIT_CAP_MS_DEFAULT 60000u
-#define GCM_REF_WAIT_CAP_MS_MIN 1000u
-#define GCM_REF_WAIT_CAP_MS_MAX 600000u
-typedef struct {
-    uint64_t start, last;   /* the clock of the guest at the start read and at the last poll read */
-    uint64_t held;          /* the ticks since the last read, of the reads taken while a pass was open */
-    uint64_t cap;           /* the cap of the wait in ticks */
-    int active, capped, reported;
-} gcm_ref_wait_t;
-static PPU_THREAD_LOCAL gcm_ref_wait_t t_ref_wait;
-static int gcm_ref_hold_on(void) { return rsx_env_once("GCM_REF_WAIT_HOLD") != NULL; }
-
-/* The cap of one wait in ticks of the guest. The value is read once. A value
- * outside 1000 to 600000 prints one line and stops the run. */
-static uint64_t gcm_ref_wait_cap(void)
-{
-    static _Atomic uint64_t cap = 0;    /* 0 until the first read */
-    uint64_t ticks = atomic_load_explicit(&cap, memory_order_acquire);
-    const char* value;
-    char* end;
-    unsigned long long ms;
-    if (ticks) return ticks;
-    value = rsx_env_once("GCM_REF_WAIT_CAP_MS");
-    ms = value ? strtoull(value, &end, 10) : GCM_REF_WAIT_CAP_MS_DEFAULT;
-    if (value && (*value < '0' || *value > '9' || *end != 0 ||
-                  ms < GCM_REF_WAIT_CAP_MS_MIN || ms > GCM_REF_WAIT_CAP_MS_MAX)) {
-        fprintf(stderr, "[GCMREF] invalid GCM_REF_WAIT_CAP_MS; use 1000 to 600000\n");
-        abort();
-    }
-    ticks = ms * GCM_REF_WAIT_TICKS_PER_MS;
-    atomic_store_explicit(&cap, ticks, memory_order_release);
-    return ticks;
-}
-
-/* The ticks of a wait that count for the guest: the clock of its last poll
- * read less the start and the held ticks. */
-static uint64_t gcm_ref_wait_counting(const gcm_ref_wait_t* w)
-{
-    return w->last - w->start - (w->capped ? 0 : w->held);
-}
-
-/* The start read of a wait. The open wait of this thread ended at its last
- * poll read: a wait of GCM_REF_WAIT_LINE_MS or more gets its line. Returns
- * the clock of the guest. */
-uint64_t cellGcm_ref_wait_start(uint64_t (*now)(void))
-{
-    gcm_ref_wait_t* w = &t_ref_wait;
-    unsigned long long ms;
-    uint64_t t;
-    if (!gcm_ref_hold_on()) return now();
-    t = now();
-    ms = (w->last - w->start) / GCM_REF_WAIT_TICKS_PER_MS;
-    if (w->active && ms >= GCM_REF_WAIT_LINE_MS)
-        fprintf(stderr, "[GCMREF] wait ms=%llu held=%d pass_open_ms=%llu cap=%llu\n", ms, w->held != 0,
-                (unsigned long long)(w->held / GCM_REF_WAIT_TICKS_PER_MS),
-                (unsigned long long)(w->cap / GCM_REF_WAIT_TICKS_PER_MS));
-    memset(w, 0, sizeof *w);
-    w->start = w->last = t;
-    w->cap = gcm_ref_wait_cap();
-    w->active = 1;
-    return t;
-}
-
-/* A poll read of a wait: one per turn of the lifted loop, after its sleep of
- * 30 us. The ticks since the last read do not count while a pass is open.
- * The hold ends at the cap: one line, then the clock of the guest as it is. */
-uint64_t cellGcm_ref_wait_poll(uint64_t (*now)(void))
-{
-    gcm_ref_wait_t* w = &t_ref_wait;
-    uint64_t t;
-    int open;
-    if (!gcm_ref_hold_on()) return now();
-    t = now();
-    open = atomic_load_explicit(&s_fifo_pass_open, memory_order_relaxed) != 0;
-    if (open) w->held += t - w->last;
-    w->last = t;
-    if (open && !w->capped && t - w->start >= w->cap) {
-        w->capped = 1;
-        fprintf(stderr, "[GCMREF] wait cap reached after %llu ms: pass still open\n",
-                (unsigned long long)((t - w->start) / GCM_REF_WAIT_TICKS_PER_MS));
-    }
-    return w->capped ? t : t - w->held;
-}
-
-void cellGcm_fifo_consumer_unavailable(const char* why)
-{
-    const char* none = NULL;
-    atomic_compare_exchange_strong(&s_fifo_consumer_why, &none, why);
-}
 
 /* The guest variable cellGcmInit's ctx_out pointed at -- the title's own
  * gCellGcmCurrentContext. A title that switches to a command buffer of its own
@@ -994,19 +831,9 @@ void cellGcmSetFlipMode(u32 mode)
     s_flip_mode = mode;
 }
 
-#ifndef GCM_FLIP_WAIT_ITERS
-#define GCM_FLIP_WAIT_ITERS 64      /* bounded waits of one cellGcmSetWaitFlip (a missed beat) */
-#endif
-#ifndef GCM_FLIP_WAIT_MS
-#define GCM_FLIP_WAIT_MS 33         /* milliseconds of one wait */
-#endif
-
 /* NID: 0xC44D8F34 */
 void cellGcmSetWaitFlip(void)
 {
-#ifdef MOTORSTORM_MAIN_SPLIT
-    main_split_enter(MS_SPLIT_FLIP);   /* MS_MAIN_SPLIT=1: the wait for the flip */
-#endif
     /* Block until the pending flip completes (the present thread marks it done
      * via cellGcmTickFlip, ~once per display refresh). This throttles the title
      * to vsync; without it the guest loops unthrottled and many frames batch
@@ -1024,33 +851,25 @@ void cellGcmSetWaitFlip(void)
     const u64 lat_enter = lat ? get_timestamp_ns() : 0;
     unsigned lat_timeouts = 0;
     const int prompt = gcm_flip_prompt();
-    const int hold = gcm_flip_wait_hold();   /* GCM_FLIP_WAIT_HOLD=1: an open drain pass keeps the wait */
 #ifdef _WIN32
     HANDLE ev = gcm_flip_done_event();
-    for (int i = 0; i < GCM_FLIP_WAIT_ITERS && gcm_flip_waiting(generation); ) {
+    for (int i = 0; i < 64 && gcm_flip_waiting(generation); i++) {
         if (prompt) { ppu_gcm_pump(); if (!gcm_flip_waiting(generation)) break; }
-        if (ev) { if (WaitForSingleObject(ev, GCM_FLIP_WAIT_MS) == WAIT_TIMEOUT) lat_timeouts++; }
+        if (ev) { if (WaitForSingleObject(ev, 33) == WAIT_TIMEOUT) lat_timeouts++; }
         else gcm_sleep1_precise();
-        if (hold && atomic_load_explicit(&s_fifo_pass_open, memory_order_relaxed)) continue;
-        i++;
     }
 #else
     /* elsewhere: runtime/platform/win32_compat.h provides Sleep() */
-    for (int i = 0; i < GCM_FLIP_WAIT_ITERS && gcm_flip_waiting(generation); ) {
+    for (int i = 0; i < 64 && gcm_flip_waiting(generation); i++) {
         if (prompt) { ppu_gcm_pump(); if (!gcm_flip_waiting(generation)) break; }
         Sleep(1);
         lat_timeouts++;
-        if (hold && atomic_load_explicit(&s_fifo_pass_open, memory_order_relaxed)) continue;
-        i++;
     }
 #endif
     if (lat) flip_lat_wait_done(lat_enter, get_timestamp_ns(), lat_timeouts);
     AcquireSRWLockExclusive(&s_flip_lock);
     if (s_flip_wait_gen == generation) s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
     ReleaseSRWLockExclusive(&s_flip_lock);
-#ifdef MOTORSTORM_MAIN_SPLIT
-    main_split_leave();
-#endif
 }
 
 /* NID: 0xDF6476BD. The same wait without libgcm's command-buffer space check;
@@ -1121,10 +940,8 @@ static atomic_flag s_gcm_pumping = ATOMIC_FLAG_INIT;
 
 /* Caller holds s_flip_lock. A pending bit only wakes the pump; the tagged
  * payload determines which wait may actually be completed. */
-static void gcm_fault_flip(unsigned kind, unsigned generation);
 static void gcm_flip_queue_locked(void)
 {
-    gcm_fault_flip(1u, s_flip_wait_gen);
     s_flip_pending_gen = s_flip_wait_gen;
     s_flip_completion_pending = 1;
     GCM_PENDING_SET(2);
@@ -1183,9 +1000,6 @@ void ppu_gcm_pump(void)
 {
     if (!GCM_PENDING_PEEK() && !GCM_USER_PENDING_PEEK()) return;
     if (!GCM_PUMP_TRY_ENTER()) return;
-#ifdef MOTORSTORM_MAIN_SPLIT
-    const int split_part = main_split_part_enter(MS_PART_HOST);   /* MS_RENDER_SPLIT: the handlers the pump delivers */
-#endif
     long p = (long)GCM_PENDING_TAKE();
     u64 user = GCM_USER_PENDING_TAKE();
     /* GCM_PUMP_DBG=1: how often each guest handler is actually delivered. */
@@ -1215,9 +1029,6 @@ void ppu_gcm_pump(void)
         if (s_user_handler_opd && g_ps3_guest_caller)
             g_ps3_guest_caller(s_user_handler_opd, (uint64_t)cmd, 0, 0, 0, 0, 0, 0, 0);
     }
-#ifdef MOTORSTORM_MAIN_SPLIT
-    main_split_part_leave(split_part);
-#endif
     GCM_PUMP_LEAVE();
 }
 
@@ -1335,7 +1146,6 @@ static int gcm_flip_complete_taken_locked(u64 min_interval_ns)
     const u64 now = get_timestamp_ns();
     if (now - s_flip_last_complete_ns < min_interval_ns) return 0;   /* keep the vblank cap */
     gcm_flip_publish(now);
-    gcm_fault_flip(3u, s_flip_wait_gen);
     return 1;
 }
 
@@ -1363,75 +1173,6 @@ static u32 gcm_io2ea(u32 io)
     u16 ea_page = s_ea_address_table[page];
     if (ea_page == 0xFFFF) return 0;
     return ((u32)ea_page << 20) | (io & 0xFFFFFu);
-}
-
-/* FIFO block decode (issue 333). The drain reads the words of one packet of
- * subchannel 0 in parts of one IO page, then rsx_process_block gives each
- * word with a method to rsx_process_method. RSX_FIFO_BLOCK=0 keeps the path
- * of one address and one read for each word, and one call for each word.
- * The compare producer of the native shadow pass keeps that path too. */
-/* The big-endian words of one block of the FIFO at ea: n words in host
- * order in out. One read for the block. */
-static void gcm_fifo_read(u32 ea, u32* out, u32 n)
-{
-    const u8* p = vm_read_pointer(ea, n * 4u);
-    for (u32 i = 0; i < n; i++) out[i] = rsx_fifo_block_word(p + i * 4u);
-}
-
-/* Counter line [fifocnt] (issue 333), one per flip, for the A/B of the Deck.
- * words: the words that reach a method of the drain. passed: the words with
- * a method (the slot of the method is not K_NONE). unknown: the words without
- * one. calls: the calls of rsx_process_method. The per-word path calls
- * rsx_process_method for every word; the block path does not call it for an
- * unknown word. Only the thread of the drain touches the counters. */
-static unsigned long long s_fc_words, s_fc_passed, s_fc_unknown, s_fc_calls;
-
-/* A direct flip (gcm_flip_request with !in_fifo, for example the import
- * cellGcmSetFlip) writes no flip word, so the drain does not reach the 0xFEAD
- * case. The thread of the flip only sets this flag (release). The thread of
- * the drain prints the line and resets the counters when it takes the flag
- * (gcm_fc_direct_line, acq_rel): the flag is all the two threads share, and
- * the counters of a line are whole. */
-static _Atomic int s_fc_direct_flip = 0;
-
-/* The per-word path counts one word before its call. */
-static void gcm_fc_word(u32 method)
-{
-    static u32 none = 0;
-    ++s_fc_words;
-    ++s_fc_calls;
-    if (!none) none = rsx_method_none_kind();
-    if (rsx_method_kinds()[method >> 2] == none) ++s_fc_unknown;
-    else ++s_fc_passed;
-}
-
-static void gcm_fc_line(void)
-{
-    fprintf(stderr, "[fifocnt] words=%llu passed=%llu unknown=%llu calls=%llu\n",
-            s_fc_words, s_fc_passed, s_fc_unknown, s_fc_calls);
-    fflush(stderr);
-    s_fc_words = s_fc_passed = s_fc_unknown = s_fc_calls = 0;
-}
-
-/* The line of a flip that set the flag, once. The thread of the drain calls
- * this at the start and at the end of a drain pass. */
-static void gcm_fc_direct_line(void)
-{
-    if (atomic_exchange_explicit(&s_fc_direct_flip, 0, memory_order_acq_rel)) gcm_fc_line();
-}
-
-/* One packet of the FIFO whose words lie in one IO page (the caller holds
- * base_ea): one read, then rsx_process_block. step is 4 for a packet with
- * increasing methods (type 0) and 0 for a packet with one method (type 2).
- * A packet across two IO pages keeps the path of one address for each word
- * in the caller. */
-static void gcm_fifo_block(rsx_state* state, u32 ea, u32 count, u32 method, u32 step)
-{
-    u32 none = 0;
-    s_fc_calls += rsx_process_block(state, method, step, vm_read_pointer(ea, count * 4u), count, &none);
-    s_fc_words += count;
-    s_fc_unknown += none;
-    s_fc_passed += count - none;
 }
 
 /* RSX get pointer (IO offset) + one-deep CALL return slot. The FIFO-wrap
@@ -1777,6 +1518,7 @@ static void nv3089_blit(void)
 
 static void gcm_2d_method(u32 subch, u32 method, u32 data)
 {
+    rsx_before_progress(RSX_PROGRESS_GUEST_WRITE);
     /* GCM2D_TRACE=1: histogram of (subchannel, method) actually seen. The
      * subchannel a title binds each 2D object to is libgcm-version-specific and
      * SET_OBJECT binds are not tracked, so state landing on an unexpected
@@ -1920,8 +1662,6 @@ int cellGcm_take_flip_pending_synced(void)
     ReleaseSRWLockExclusive(&s_flip_lock);
     cellGcm_flip_lat_present(0);
     gcm_flip_complete_taken(gcm_flip_min_interval_ns());
-    /* PS3_TIMEBASE_PIN=1: the guest clock starts at the first guest frame. */
-    lv2_timebase_frame();
     return 1;
 }
 
@@ -1976,47 +1716,19 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
 #define GCM_TRACE_N 64
 static u32 s_tr_off[GCM_TRACE_N], s_tr_w[GCM_TRACE_N];
 static u32 s_tr_i = 0;
-/* The ring is written only with GCM_RECDBG, the switch of its one reader.
- * The three stores cost time on each word of the race (issue 333). The
- * walker reads the switch once, before its loop. */
-static int s_tr_on = 0;
 
-
-/* The ring of the last consumed words, oldest first, each with the decode the
- * walker gave it. The tail names the control words and the end of a method
- * batch. Every other type is an unknown word: the walker skips one word. */
-static void gcm_fifo_trace_dump(void)
-{
-    /* valid entries are written; the oldest is valid slots behind the index. */
-    u32 valid = s_tr_i < GCM_TRACE_N ? s_tr_i : GCM_TRACE_N;   /* a zero word is consumed too */
-    u32 oldest = (s_tr_i + GCM_TRACE_N - valid) % GCM_TRACE_N;
-    for (u32 t = 0; t < valid; t++) {
-        u32 k = (oldest + t) % GCM_TRACE_N;
-        u32 io = s_tr_off[k], w = s_tr_w[k], type = w >> 29;
-        fprintf(stderr, "[FIFOSTEP] io=%08X w=%08X  type=%u method=0x%04X count=%u",
-                io, w, type, w & 0x1FFCu, (w >> 18) & 0x7FFu);
-        if ((w & 0xFFFF0000u) == 0xFEAD0000u)
-            fprintf(stderr, " flip\n");
-        else if (type == 1u) {
-            u32 tgt = w & 0x1FFFFFFCu;
-            if (tgt == io) fprintf(stderr, " jump-park\n");
-            else fprintf(stderr, " jump=%08X\n", tgt);
-        } else if ((w & 3u) == 2u)
-            fprintf(stderr, " call=%08X\n", w & 0x1FFFFFFCu);
-        else if (w == 0x00020000u)
-            fprintf(stderr, " ret\n");
-        else if (type == 0u || type == 2u)
-            fprintf(stderr, " sub=%u end=%08X\n", (w >> 13) & 7u, io + 4u + ((w >> 18) & 0x7FFu) * 4u);
-        else
-            fprintf(stderr, " skipped: one word\n");
-    }
-}
 
 static void gcm_fifo_dump_around(u32 getoff)
 {
     static int d = 0;
     if (!rsx_env_once("GCM_RECDBG") || d++ >= 3) return;
-    gcm_fifo_trace_dump();
+    for (u32 t = 0; t < GCM_TRACE_N; t++) {
+        u32 k = (s_tr_i + t) % GCM_TRACE_N;
+        if (!s_tr_w[k]) continue;
+        u32 w = s_tr_w[k];
+        fprintf(stderr, "[FIFOSTEP] io=%08X w=%08X  type=%u method=0x%04X count=%u\n",
+                s_tr_off[k], w, w >> 29, w & 0x1FFCu, (w >> 18) & 0x7FFu);
+    }
     for (int k = -20; k <= 2; k++) {
         u32 io = getoff + (u32)(k * 4);
         u32 ea = gcm_io2ea(io);
@@ -2061,7 +1773,6 @@ static void gcm_ref_publish_one(void)
     u32 h = s_ref_qhead;
     if (h == s_ref_qtail) return;
     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, s_ref_q[h % GCM_REF_QLEN]);
-    lv2_sync_wake();   /* GCM_SYNC_WAIT: after the write, a woken reader sees this reference */
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
      * when redirected, so its interleaving with an stderr probe is not a
      * timeline. Same stream = same ordering. */
@@ -2197,213 +1908,6 @@ int cellGcm_fifo_ready(void)
  * order). TryAcquire: a contended poll just reads the current ref. */
 static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;
 
-/* GCM_FIFO_FAULT=1: the FIFO fault diagnostic, default off. One record at the
- * first bad branch, at the first semaphore release whose offset breaks the
- * libgcm contract and at the first reference wait of four seconds (the budget
- * of GcKernel::Present). The record prints the put and get range, the last
- * consumed words with their decode, the last method batch and the state of
- * the PSO window. The walker takes the same branches with the switch off. */
-#ifndef GCM_FAULT_MAX
-#define GCM_FAULT_MAX 4                      /* records per trigger and per process */
-#endif
-#ifndef GCM_FAULT_WAIT_US
-#define GCM_FAULT_WAIT_US 4000000ull         /* reference polls of one storm: a Present timeout */
-#endif
-#ifndef GCM_FAULT_POLL_GAP_US
-#define GCM_FAULT_POLL_GAP_US 100000ull      /* a storm ends after this silence */
-#endif
-static atomic_int s_fault_on = -1;
-static unsigned long long s_fault_pass_start_us, s_fault_pass_end_us;
-static u32 s_fault_pass_put;                 /* the put of the pass (put0 of the record) */
-static const char* s_fault_why = "none";
-static u32 s_fault_batch_io, s_fault_batch_count;
-static u32 s_fault_sem_off;
-static void gcm_fifo_fault(const char* why, int walker, int trigger);
-
-static int gcm_fault_on(void)
-{
-    if (s_fault_on < 0) {
-        s_fault_on = rsx_env_once("GCM_FIFO_FAULT") ? 1 : 0;
-        if (s_fault_on) s_fault_pass_start_us = s_fault_pass_end_us = ps3_qpc_us();
-    }
-    return s_fault_on;
-}
-
-static rsx_fifo_history s_fault_history;
-static SRWLOCK s_fault_history_lock = SRWLOCK_INIT;
-
-/* Lock order: FIFO or flip lock -> history lock. A guest observer takes only
- * the history lock. No history reader calls the renderer or the guest. */
-static void gcm_fault_flip(unsigned kind, unsigned generation)
-{
-    if (s_fault_on <= 0) return;
-    AcquireSRWLockExclusive(&s_fault_history_lock);
-    rsx_fifo_history_flip(&s_fault_history, kind, generation, ps3_qpc_us());
-    ReleaseSRWLockExclusive(&s_fault_history_lock);
-}
-static void gcm_fault_word(u32 io, u32 word)
-{
-    rsx_fifo_history_word(&s_fault_history, io, word); /* caller holds the FIFO lock */
-}
-static void gcm_fault_branch(u32 io, u32 word, u32 put)
-{
-    AcquireSRWLockExclusive(&s_fault_history_lock);
-    rsx_fifo_history_branch(&s_fault_history, io, word & 0x1FFFFFFCu, word, put, ps3_qpc_us());
-    ReleaseSRWLockExclusive(&s_fault_history_lock);
-}
-static void gcm_fault_put(u32 put)
-{
-    AcquireSRWLockExclusive(&s_fault_history_lock);
-    const u32 n = s_fault_history.put_count;
-    if (!n || s_fault_history.puts[(n - 1u) % 8u].put != put)
-        rsx_fifo_history_put(&s_fault_history, put, 0, 0, ps3_qpc_us(), 0, 0u);
-    ReleaseSRWLockExclusive(&s_fault_history_lock);
-}
-
-/* The verified game wrappers call this after the original. kind 1 records
- * the returned PUT of KickAndDisplayRenderTarget only if it published PUT.
- * kind 2 counts an exact Present-timeout event identified by the game wrapper.
- * No game-specific code changes FIFO decisions. No observer clock or counter
- * is read while the cached switch is off. A completed publisher is evidence,
- * not proof that its caller wrote every byte of the command range. */
-int cellGcm_fifo_fault_enabled(void) { return s_fault_on > 0; }
-
-void cellGcm_fifo_fault_guest(unsigned kind, u32 lr, u32 a, u32 b, u32 c)
-{
-    if (s_fault_on <= 0) return;
-    AcquireSRWLockExclusive(&s_fault_history_lock);
-    if (kind == 1u && !b) {
-        rsx_fifo_history_put(&s_fault_history, a, lr, 1u, ps3_qpc_us(), c, (u32)GetCurrentThreadId());
-    } else if (kind == 2u) {
-        rsx_fifo_history_timeout(&s_fault_history, c);
-    } else if (kind == 3u) {
-        rsx_fifo_history_emit(&s_fault_history, a, b, lr, ps3_qpc_us());
-    }
-    ReleaseSRWLockExclusive(&s_fault_history_lock);
-}
-
-/* The last method batch word the walker met and the count it gave the batch.
- * The end of the batch is batch_io + 4 + batch_count * 4. The payload scan
- * follows both paths of the walker. It finds the NV4097 semaphore pair: the
- * release must use the offset of its address method (libgcm: index << 4). A
- * release with an offset whose low nibble is set means that the walker read
- * data words as commands. */
-static void gcm_fault_batch(u32 io, u32 w)
-{
-    u32 type = w >> 29, method, count, i;
-    if ((type != 0u && type != 2u) || (w & 3u) == 2u || w == 0x00020000u) return;
-    method = w & 0x1FFCu; count = (w >> 18) & 0x7FFu;
-    s_fault_batch_io = io;
-    s_fault_batch_count = count;
-    for (i = 0; i < count; i++) {
-        u32 m = type == 0u ? method + i * 4u : method;
-        u32 ea = gcm_io2ea(io + 4u + i * 4u);
-        if (ea) gcm_fault_word(io + 4u + i * 4u, vm_read32(ea));
-        if (m == 0x1D6Cu) s_fault_sem_off = ea ? vm_read32(ea) : 0u;
-        else if ((m == 0x1D70u || m == 0x1D74u) && (s_fault_sem_off & 0xFu))
-            gcm_fifo_fault("sema-offset", 1, 1);
-    }
-}
-
-/* The reference polls of the guest threads. One record when the polls of one
- * storm cover four seconds. With GCM_REF_WAIT_HOLD=1 the polls of all guest
- * threads are not one wait: the record follows the wait of the calling thread
- * and prints when the ticks that count cover four seconds, the budget of the
- * guest. A poll outside a wait does not count there. */
-static void gcm_fault_ref_poll(void)
-{
-    static unsigned long long first = 0, last = 0;
-    static unsigned n = 0;
-    static int reported = 0;
-    int over;
-    if (gcm_ref_hold_on()) {
-        gcm_ref_wait_t* w = &t_ref_wait;
-        over = w->active && !w->reported &&
-               gcm_ref_wait_counting(w) >= (GCM_FAULT_WAIT_US / 1000u) * GCM_REF_WAIT_TICKS_PER_MS;
-        w->reported = w->reported || over;
-    } else {
-        unsigned long long now = ps3_qpc_us();   /* the hold branch reads no clock */
-        if (!last || now - last > GCM_FAULT_POLL_GAP_US) { first = now; reported = 0; }
-        last = now;
-        over = !reported && now - first >= GCM_FAULT_WAIT_US;
-        reported = reported || over;
-    }
-    if (over && n++ < GCM_FAULT_MAX) gcm_fifo_fault("ref-wait", 0, 2);
-}
-
-/* The walker holds s_gcm_fifo_lock and owns the ring (walker = 1). A guest
- * thread takes the lock to read the ring; a busy lock prints ring_lock=busy. */
-static void gcm_fifo_fault(const char* why, int walker, int trigger)
-{
-    extern u32 g_rsx_last_reference;
-    static u32 bad_pos = 0xFFFFFFFFu;
-    static unsigned n[3];
-    if (!gcm_fault_on()) return;   /* the switch is off: no clock read and no word write */
-    u32 put, getpub, ref, get = s_fifo_getoff;
-    unsigned long long now = ps3_qpc_us(), frame = 0;
-    char pso[512];
-    int locked = walker != 0;
-    pso[0] = 0;
-    if (trigger == 0) {
-        /* The walker stops at the bad word and meets it again on every pass. */
-        if (bad_pos == get) return;
-        bad_pos = get;
-    }
-    if (n[trigger] >= GCM_FAULT_MAX) return;
-    n[trigger]++;
-    if (!locked) locked = TryAcquireSRWLockExclusive(&s_gcm_fifo_lock);
-    put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
-    getpub = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
-    ref = vm_read32(GCM_CONTROL_GUEST_ADDR + 8);
-    /* put0 is the put of the pass that stopped here. pub is the publisher of
-     * the PUT that moved in that pass. [INFERENCE] In issue 559 the next kick
-     * of that thread overwrites the list the walker reads. The record can
-     * confirm or refute this. A value without a record prints its reason; it
-     * never prints a zero that reads as a thread or an address. */
-    const u32 put0 = s_fault_pass_put;
-    char pub_lr[48], pub_tid[48];
-    const char* none = put == put0 ? "unavailable(no-put-move)"
-                       : locked ? "unavailable(no-publisher-record)" : "unavailable(ring_lock-busy)";
-    snprintf(pub_lr, sizeof pub_lr, "%s", none);
-    snprintf(pub_tid, sizeof pub_tid, "%s", none);
-    if (put != put0 && locked) {
-        u32 lr, tid;
-        AcquireSRWLockExclusive(&s_fault_history_lock);
-        if (rsx_fifo_history_publisher(&s_fault_history, put, &lr, &tid)) {
-            snprintf(pub_lr, sizeof pub_lr, "%08X", lr);
-            snprintf(pub_tid, sizeof pub_tid, "%u", tid);
-        }
-        ReleaseSRWLockExclusive(&s_fault_history_lock);
-    }
-#ifdef _WIN32
-    /* The hook reads renderer-owned PSO fields: only under the FIFO lock. A
-     * busy lock leaves the PSO fields empty (ring_lock=busy says it). */
-    if (locked && g_rsx_fifo_fault_hook) frame = g_rsx_fifo_fault_hook(pso, sizeof pso);
-#endif
-    fprintf(stderr, "[GCMFAULT] why=%s tid=%lu frame=%llu t_us=%llu put=%08X get=%08X getpub=%08X"
-            " calloff=%08X ahead=%d get_map=%d ref=%08X lastref=%08X refq=%u flips=%u"
-            " flip_hold=%u flip_pending=%d ring_lock=%s pass_ms=%.3f idle_ms=%.3f last_why=%s"
-            " batch_io=%08X batch_count=%u%s put0=%08X pub_lr=%s pub_tid=%s\n",
-            why, GetCurrentThreadId(), (unsigned long long)frame, now,
-            put, get, getpub, s_fifo_calloff, (int)(put - get), gcm_io2ea(get) != 0u, ref,
-            g_rsx_last_reference, (unsigned)(s_ref_qtail - s_ref_qhead),
-            (unsigned)atomic_load_explicit(&s_flip_request_count, memory_order_relaxed),
-            (unsigned)atomic_load_explicit(&s_flip_hold, memory_order_relaxed),
-            atomic_load_explicit(&s_flip_pending, memory_order_relaxed),
-            walker ? "walker" : locked ? "free" : "busy",
-            (double)(now - s_fault_pass_start_us) / 1e3,
-            (double)(now > s_fault_pass_end_us ? now - s_fault_pass_end_us : 0ull) / 1e3, s_fault_why,
-            s_fault_batch_io, s_fault_batch_count, pso, put0, pub_lr, pub_tid);
-    /* The dump reads the ring under the lock: without it a slot pair can be torn. */
-    if (locked) gcm_fifo_trace_dump();
-    if (locked) {
-        AcquireSRWLockExclusive(&s_fault_history_lock);
-        rsx_fifo_history_dump(&s_fault_history);
-        ReleaseSRWLockExclusive(&s_fault_history_lock);
-    }
-    if (locked && !walker) ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
-}
-
 void cellGcm_ref_on_poll(void)
 {
     /* Pace: leave each published value observable for >= ~200us of spins
@@ -2411,7 +1915,6 @@ void cellGcm_ref_on_poll(void)
      * loading's fence storms clear in seconds, not minutes). */
     static LARGE_INTEGER s_freq;
     static volatile LONGLONG s_last_pub;
-    if (s_fault_on > 0) gcm_fault_ref_poll();   /* GCM_FIFO_FAULT=1 */
     if (!TryAcquireSRWLockExclusive(&s_ref_pub_lock))
         return;
     if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
@@ -2438,9 +1941,6 @@ void cellGcm_rsx_process_fifo(void)
 int cellGcm_with_fifo_boundary(CellGcmFifoBoundaryHandler handler, void *opaque)
 {
     if (!handler) return 0;
-#ifdef MOTORSTORM_MAIN_SPLIT
-    const int split_part = main_split_part_enter(MS_PART_HOST);   /* MS_RENDER_SPLIT: the walker on the calling thread */
-#endif
     int result = 0;
     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
     if (s_gcm_context_ea || s_gcm_syscall_mode) {
@@ -2450,9 +1950,6 @@ int cellGcm_with_fifo_boundary(CellGcmFifoBoundaryHandler handler, void *opaque)
         u32 get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
         if (get == put) result = handler(opaque);
     }
-#ifdef MOTORSTORM_MAIN_SPLIT
-    main_split_part_leave(split_part);
-#endif
     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
     return result;
 }
@@ -2467,145 +1964,6 @@ void cellGcm_set_drain_boundary(CellGcmFifoBoundaryHandler handler, void *opaque
     s_gcm_drain_boundary_opaque = opaque;
     atomic_store_explicit(&s_gcm_drain_boundary, handler, memory_order_release);
 }
-
-#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
-/* ---- Native shadow pass in the FIFO walk (issue 333): begin --------------
- * The producer (src/motorstorm/shadow_pass.cpp) compiles the FIFO words of
- * one shadow RenderList::Render on the PPU thread. The consumer is the
- * section "Native shadow pass consumer" of rsx_d3d12_backend.c.
- *
- * Native mode: the producer replaces the words of the span by one sideband
- * word, MS_NDL_MARKER_BASE | slot, and rewinds its write pointer to the word
- * after it. The slot holds the compiled pass. gcm_native_pass_marker takes
- * the slot and hands the pass to the consumer. When the producer falls back,
- * it writes no marker and leaves the guest words and its write pointer
- * untouched: the walk decodes the words as it did before this code. A marker
- * is present only for a slot that the producer published.
- *
- * Compare mode: the producer leaves the guest words in place and queues the
- * start and the end address of the span. Between the two addresses the walk
- * reports each draw to the consumer (gcm_native_compare_draw).
- */
-static struct {
-    int armed;              /* a compare span is queued and its start address is known */
-    int active;             /* the walk is between the start and the end address of a span */
-    u32 start_ea, end_ea;   /* guest addresses of the first word of the span and of the word after it */
-    u32 slot;
-    u32 armed_passes;       /* drain passes since the span was queued */
-    u32 last_pass_id;
-    u64 no_pass, stale, rejected;
-} s_gnp;
-#define GNP_ARMED_PASSES_MAX 4000u
-
-/* The next compare span, when none is armed or active. The producer queues
- * a span after it wrote the words, so the start address is not behind the
- * put that this drain pass read. A span whose start address does not come
- * is dropped: its words were not decoded. */
-static void gcm_native_compare_peek(void)
-{
-    MsNativeCompareSpan span;
-    if (s_gnp.armed) {
-        if (++s_gnp.armed_passes <= GNP_ARMED_PASSES_MAX) return;
-        s_gnp.armed = 0;
-        s_gnp.stale++;
-        if (ms_ndl_compare_pop(&span)) ms_ndl_release_slot(span.slot_index);
-        if (s_gnp.stale <= 4u)
-            fprintf(stderr, "[native-shadow] compare span 0x%08X did not start in %u drain passes: dropped\n",
-                    s_gnp.start_ea, GNP_ARMED_PASSES_MAX);
-    }
-    if (s_gnp.active || !ms_ndl_compare_peek(&span)) return;
-    s_gnp.start_ea = span.fifo_start_ea;
-    s_gnp.armed = 1;
-    s_gnp.armed_passes = 0;
-}
-
-/* The start or the end of a compare span at ea, the guest address of the
- * word that the walk reads next. */
-static void gcm_native_compare_span(rsx_state* st, u32 ea)
-{
-    MsNativeCompareSpan span;
-    if (s_gnp.active) {
-        if (ea != s_gnp.end_ea) return;
-        rsx_d3d12_compare_native_pass_end(st);
-        ms_ndl_release_slot(s_gnp.slot);
-        s_gnp.active = 0;
-        gcm_native_compare_peek();
-        return;
-    }
-    if (!s_gnp.armed || ea != s_gnp.start_ea) return;
-    s_gnp.armed = 0;
-    if (!ms_ndl_compare_pop(&span)) return;
-    const MsNativeDrawPass* pass = ms_ndl_acquire_slot(span.slot_index);
-    if (!pass) {
-        s_gnp.no_pass++;
-        if (s_gnp.no_pass <= 4u)
-            fprintf(stderr, "[native-shadow] compare span 0x%08X: slot %u has no published pass\n",
-                    ea, span.slot_index);
-        return;
-    }
-    /* The compare mode keeps the words of the span in the FIFO. A different
-     * hash means that the words changed after the compile. */
-    {
-        extern u8* vm_base;
-        if (pass->fifo_word_count == 0 ||
-            pass->fifo_hash != ms_ndl_span_hash(vm_base + span.fifo_start_ea, pass->fifo_word_count)) {
-            ms_ndl_release_slot(span.slot_index);
-            s_gnp.rejected++;
-            if (s_gnp.rejected <= 4u)
-                fprintf(stderr, "[native-shadow] compare span 0x%08X: its words changed after the compile\n",
-                        span.fifo_start_ea);
-            return;
-        }
-    }
-    s_gnp.slot = span.slot_index;
-    s_gnp.end_ea = span.fifo_end_ea;
-    s_gnp.active = 1;
-    rsx_d3d12_compare_native_pass_begin(st, pass);
-}
-
-/* One draw method of the guest words inside a compare span. first and count
- * come from the data word as in the decoder. */
-static void gcm_native_compare_draw(rsx_state* st, u32 method, u32 data)
-{
-    if (!s_gnp.active) return;
-    if (method == NV4097_DRAW_ARRAYS)
-        rsx_d3d12_compare_guest_draw(st, 0, st->primitive_type, data & 0xFFFFFFu, ((data >> 24) & 0xFFu) + 1u);
-    else if (method == NV4097_DRAW_INDEX_ARRAY)
-        rsx_d3d12_compare_guest_draw(st, 1, st->primitive_type, data & 0xFFFFFFu, ((data >> 24) & 0xFFu) + 1u);
-}
-
-/* The sideband word of the native shadow pass. A pass that fails one check
- * is not used. The walk goes on with the next word: in the native mode the
- * producer wrote no span words, so the next word is the next command of the
- * game. The shadow pass of that frame is then missing. The producer writes a
- * marker only after it published the slot, so each rejection is a defect.
- * The native mode leaves no span words in the FIFO, so the hash of the span
- * is checked in the compare mode only (gcm_native_compare_span). The log
- * names the check. */
-static void gcm_native_pass_marker(rsx_state* st, u32 ea, u32 w)
-{
-    const u32 slot = w & MS_NDL_MARKER_SLOT_MASK;
-    static u64 noted[5];
-    const MsNativeDrawPass* pass = ms_ndl_acquire_slot(slot);
-    u32 check = 0;
-    if (!pass) check = 1;
-    else if (pass->abi_version != MS_NDL_ABI_VERSION) check = 2;
-    else if (pass->fifo_start_ea != ea || pass->fifo_word_count == 0 ||
-             pass->pass_id <= s_gnp.last_pass_id) check = 3;
-    else {
-        s_gnp.last_pass_id = pass->pass_id;
-        if (!rsx_d3d12_submit_native_pass(st, pass)) check = 5;
-    }
-    if (pass) ms_ndl_release_slot(slot);
-    if (!check) return;
-    s_gnp.rejected++;
-    if (++noted[check] <= 4u)
-        fprintf(stderr, "[native-shadow] marker 0x%08X at 0x%08X: %s; the words after it run as guest words\n",
-                w, ea, check == 1 ? "slot not published" : check == 2 ? "other ABI" :
-                check == 3 ? "pass of another span or an older pass" : "the consumer refused the pass");
-}
-/* ---- Native shadow pass in the FIFO walk (issue 333): end ---------------- */
-#endif
 
 static void gcm_rsx_process_fifo_unlocked(void)
 {
@@ -2636,12 +1994,6 @@ static void gcm_rsx_process_fifo_unlocked(void)
     if (s_flip_hold && !s_flip_pending) s_flip_hold = 0;   /* that flip was not accepted */
     if (s_flip_hold && s_flip_pending && gcm_flip_hold_enabled()) return;
     if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
-    /* The pass is open from here, before the put read: the recycle reads the
-     * flag and the drained position as one state (issue 559, review F1). */
-    atomic_store_explicit(&s_fifo_pass_open, 1, memory_order_relaxed);   /* the pass is open: the recycle and the flip wait hold read it */
-#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
-    gcm_native_compare_peek();
-#endif
 
     /* Walk the FIFO exactly like the RSX: chase the guest-written `put` (an IO
      * offset in the control register), decoding method headers and following
@@ -2731,14 +2083,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
     static int s_fifo_flags = -1;
     static int s_tconst_fifo = 0, s_subch7_dbg = 0, s_obj_dbg = 0, s_subch1_2d = 0;
     static int s_live_draw = 0, s_draw_eng = 0, s_feed_dbg = 0, s_any_dbg = 0;
-    static int s_fifo_block = 1;
     static const char* s_subch_gate = NULL;
     static u32 s_val_watch = 0;
     if (s_fifo_flags < 0) {
         const char* e;
         e = rsx_env_once("TCONST_FIFO");    s_tconst_fifo = e ? atoi(e) : 0;
-        s_tr_on = rsx_env_once("GCM_RECDBG") ? 1 : 0;
-        if (gcm_fault_on()) s_tr_on = 1;        /* GCM_FIFO_FAULT=1: the fault record reads the ring */
         s_subch7_dbg = rsx_env_once("GCM_SUBCH7") ? 1 : 0;
         s_obj_dbg    = rsx_env_once("GCM_OBJDBG") ? 1 : 0;
         e = rsx_env_once("GCM_SUBCH1_2D");  s_subch1_2d = e ? atoi(e) : 0;
@@ -2749,7 +2098,6 @@ static void gcm_rsx_process_fifo_unlocked(void)
         s_feed_dbg   = rsx_env_once("RSX_LIVE_FEED_DBG") ? 1 : 0;
         s_any_dbg    = s_subch7_dbg | s_obj_dbg | (s_subch_gate != NULL) |
                        (s_val_watch != 0) | s_live_draw | s_draw_eng | s_feed_dbg;
-        e = rsx_env_once("RSX_FIFO_BLOCK");    s_fifo_block = !(e && !strcmp(e, "0"));
         s_fifo_flags = 1;
     }
 
@@ -2757,15 +2105,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
     /* GCM_DRAINDBG also reports WHY each pass stopped. A drain that ends far
      * short of `put` every tick is the signature of a FIFO that can never
      * catch up, and the reason is the whole diagnosis. */
-    /* A local copy: a function call in the loop would make the compiler load
-     * the static for each word. */
-    const int tr_on = s_tr_on;
-     const char* why = "caught-up";
-    const int fault_on = gcm_fault_on();       /* GCM_FIFO_FAULT: cached switch */
-    if (fault_on) { s_fault_pass_start_us = ps3_qpc_us(); s_fault_pass_put = put; gcm_fault_put(put); }
-    atomic_store_explicit(&s_fifo_park, 0, memory_order_release);   /* a pass runs: the park or the stop of the last pass is over */
-    gcm_fc_direct_line();   /* issue 333: the line of a flip before this pass */
-     while (s_fifo_getoff != put && budget-- > 0) {
+    const char* why = "caught-up";
+    while (s_fifo_getoff != put && budget-- > 0) {
         u32 ea = gcm_io2ea(s_fifo_getoff);
         if (!ea) {
             /* An absent mapping does not authorize a new entry point.
@@ -2779,28 +2120,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
                             s_fifo_getoff, put);
             }
             why = "no-io-mapping";
-            atomic_store_explicit(&s_fifo_park, 1, memory_order_release);
             break;
         }
         u32 w = vm_read32(ea);
-        if (tr_on) {
-            s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
-            s_tr_w[s_tr_i % GCM_TRACE_N] = w;
-            s_tr_i++;
-        }
-        if (fault_on) { gcm_fault_word(s_fifo_getoff, w); gcm_fault_batch(s_fifo_getoff, w); }
+        s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
+        s_tr_w[s_tr_i % GCM_TRACE_N] = w;
+        s_tr_i++;
         u32 type = w >> 29;
 
-#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
-        /* Issue #333: the start or the end of a compare span, then the
-         * sideband word of the native shadow pass. */
-        if (s_gnp.active | s_gnp.armed) gcm_native_compare_span(&s_state, ea);
-        if ((w & MS_NDL_MARKER_MASK) == MS_NDL_MARKER_BASE) {
-            s_fifo_getoff += 4;
-            gcm_native_pass_marker(&s_state, ea, w);
-            continue;
-        }
-#endif
         if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
             /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
              * this word into the FIFO instead of calling any import. Fire the
@@ -2823,9 +2150,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                           flips, 10); }
             if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
                 /* Queued by _cellGcmSetFlipCommand, which already did the
-                 * guest-visible half of the request (in_fifo: it sets no
-                 * flag). The line prints here, at the flip word. */
-                gcm_fc_line();   /* issue 333: one counter line per flip */
+                 * guest-visible half of the request. */
                 s_current_display_buffer_id = w & 7u;
                 if (flip_lat_on()) flip_lat_edge(&s_fl_marker, get_timestamp_ns());
                 gcm_flip_drained();
@@ -2836,8 +2161,6 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * gcm_flip_request -- count it here. */
                 rsx_fps_stats_on_flip();
             } else {
-                /* A direct request: it sets the flag, so the line prints at
-                 * the end of this pass (gcm_fc_direct_line). */
                 cellGcmSetFlipCommand(w & 0xFFu);
             }
             /* GCM_COMPOSITE_RT=<off>: a title that composites its final
@@ -2857,12 +2180,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
              * commands after the flip, even when later frames are submitted. */
             why = "flip";
             s_flip_hold = 1;
-            gcm_fault_flip(2u, 0u); /* marker: no generation read outside the flip lock */
             break;
         }
 
         if (type == 1) {                       /* JUMP: 0x20000000 | offset */
-            if (fault_on) gcm_fault_branch(s_fifo_getoff, w, put);
             { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_RECDBG") ? 1 : 0;
               if (_rd) fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
                                s_fifo_getoff, w & 0x1FFFFFFCu, put); }
@@ -2870,9 +2191,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
               if (!gcm_io2ea(tgt)) {
                   gcm_fifo_bad_branch("JUMP", tgt, w);
                   gcm_fifo_dump_around(s_fifo_getoff);
-                  gcm_fifo_fault("bad-branch", 1, 0);
                   why = "unmapped-JUMP";
-                  atomic_store_explicit(&s_fifo_park, 1, memory_order_release);
                   break;
               }
               /* A self-JUMP parks the consumer until the producer patches
@@ -2881,21 +2200,17 @@ static void gcm_rsx_process_fifo_unlocked(void)
                * commands or publishing their references. */
               if (tgt == s_fifo_getoff) {
                   why = "jump-park";
-                  atomic_store_explicit(&s_fifo_park, 1, memory_order_release);
                   break;
               }
               s_fifo_getoff = tgt; }
             continue;
         }
         if ((w & 3) == 2) {                    /* CALL: offset | 2 */
-            if (fault_on) gcm_fault_branch(s_fifo_getoff, w, put);
             { u32 tgt = w & 0x1FFFFFFCu;
               if (!gcm_io2ea(tgt)) {
                   gcm_fifo_bad_branch("CALL", tgt, w);
                   gcm_fifo_dump_around(s_fifo_getoff);
-                  gcm_fifo_fault("bad-branch", 1, 0);
                   why = "unmapped-CALL";
-                  atomic_store_explicit(&s_fifo_park, 1, memory_order_release);
                   break;
               }
               s_fifo_calloff = s_fifo_getoff + 4;
@@ -2951,7 +2266,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     { static int sn = 0; if (rsx_env_once("GCM_RECDBG") && sn++ < 12)
                         fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X\n", m, v, s_sema_offset); }
                     if (m == 0x64u)      s_sema_offset = v;
-                    else if (m == 0x6Cu) vm_write32(la, v);
+                    else if (m == 0x6Cu) {
+                        rsx_before_progress(RSX_PROGRESS_LABEL);
+                        vm_write32(la, v);
+                    }
                     else if (m == 0x68u && vm_read32(la) != v) {
             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
              * the hardware does. Off by default: a title whose label nothing
@@ -2962,13 +2280,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
             if (blk) { sem_blocked = 1; break; }
         }
                 }
-                if (sem_blocked) {
-                    /* The acquire ends the pass until a guest thread writes the
-                     * label: a state that only the producer can end. */
-                    why = "sema-acquire";
-                    atomic_store_explicit(&s_fifo_park, 1, memory_order_release);
-                    break;
-                }
+                if (sem_blocked) break;
                 s_fifo_getoff += 4 + count * 4;
                 continue;
             }
@@ -2987,76 +2299,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         u32 end_m = method + (count - 1u) * 4u;
                         if (!((method <= 0x50u && end_m >= 0x50u) ||
                               (method <= 0x1800u && end_m >= 0x1800u))) {
-#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
-                            const int compare = s_gnp.active;
-#else
-                            const int compare = 0;
-#endif
-                            /* Transform constant packet (issue 333): the words
-                             * of the packet in one buffer, then one update of
-                             * the state. The compare producer of the native
-                             * shadow pass needs each word: it keeps the loop. */
-                            if (!compare && method >= NV4097_SET_TRANSFORM_CONSTANT && count <= NV4097_SET_TRANSFORM_CONSTANT_DWORDS) {
-                                u32 words[NV4097_SET_TRANSFORM_CONSTANT_DWORDS];
-                                if (!s_fifo_block)
-                                    for (u32 i = 0; i < count; i++)
-                                        words[i] = vm_read32(base_ea + i * 4u);
-                                else
-                                    gcm_fifo_read(base_ea, words, count);
-                                if (rsx_transform_constant_packet(&s_state, method, words, count)) {
-                                    s_fifo_getoff += 4u + count * 4u;
-                                    continue;
-                                }
-                            }
-                            /* Vertex program packet: the same for the microcode words. */
-                            if (!compare && method >= NV4097_SET_TRANSFORM_PROGRAM &&
-                                method < NV4097_SET_TRANSFORM_PROGRAM + NV4097_SET_TRANSFORM_PROGRAM_DWORDS * 4u &&
-                                count <= NV4097_SET_TRANSFORM_PROGRAM_DWORDS) {
-                                u32 words[NV4097_SET_TRANSFORM_PROGRAM_DWORDS];
-                                if (!s_fifo_block)
-                                    for (u32 i = 0; i < count; i++)
-                                        words[i] = vm_read32(base_ea + i * 4u);
-                                else
-                                    gcm_fifo_read(base_ea, words, count);
-                                if (rsx_transform_program_packet(&s_state, method, words, count)) {
-                                    s_fifo_getoff += 4u + count * 4u;
-                                    continue;
-                                }
-                            }
-                            if (!compare && s_fifo_block) {
-                                gcm_fifo_block(&s_state, base_ea, count, method, 4u);
-                                s_fifo_getoff += 4u + count * 4u;
-                                continue;
-                            }
                             u32 m = method;
-                            for (u32 i = 0; i < count; i++, m += 4u) {
-#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
-                                if (s_gnp.active) gcm_native_compare_draw(&s_state, m, vm_read32(base_ea + i * 4u));
-#endif
-                                gcm_fc_word(m);
+                            for (u32 i = 0; i < count; i++, m += 4u)
                                 rsx_process_method(&s_state, m, vm_read32(base_ea + i * 4u));
-                            }
                             s_fifo_getoff += 4u + count * 4u;
                             continue;
                         }
                     } else if (method != 0x50u && method != 0x1800u) {
-#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
-                        const int block2 = s_fifo_block && !s_gnp.active;
-#else
-                        const int block2 = s_fifo_block;
-#endif
-                        if (block2) {
-                            gcm_fifo_block(&s_state, base_ea, count, method, 0u);
-                            s_fifo_getoff += 4u + count * 4u;
-                            continue;
-                        }
-                        for (u32 i = 0; i < count; i++) {
-#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
-                            if (s_gnp.active) gcm_native_compare_draw(&s_state, method, vm_read32(base_ea + i * 4u));
-#endif
-                            gcm_fc_word(method);
+                        for (u32 i = 0; i < count; i++)
                             rsx_process_method(&s_state, method, vm_read32(base_ea + i * 4u));
-                        }
                         s_fifo_getoff += 4u + count * 4u;
                         continue;
                     }
@@ -3139,10 +2390,6 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      * a copy has fired, so 3D traffic is unaffected. */
                     if (subch == 1 && gcm_nv0039_method(m, dval))
                         continue;
-#ifdef MOTORSTORM_NATIVE_SHADOW_PASS
-                    if (s_gnp.active) gcm_native_compare_draw(&s_state, m, dval);
-#endif
-                    gcm_fc_word(m);
                     rsx_process_method(&s_state, m, dval);
                     /* NV406E_SET_REFERENCE: queue the fence value for PACED
                      * publication (gcm_ref_publish below) instead of letting a
@@ -3155,6 +2402,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     if (m == 0x1800) {
                         const u32 idx = (dval & 0xFFFFFFu) / 16u;
                         { static int rn = 0; if (rn++ < 6) printf("[GET_REPORT] type=%u idx=%u%c", dval >> 24, idx, 10); }
+                        rsx_before_progress(RSX_PROGRESS_LABEL);
                         if (idx < CELL_GCM_MAX_REPORT_COUNT) {
                             s_report_data[idx].timestamp = get_timestamp_ns();
                             s_report_data[idx].value = (dval >> 24) == 1u ? 0xFFFFu : 0u;
@@ -3177,12 +2425,6 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * producer patch, and an explicit driver reset can select another FIFO. */
     if (budget <= 0 && s_fifo_getoff != put)
         why = "word-budget";
-    if (fault_on) { s_fault_pass_end_us = ps3_qpc_us(); s_fault_why = why; }
-
-    /* issue 333: the line of a flip that set the flag during this pass, and
-     * the line of a non-marker flip word of this pass: its request sets the
-     * flag (the 0xFEAD case calls cellGcmSetFlipCommand). */
-    gcm_fc_direct_line();
 
     /* Publish progress: get chases put; ref advances at most ONE queued fence
      * per tick (gcm_ref_push/gcm_ref_publish_one above) so every SET_REFERENCE
@@ -3195,10 +2437,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     why, start_off, s_fifo_getoff, s_fifo_getoff - start_off, put);
     }
 
+    rsx_before_progress(RSX_PROGRESS_GET);
     g_gcm_fifo_drained_ea = gcm_io2ea(s_fifo_getoff);
-    /* The pass is over with its drained position published: the recycle reads
-     * the flag and the position as one state (issue 559, review F2). */
-    atomic_store_explicit(&s_fifo_pass_open, 0, memory_order_relaxed);   /* the pass is over: the recycle and the flip wait count again */
     /* GCM_GET_EQ_PUT=1: publish `get` as having reached `put` rather than where
      * the walker actually is. A probe, not a fix -- it removes the back-pressure
      * a title uses to avoid overwriting commands the GPU has not read. It exists
@@ -3269,55 +2509,17 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
         vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_begin);        /* put = begin */
     }
 
-    /* The limit is for a drain that only the producer or the owner can
-     * resume: parked on a self-JUMP or on a semaphore acquire, stopped at a
-     * bad branch or at an absent IO mapping (the park state), or unavailable
-     * for the rest of the process (the consumer state). A live drain resumes
-     * without the producer: inside a handler, in the flip hold or between
-     * two passes. Its early return let the guest write from begin over the
-     * words the walker did not read (issue 559). held counts the parked or
-     * unavailable observations since the last move of the drain. A pass that
-     * starts and parks again at the same position clears the state for a
-     * moment, so a clear observation does not start the count again. A move
-     * of the drain does: parks with a move between them are a drain that
-     * goes on. The park state of an earlier pass can stay set until the next
-     * pass starts (the flip hold returns before the pass): the wait is the
-     * old bounded wait in that case.
-     *
-     * A pass that is open can have started at begin: the last pass end is
-     * begin then, and the drained position alone says nothing about the
-     * words the walker did not read yet (issue 559, the fixture case
-     * recycle-live-pass). The pass flag holds the wait until the pass ends.
-     * The walker sets the flag before the put read of the pass and clears it
-     * after it publishes the drained position of the pass (review F1 and F2
-     * of round 4): the flag is set for the whole pass, from its put read to
-     * its published drained position.
-     * The limit still ends the wait for a parked or unavailable drain: the
-     * loop runs while the flag is set, and held counts as before. */
-    int spins = 0, held = 0, limited = 0;
-    u32 seen = g_gcm_fifo_drained_ea;
-    const char* dead = NULL;
-    while (g_gcm_fifo_drained_ea != begin ||
-           atomic_load_explicit(&s_fifo_pass_open, memory_order_acquire)) {
-        dead = atomic_load_explicit(&s_fifo_consumer_why, memory_order_acquire);
-        if (dead || atomic_load_explicit(&s_fifo_park, memory_order_acquire)) {
-            if (g_gcm_fifo_drained_ea != seen) { seen = g_gcm_fifo_drained_ea; held = 0; }
-            if (++held >= 2000) { limited = 1; break; }
-        }
-        spins++;
+    /* Wait (bounded ~2s) for the walker to consume the tail + take the jump so
+     * no commands are lost; a stalled ticker degrades to dropped commands. */
+    int spins = 0;
+    while (g_gcm_fifo_drained_ea != begin && spins < 2000) {
 #ifdef _WIN32
         gcm_sleep1_precise();   /* Sleep(1) is a 15.6 ms tick in background */
 #else
         Sleep(1);
 #endif
-    }
-    if (limited && dead) {
-        /* One line per process: the consumer is unavailable for good. */
-        static int said = 0;
-        if (!said++)
-            printf("[cellGcmSys] fifo recycle: drain consumer unavailable (%s): the limit of 2000 spins ended the wait (drained=0x%08X begin=0x%08X)\n",
-                   dead, g_gcm_fifo_drained_ea, begin);
-    } else if (limited) {
+        spins++; }
+    if (spins >= 2000) {
         static int warned = 0;
         if (warned++ < 4)
             printf("[cellGcmSys] fifo recycle: drain stalled (drained=0x%08X begin=0x%08X)\n",
@@ -3328,7 +2530,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
 
     if (s_recdbg)
         fprintf(stderr, "[REC<] tid=%lu cur-now=%08X put=%08X get=%08X drained=%08X spins=%d\n",
-                (unsigned long)GetCurrentThreadId(), vm_read32(ctx_ea + 0x8),
+                GetCurrentThreadId(), vm_read32(ctx_ea + 0x8),
                 vm_read32(GCM_CONTROL_GUEST_ADDR + 0),
                 vm_read32(GCM_CONTROL_GUEST_ADDR + 4),
                 g_gcm_fifo_drained_ea, spins);
@@ -3455,8 +2657,6 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
         s_flip_drained_gen = s_flip_wait_gen;
         s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
         s_flip_request_count++;
-        /* issue 333: the drain prints the counter line when it takes the flag */
-        atomic_store_explicit(&s_fc_direct_flip, 1, memory_order_release);
     }
     s_flip_requested_gen = s_flip_wait_gen;   /* GCM_FLIP_LIMIT_FPS: the beat leaves this flip to the take */
     ReleaseSRWLockExclusive(&s_flip_lock);
