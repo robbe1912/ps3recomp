@@ -10,6 +10,7 @@
  * Define PS3RECOMP_PAD_USE_SDL2 to force SDL2 backend on Windows.
  */
 
+#include <stdatomic.h>
 #include <time.h>
 #include "cellPad.h"
 #include <stdio.h>
@@ -459,6 +460,15 @@ static void pad_shutdown_backend(void)
  * a real DualShock 3's own report rate), so no game can tell the difference,
  * including one sampling for button-press edges. */
 #define PAD_POLL_INTERVAL_MS 4
+/* PAD_FILE_LOOK_MS=<1 to 1000>: the time between two looks at PAD_FILE. Not set
+ * or another text: 0, a look at every poll. */
+static unsigned pad_file_look_ms(void)
+{
+    const char* e = getenv("PAD_FILE_LOOK_MS");
+    char* rest = NULL;
+    unsigned long ms = (e && *e >= '0' && *e <= '9') ? strtoul(e, &rest, 10) : 0;
+    return (ms && !*rest && ms <= 1000) ? (unsigned)ms : 0;
+}
 
 static unsigned long long pad_now_ms(void)
 {
@@ -709,7 +719,7 @@ skip_inject: ;
           }
       } }
 
-    /* PAD_FILE=<path> -- closed-loop input. Each poll, if the file holds a
+    /* PAD_FILE=<path> -- closed-loop input. If the file holds a
      * button mask (same encoding as PAD_SCRIPT), press it for a fixed number
      * of polls and empty the file. A driver outside the process can then look
      * at the log or a frame dump, decide which screen the title is on, and
@@ -720,15 +730,25 @@ skip_inject: ;
      *   echo 0x4000 > pad.txt    # CROSS
      *   echo 0x0040 4 > pad.txt  # DOWN for 4 polls (menus auto-repeat a
      *                            # long hold; the default is 40)
-     */
+     *
+     * Every poll looks at the file, but never during a hold: the poll after a
+     * write takes the press, so two runs with the same ticks and the same writes
+     * stay the same. An open and a close take about 0.2 ms on the thread that
+     * reads the pads. PAD_FILE_LOOK_MS=50 pays that 20 times a second only, but
+     * then the wall clock decides which poll takes the press. */
     { static int s_pf = -1; static char pf_path[512];
       static unsigned held_mask = 0; static int held_n = 0;
+      static unsigned long long next_look = 0; static unsigned look_ms = 0;
       if (s_pf < 0) { const char* e = getenv("PAD_FILE");
-                      s_pf = (e && *e) ? 1 : 0;
+                      s_pf = (e && *e) ? 1 : 0; look_ms = pad_file_look_ms();
                       if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
       if (s_pf && port_no == 0) {
-          if (held_n <= 0) {
+          static atomic_uint polls, attempts;
+          unsigned poll = atomic_fetch_add_explicit(&polls, 1, memory_order_relaxed) + 1;
+          if (held_n <= 0 && (!look_ms || pad_now_ms() >= next_look)) {
               FILE* f = fopen(pf_path, "rb");
+              if (look_ms) next_look = pad_now_ms() + look_ms;
+              atomic_fetch_add_explicit(&attempts, 1, memory_order_relaxed);
               if (f) {
                   char buf[64]; buf[0] = 0;
                   if (fgets(buf, sizeof buf, f)) {
@@ -745,6 +765,12 @@ skip_inject: ;
                   fclose(f);
                   if (held_n > 0) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
               }
+          }
+          if (poll == 1 || poll % 256 == 0) {
+#define PAD_FILE_REPORT(text, ...) fprintf(stderr, #text, __VA_ARGS__)
+              PAD_FILE_REPORT([pad-file] polls=%u attempts=%u%c, poll,
+                              atomic_load_explicit(&attempts, memory_order_relaxed), '\n');
+#undef PAD_FILE_REPORT
           }
           if (held_n > 0) { held_n--;
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
