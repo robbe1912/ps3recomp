@@ -14,6 +14,8 @@
 #include "rsx_fp_decompiler.h"
 #include "rsx_vp_decompiler.h"
 #include "rsx_fxc_pool.h"
+#include "rsx_depth_sample.h"
+#include "rsx_fp_text_store.h"
 #define RSX_SHADER_PREPARE_THREADS_MAX 16
 #define RSX_SHADER_PREPARE_UCODE 16384u        /* the decompiler limit of the renderer */
 #define RSX_SHADER_PREPARE_SEEN 8192u          /* power of two */
@@ -26,6 +28,64 @@ typedef struct shader_prepare_job {
     u32 vertex,slot; /* a vertex program and the store slot it is linked for */
     rsx_shader_prepare_depth depth;unsigned char ucode[1];
 } shader_prepare_job;
+/* The kept texts (rsx_fp_text_store.h). Workers and the renderer use them. */
+static SRWLOCK s_fp_text_lock=SRWLOCK_INIT;
+static rsx_fp_text_store s_fp_text;
+static unsigned long long s_fp_text_compared,s_fp_text_mismatches; /* renderer only */
+static int fp_text_mode(void) /* 0 off, 1 on, 2 verify */
+{
+    static __declspec(thread) int mode=-1;
+    if(mode<0){const char* e=getenv("RSX_FP_TEXT_STORE");mode=e && !strcmp(e,"verify")?2:e && !strcmp(e,"1");}
+    return mode;
+}
+static void fp_text_keep(const rsx_fp_text_key* key,const u8* program,u32 bytes,const char* text,
+                         int instructions,u32 sampler_mask,const void* code,size_t code_bytes)
+{
+    if(!fp_text_mode())return;
+    AcquireSRWLockExclusive(&s_fp_text_lock);
+    rsx_fp_text_put(&s_fp_text,key,program,bytes,text,instructions,sampler_mask,code,code_bytes);
+    static int reported_limit;
+    if(!reported_limit && (s_fp_text.count==RSX_FP_TEXT_ENTRIES || s_fp_text.bytes==RSX_FP_TEXT_BYTES ||
+                           s_fp_text.evicted || s_fp_text.refused)){
+        reported_limit=1;
+        fprintf(stderr,"[FPTEXT] limits programs=%u bytes=%llu evicted=%llu refused=%llu\n",
+            (unsigned)RSX_FP_TEXT_ENTRIES,(unsigned long long)RSX_FP_TEXT_BYTES,s_fp_text.evicted,s_fp_text.refused);
+    }
+    ReleaseSRWLockExclusive(&s_fp_text_lock);
+}
+static int fp_text_load(const rsx_fp_text_key* key,const u8* program,u32 bytes,char* text,size_t capacity,
+                        u32* sampler_mask,void** code,size_t* code_bytes)
+{
+    if(!fp_text_mode())return 0;
+    AcquireSRWLockExclusive(&s_fp_text_lock);
+    int n=rsx_fp_text_get(&s_fp_text,key,program,bytes,text,capacity,sampler_mask,code,code_bytes);
+    ReleaseSRWLockExclusive(&s_fp_text_lock);
+    return n;
+}
+/* RSX_SHADER_CACHE_STATS=1: a program without a kept text, and what is kept of it. */
+static void fp_text_miss(const rsx_fp_text_key* key,u32 fp,u32 used,u32 depth_units)
+{
+    unsigned same=0;const rsx_fp_text_key* other=NULL;
+    if(!fp_text_mode() || !shader_cache_stats())return;
+    AcquireSRWLockExclusive(&s_fp_text_lock);
+    for(unsigned i=0;i<s_fp_text.count;i++)
+        if(s_fp_text.entries[i]->key.structural==key->structural){same++;other=&s_fp_text.entries[i]->key;}
+    fprintf(stderr,"[FPTEXT] miss fp=0x%08X hash=%016llX units=0x%X ctrl=0x%X cube=0x%X depth=0x%X; kept %u",fp,
+        (unsigned long long)key->structural,used,key->ctrl&RSX_FP_TEXT_CTRL,key->cube_mask,depth_units,same);
+    if(other)fprintf(stderr," (ctrl=0x%X cube=0x%X depth view %s)",other->ctrl,other->cube_mask,
+        other->depth_key==key->depth_key?"equal":other->depth_key?"differs":"none");
+    fputc(10,stderr);
+    ReleaseSRWLockExclusive(&s_fp_text_lock);
+}
+static void fp_text_report(void)
+{
+    if(!fp_text_mode())return;
+    AcquireSRWLockExclusive(&s_fp_text_lock);
+    fprintf(stderr,"[FPTEXT] programs=%u bytes=%llu hits=%llu code_hits=%llu misses=%llu evicted=%llu refused=%llu"
+        " compared=%llu mismatches=%llu\n",s_fp_text.count,(unsigned long long)s_fp_text.bytes,s_fp_text.hits,
+        s_fp_text.code_hits,s_fp_text.misses,s_fp_text.evicted,s_fp_text.refused,s_fp_text_compared,s_fp_text_mismatches);
+    ReleaseSRWLockExclusive(&s_fp_text_lock);
+}
 static struct {
     CRITICAL_SECTION lock;CONDITION_VARIABLE work,done;
     HANDLE threads[RSX_SHADER_PREPARE_THREADS_MAX];
@@ -76,7 +136,8 @@ static int vp_renderer_text(const u8* ucode,u32 bytes,u32 slot,char* hlsl,u32 ca
     return *input_mask==0xFFFFu ? rsx_vp_decompile(ucode,bytes,hlsl,capacity)
                                 : rsx_vp_decompile_compact_ex(ucode,bytes,0u,*input_mask,hlsl,capacity);
 }
-static int shader_prepare_fragment_text(const shader_prepare_job* job,char* hlsl,rsx_fp_constant_block* block)
+static int shader_prepare_fragment_text(const shader_prepare_job* job,char* hlsl,rsx_fp_constant_block* block,
+                                        uint64_t* depth_key)
 {
     u32 constants=0;
     rsx_depth_sample_view view[16];memset(view,0,sizeof(view));
@@ -85,6 +146,7 @@ static int shader_prepare_fragment_text(const shader_prepare_job* job,char* hlsl
         v->width=job->depth.width;v->height=job->depth.height;
         v->resource_width=job->depth.resource_width;v->resource_height=job->depth.resource_height;
     }
+    *depth_key=rsx_fp_text_depth_key(view);
     return job->depth.width
         ? rsx_fp_decompile_buffered_native_depth(job->ucode,job->bytes,job->ctrl,job->cube_mask,view,
                                                  hlsl,RSX_SHADER_PREPARE_HLSL,&constants,block)
@@ -95,24 +157,37 @@ static int shader_prepare_fragment_text(const shader_prepare_job* job,char* hlsl
 static void shader_prepare_compile(unsigned slot,const shader_prepare_job* job,char* hlsl,
                                    rsx_fp_constant_block* block)
 {
-    unsigned* result=&s_shader_prepare.failed;u32 inputs;
+    unsigned* result=&s_shader_prepare.failed;u32 inputs;uint64_t depth_key=0;
     int n=job->vertex ? vp_renderer_text(job->ucode,job->bytes,job->slot,hlsl,RSX_SHADER_PREPARE_HLSL,&inputs)
-                      : shader_prepare_fragment_text(job,hlsl,block);
+                      : shader_prepare_fragment_text(job,hlsl,block,&depth_key);
     if(n>0){
         /* The names and targets of fp_compile_cached and shader_compile_vs. */
         rsx_shader_key key={hlsl,strlen(hlsl),job->vertex?"guest_vp2":"guest_fp","main",
                             job->vertex?"vs_5_0":"ps_5_0",0,0};
         uint64_t hash=shader_prepare_nonzero(rsx_shader_key_hash(&key));
         void* bytes=NULL;size_t count=0;
+        rsx_fp_text_key text={0};u32 extent=0,mask=0;
+        const int keep=!job->vertex && fp_text_mode();
+        if(keep){
+            text.structural=rsx_fp_structural_hash_sized(job->ucode,job->bytes,0,&extent);
+            text.depth_key=depth_key;text.ctrl=job->ctrl;text.cube_mask=job->cube_mask;
+            mask=rsx_guest_sampler_mask(hlsl);
+        }
         EnterCriticalSection(&s_shader_prepare.lock);
         s_shader_prepare.compiling[slot]=hash;
         LeaveCriticalSection(&s_shader_prepare.lock);
-        if(rsx_shader_disk_load(&s_shader_disk,&key,&bytes,&count)){free(bytes);result=&s_shader_prepare.cached;}
+        if(rsx_shader_disk_load(&s_shader_disk,&key,&bytes,&count)){
+            if(keep)fp_text_keep(&text,job->ucode,extent,hlsl,n,mask,bytes,count);
+            free(bytes);result=&s_shader_prepare.cached;
+        }
         else{
             ID3DBlob *blob=NULL,*error=NULL;
             HRESULT hr=D3DCompile(key.source,key.bytes,key.name,NULL,NULL,key.entry,key.target,
                                   key.flags1,key.flags2,&blob,&error);
             if(error)error->lpVtbl->Release(error);
+            if(keep && SUCCEEDED(hr) && blob)
+                fp_text_keep(&text,job->ucode,extent,hlsl,n,mask,blob->lpVtbl->GetBufferPointer(blob),
+                             blob->lpVtbl->GetBufferSize(blob));
             if(SUCCEEDED(hr) && blob &&
                rsx_shader_disk_store(&s_shader_disk,&key,blob->lpVtbl->GetBufferPointer(blob),
                                      blob->lpVtbl->GetBufferSize(blob)))result=&s_shader_prepare.compiled;
@@ -256,6 +331,7 @@ static int shader_prepare_was_seen(uint64_t structural,u32 ctrl,u32 cube_mask,in
  * not return in time keeps the storage; it touches no renderer state. */
 static void shader_prepare_finish(void)
 {
+    fp_text_report();
     if(!s_shader_prepare.count)return;
     EnterCriticalSection(&s_shader_prepare.lock);
     s_shader_prepare.stopping=1;

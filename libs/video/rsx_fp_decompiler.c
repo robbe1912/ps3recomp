@@ -18,6 +18,8 @@
 #endif
 #include <stdio.h>
 #include <string.h>
+#include "rsx_fp_format.h"
+#define snprintf rsx_fp_format
 
 /* ---- DWORD 0 (OPDEST) --------------------------------------------------- */
 #define FP_END              (1u << 0)

@@ -4150,17 +4150,60 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
      * a zero word is a genuine guest request for fp16, not unknown state. */
     u32 fpc_n = 0;
     static rsx_fp_constant_block fblk; /* 32 KB scratch; single-threaded build */
-    int n = native_depth_key
-        ? rsx_fp_decompile_buffered_native_depth(uc, VP_FP_UCODE_MAX, fp_ctrl, cube_mask, dr->depth_view,
-                                                 hlsl, sizeof(hlsl), &fpc_n, &fblk)
-        : rsx_fp_decompile_buffered_ex(uc, VP_FP_UCODE_MAX, fp_ctrl, cube_mask,
-                                       hlsl, sizeof(hlsl), &fpc_n, &fblk);
+    /* A worker or an earlier miss may have left the text (rsx_fp_text_store.h).
+     * `plain`: nothing below edits it, so its bytecode and samplers hold too. */
+    const rsx_fp_text_key text_key = {uhash, native_depth_key ? rsx_fp_text_depth_key(dr->depth_view) : 0,
+                                      fp_ctrl, cube_mask};
+    const int plain = !alpha_key && !unnorm_mask && !alias_mask && !rsx_env_once("FP_ONE")
+                      && !rsx_env_once("FP_KILL") && !rsx_env_once("FP_FORCE");
+    void* kept_code = NULL; size_t kept_bytes = 0; u32 kept_mask = 0;
+    int n = fp_text_load(&text_key, uc, usize, hlsl, sizeof(hlsl), &kept_mask, &kept_code, &kept_bytes);
+    /* The look-ahead pass only wants the bytecode, and here it is. */
+    if (shader_prefetch_active && plain && kept_code) { free(kept_code); return NULL; }
+    if (n > 0) {
+        const int constants = rsx_fp_collect_constants(uc, VP_FP_UCODE_MAX, &fblk);
+        if (constants < 0) { free(kept_code); kept_code = NULL; n = 0; }
+        else fpc_n = (u32)constants;
+    }
+    const int kept = n > 0;
+    if (!plain) { free(kept_code); kept_code = NULL; }
+    if (kept && fp_text_mode() == 2) {
+        static char again[262144]; static rsx_fp_constant_block again_block; u32 again_n = 0;
+        const int m = native_depth_key
+            ? rsx_fp_decompile_buffered_native_depth(uc, VP_FP_UCODE_MAX, fp_ctrl, cube_mask, dr->depth_view,
+                                                     again, sizeof(again), &again_n, &again_block)
+            : rsx_fp_decompile_buffered_ex(uc, VP_FP_UCODE_MAX, fp_ctrl, cube_mask,
+                                           again, sizeof(again), &again_n, &again_block);
+        s_fp_text_compared++;
+        if (m != n || again_n != fpc_n || strcmp(again, hlsl) || rsx_guest_sampler_mask(again) != kept_mask ||
+            memcmp(again_block.values, fblk.values, (size_t)fpc_n * 16u)) {
+            if (s_fp_text_mismatches++ < 16)
+                fprintf(stderr, "[FPTEXT] mismatch fp=0x%08X instrs=%d/%d consts=%u/%u%c", fp_addr, n, m, fpc_n, again_n, 10);
+        }
+    }
+    if (!kept) {
+        if (shader_cache_stats()) {
+            u32 depth_units = 0;
+            for (unsigned u = 0; u < 16; ++u) if (native_depth_key && dr->depth_view[u].enabled) depth_units |= 1u << u;
+            fp_text_miss(&text_key, fp_addr, rsx_fp_texture_units(uc, usize), depth_units);
+        }
+        n = native_depth_key
+            ? rsx_fp_decompile_buffered_native_depth(uc, VP_FP_UCODE_MAX, fp_ctrl, cube_mask, dr->depth_view,
+                                                     hlsl, sizeof(hlsl), &fpc_n, &fblk)
+            : rsx_fp_decompile_buffered_ex(uc, VP_FP_UCODE_MAX, fp_ctrl, cube_mask,
+                                           hlsl, sizeof(hlsl), &fpc_n, &fblk);
+        if (n > 0 && fp_text_mode()) {
+            kept_mask = rsx_guest_sampler_mask(hlsl);
+            fp_text_keep(&text_key, uc, usize, hlsl, n, kept_mask, NULL, 0);
+        }
+    }
     if (n <= 0) { static int _e=0; if(_e++<16) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr);
         if(!shader_prefetch_active){ vp_fp_store_put(&key); s_pso_resolved = 1; } return NULL; }
     /* The emitted cbuffer is fp_constants[fpc_n] + fp_alpha; it must fit the
      * per-draw b1 slot or replay would read into the next draw's constants.
      * Refuse (loudly, once per program) rather than clip or alias. */
     if (fpc_n > VP_FPCB_MAX_CONSTS) {
+        free(kept_code);
         static u32 seen[8]; static int ns = 0; int known = 0;
         for (int i = 0; i < ns; i++) if (seen[i] == fp_addr) known = 1;
         if (!known && ns < 8) { seen[ns++] = fp_addr;
@@ -4311,7 +4354,21 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
     const u64 compiles_before = s_fp_bytecode_compiles;
     const double fxc_started = shader_cache_stats() ? perf_now() : 0;
-    HRESULT hr = fp_compile_cached(fp_addr,hlsl,&pb,&e);
+    HRESULT hr = E_FAIL;
+    if (plain && kept_code && fp_text_mode() == 1 && SUCCEEDED(D3DCreateBlob(kept_bytes, &pb)) && pb) {
+        memcpy(pb->lpVtbl->GetBufferPointer(pb), kept_code, kept_bytes);
+        s_fp_disk_origin = 1; hr = S_OK;    /* a refused pipeline compiles the text again */
+    } else {
+        hr = fp_compile_cached(fp_addr,hlsl,&pb,&e);
+        if (plain && !shader_prefetch_active && SUCCEEDED(hr) && pb) {
+            if (!kept_code)
+                fp_text_keep(&text_key, uc, usize, hlsl, n, kept_mask, pb->lpVtbl->GetBufferPointer(pb),
+                             pb->lpVtbl->GetBufferSize(pb));
+            else if (pb->lpVtbl->GetBufferSize(pb) != kept_bytes ||
+                     memcmp(pb->lpVtbl->GetBufferPointer(pb), kept_code, kept_bytes)) s_fp_text_mismatches++;
+        }
+    }
+    free(kept_code); kept_code = NULL;
     if (shader_cache_stats() && s_fp_bytecode_compiles != compiles_before)
         fprintf(stderr, "[SHADERPREP] compiled at a draw: fp=0x%08X ms=%.1f bytes=%u handed_over=%d any_cube=%d"
                 " ctrl=0x%X cube=0x%X alpha=%u unnorm=0x%X alias=0x%X native_depth=%d%c",
@@ -4481,7 +4538,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
 
     key.pso   = pso;
     key.fpc_n = (u16)fpc_n;
-    key.sampler_mask = rsx_guest_sampler_mask(hlsl);
+    key.sampler_mask = plain && fp_text_mode() ? kept_mask : rsx_guest_sampler_mask(hlsl);
     guest_sampler_note_mask(key.ucode_hash, key.sampler_mask);
     s_pso_sampler_mask = key.sampler_mask;
     if (fpc_n <= VP_FPCB_MAX_CONSTS)
@@ -9328,6 +9385,7 @@ skip_dump_consider: ;
         ULONGLONG tnow = GetTickCount64();
         if (s_tt0 == 0) s_tt0 = tnow;
         if (tnow - s_tt0 >= 1000 && s_d3d.hwnd) {
+            fp_text_report();
             extern char g_rsx_title_base[128];
             char tb[256];
             snprintf(tb, sizeof(tb), "%s | FPS: %.2f | batches: %.1f | draws: %u | %ux%u",
