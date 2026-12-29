@@ -97,6 +97,12 @@ static LRESULT CALLBACK null_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* Swallowed. Esc is the pad's START key (see libs/input/cellPad.c
          * keyboard map); quit with the close button or Alt+F4 (WM_CLOSE). */
         return 0;
+    case WM_SYSCOMMAND:
+        /* A tap of ALT or F10 opens the window menu. DefWindowProc runs that
+         * menu in its own message loop on this thread, which also renders, so
+         * the game stood still until the next key. Alt+F4 is SC_CLOSE. */
+        if ((wp & 0xFFF0) == SC_KEYMENU) return 0;
+        break;
     }
 
     return DefWindowProcA(hwnd, msg, wp, lp);
