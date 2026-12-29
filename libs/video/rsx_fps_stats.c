@@ -291,14 +291,6 @@ static void fps_summary(void)
     }
 }
 
-/* Completed presents since process start. Read-only: no clock read and no
- * state change. The count never resets. During a frame it equals the frame
- * column of the CSV row of that frame: a row is written before its increment. */
-unsigned long long rsx_fps_stats_presents(void)
-{
-    return s_total_presents;
-}
-
 void rsx_fps_stats_on_present(void)
 {
     unsigned long long dt = 0;

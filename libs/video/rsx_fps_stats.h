@@ -54,10 +54,6 @@ void rsx_fps_stats_on_present(void);
 /* Count one accepted guest flip request. */
 void rsx_fps_stats_on_flip(void);
 
-/* Completed presents since process start. Read-only. It stays 0 while
- * FPS_STATS is off. */
-unsigned long long rsx_fps_stats_presents(void);
-
 #ifdef __cplusplus
 }
 #endif
