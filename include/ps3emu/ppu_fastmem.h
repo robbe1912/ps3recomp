@@ -681,6 +681,7 @@ static __inline PPU_FM_ALWAYS_INLINE uint64_t ppu_fm_read64_lean(uint32_t ea)
  * reserved line goes to the family with the original address. */
 static __inline PPU_FM_ALWAYS_INLINE void ppu_fm_write8_body(uint64_t a, uint32_t ea, uint8_t v)
 {
+    vm_cpu_write_sync(ea, 1);
     if (PPU_FM_UNLIKELY(g_spu_coh_armed && spu_coh_bitmap_test(ea))) {
         vm_write8(a, v); return;    /* locked-line path */
     }
@@ -689,6 +690,7 @@ static __inline PPU_FM_ALWAYS_INLINE void ppu_fm_write8_body(uint64_t a, uint32_
 
 static __inline PPU_FM_ALWAYS_INLINE void ppu_fm_write16_body(uint64_t a, uint32_t ea, uint16_t v)
 {
+    vm_cpu_write_sync(ea, 2);
     if (PPU_FM_UNLIKELY(g_spu_coh_armed && spu_coh_bitmap_test(ea))) {
         vm_write16(a, v); return;
     }
@@ -698,6 +700,7 @@ static __inline PPU_FM_ALWAYS_INLINE void ppu_fm_write16_body(uint64_t a, uint32
 
 static __inline PPU_FM_ALWAYS_INLINE void ppu_fm_write32_body(uint64_t a, uint32_t ea, uint32_t v)
 {
+    vm_cpu_write_sync(ea, 4);
     if (PPU_FM_UNLIKELY(g_spu_coh_armed && spu_coh_bitmap_test(ea))) {
         vm_write32(a, v); return;
     }
@@ -707,6 +710,7 @@ static __inline PPU_FM_ALWAYS_INLINE void ppu_fm_write32_body(uint64_t a, uint32
 
 static __inline PPU_FM_ALWAYS_INLINE void ppu_fm_write64_body(uint64_t a, uint32_t ea, uint64_t v)
 {
+    vm_cpu_write_sync(ea, 8);
     if (PPU_FM_UNLIKELY(g_spu_coh_armed && spu_coh_bitmap_test(ea))) {
         vm_write64(a, v); return;
     }
@@ -866,9 +870,9 @@ static __inline PPU_FM_NOINLINE void ppu_fm_write64_out(uint64_t a, uint64_t v)
  *     ppu_vm_size, and the page before the end. An access of up to 8
  *     bytes that starts in its last 7 bytes ends past ppu_vm_size;
  *   - GCM ref-poll: the page of the address, for reads;
- *   - read sync: vm_read_sync_mark_range sets K_SYNC and the read bit on
- *     the pages of its range, and the read bit on the page before the
- *   range. It calls a hook; ppu_fm_arm installs it;
+ *   - read and write sync: vm_read_sync_mark_range sets K_SYNC and both
+ *     route bits on the pages of its range, and both route bits on the page
+ *     before the range. It calls a hook; ppu_fm_arm installs it;
  *   - alias window: a page of the window with the page answer ALIAS has
  *     K_ALIAS. The one test of the site includes that bit, so a plain
  *     page pays no instruction for it. The block of the test sends a set

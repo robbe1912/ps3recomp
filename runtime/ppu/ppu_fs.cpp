@@ -20,6 +20,7 @@
 #include "sdata_decrypt.h"   /* SDATA/EDAT (NPD) decryption for cellFsSdataOpen */
 #include "ps3emu/loadtime_trace.h"   /* #11 load-stage timing (observer) */
 #include "../memory/vm_watch_hooks.h"   /* fread into guest memory is announced */
+#include "ps3emu/guest_read_sync.h"      /* vm_cpu_write_sync */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -485,6 +486,7 @@ static void cellFsRead(ppu_context* ctx)
     unsigned long long rd0 = loadtime_on() ? loadtime_us() : 0;
     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
     fs_prefault(buf, nbytes);
+    vm_cpu_write_sync(buf, (uint32_t)nbytes);   /* pending device writes of a render target land first */
     vm_note_write(buf, (size_t)nbytes);
     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);   /* raw bytes, no swap */
     vm_note_write_check(n < (size_t)nbytes && ferror(g_files[fd]), "cellFsRead");
@@ -910,6 +912,7 @@ static void cellFsAioRead(ppu_context* ctx)
         /* AIO reads are absolute -- they do not disturb the fd's own file
          * position, and the guest interleaves them freely across threads. */
         if (HOST_FSEEK64(g_files[fd], offset) == 0) {
+            vm_cpu_write_sync(buf, (uint32_t)size);
             vm_note_write(buf, (size_t)size);
             n = fread(vm_base + buf, 1, (size_t)size, g_files[fd]);
             vm_note_write_check(n < (size_t)size && ferror(g_files[fd]), "cellFsReadWithOffset");

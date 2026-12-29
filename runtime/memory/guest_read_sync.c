@@ -59,6 +59,25 @@ void vm_read_sync_dispatch(uint32_t address, uint32_t bytes) {
     if(handler)handler(address,bytes,s_opaque);
 }
 
+static vm_read_sync_handler s_write_handler;
+static void *s_write_opaque;
+void vm_write_sync_set_handler(vm_read_sync_handler handler, void *opaque) {
+    if(handler) s_write_opaque=opaque;
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedExchangePointer((void *volatile *)&s_write_handler,(void *)handler);
+#else
+    __atomic_store_n(&s_write_handler,handler,__ATOMIC_RELEASE);
+#endif
+}
+void vm_write_sync_dispatch(uint32_t address, uint32_t bytes) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    vm_read_sync_handler handler=(vm_read_sync_handler)_InterlockedCompareExchangePointer((void *volatile *)&s_write_handler,NULL,NULL);
+#else
+    vm_read_sync_handler handler=__atomic_load_n(&s_write_handler,__ATOMIC_ACQUIRE);
+#endif
+    if(handler)handler(address,bytes,s_write_opaque);
+}
+
 static vm_read_snapshot_handler s_snapshot_handler;
 static void *s_snapshot_opaque;
 void vm_read_snapshot_set_handler(vm_read_snapshot_handler handler, void *opaque) {

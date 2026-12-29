@@ -85,6 +85,24 @@ static inline void vm_cpu_read_sync(uint32_t address, uint32_t bytes) {
     for (unsigned page=first;page<=last;page++)
         if(vm_read_sync_page(page)) { vm_read_sync_dispatch(address,bytes); return; }
 }
+/* CPU writes of device-owned guest pages. The device wrote its surface before
+ * this store, so the pending device bytes land first and the store goes on top
+ * of them. Without that order a later read copies the surface over the store.
+ * The marked pages are those of the reads. The handler is a separate one: NULL
+ * (the start) means that a store synchronizes nothing. */
+void vm_write_sync_set_handler(vm_read_sync_handler handler, void *opaque);
+void vm_write_sync_dispatch(uint32_t address, uint32_t bytes);
+static inline void vm_cpu_write_sync(uint32_t address, uint32_t bytes) {
+    if (!bytes || (uint64_t)address+bytes > UINT64_C(0x100000000)) return;
+#if defined(_MSC_VER) && !defined(__clang__)
+    if (!_InterlockedCompareExchange((volatile long *)&vm_read_sync_any, 0, 0)) return;
+#else
+    if (!__atomic_load_n(&vm_read_sync_any, __ATOMIC_ACQUIRE)) return;
+#endif
+    unsigned first=address>>12, last=(unsigned)(((uint64_t)address+bytes-1)>>12);
+    for (unsigned page=first;page<=last;page++)
+        if(vm_read_sync_page(page)) { vm_write_sync_dispatch(address,bytes); return; }
+}
 #ifdef __cplusplus
 }
 #endif

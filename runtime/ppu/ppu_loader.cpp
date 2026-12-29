@@ -2083,25 +2083,26 @@ static unsigned char ppu_fm_page_kind(uint32_t e)
 /* PPU_FM4: sets the page bytes of the fast memory path for a range that the
  * read sync marks. The lean gate of a PPU read has no inline test of the
  * marks: it sends each read of a flagged page to the out-of-line function,
- * and that function has the test. Reads get the route bit: the sync is for
- * reads only. The page before the range gets it too: an access of up to 8
+ * and that function has the test. Both kinds get the route bit: a store of a
+ * page with pending device writes lets these land first (vm_cpu_write_sync).
+ * The page before the range gets it too: an access of up to 8
  * bytes that starts there can end in the range. */
 static void ppu_fm_mark_sync(unsigned first, unsigned last)
 {
-    if (first > 0) ppu_fm_page_or(first - 1u, (unsigned char)PPU_FM_K_READ);
+    if (first > 0) ppu_fm_page_or(first - 1u, (unsigned char)(PPU_FM_K_READ | PPU_FM_K_WRITE));
     for (unsigned p = first; p <= last; p++)
-        ppu_fm_page_or(p, (unsigned char)(PPU_FM_K_READ | PPU_FM_K_SYNC));
+        ppu_fm_page_or(p, (unsigned char)(PPU_FM_K_READ | PPU_FM_K_WRITE | PPU_FM_K_SYNC));
 }
 
 /* PPU_FM4: the page before a range that the read sync marked already. The
  * pages of the range keep their bits (PPU_FM_K_SYNC), but the alias table
- * can clear the read bit of the page before the range (ppu_fm_window_end),
+ * can clear the route bits of the page before the range (ppu_fm_window_end),
  * so each mark of the range sets it again. vm_read_sync_mark_edge calls
  * this hook for a mark that the caller skips. */
 static void ppu_fm_mark_sync_edge(unsigned first)
 {
     if (!first) return;   /* the runtime does not call the hook for page 0 */
-    ppu_fm_page_or(first - 1u, (unsigned char)PPU_FM_K_READ);
+    ppu_fm_page_or(first - 1u, (unsigned char)(PPU_FM_K_READ | PPU_FM_K_WRITE));
 }
 
 static void ppu_fm_mark_coh(uint32_t page)
@@ -2698,9 +2699,9 @@ void vm_write8 (uint64_t a, uint8_t  v) { a = ppu_alias_norm(a); barrier_watch_h
         if(nw==(uint32_t)g_pt_val && cur!=(uint32_t)g_pt_val) pt_record(wa);
         else if(((uint32_t)a&3)==0 && v!=0) pt_restore(wa); /* MSB byte set non-zero = restored */ } }
 #endif
-    VM_WRITE_COH(a, &v, 1); }
+    vm_cpu_write_sync((uint32_t)a, 1); VM_WRITE_COH(a, &v, 1); }
 void vm_write16(uint64_t a, uint16_t v) { a = ppu_alias_norm(a); barrier_watch_hit((uint32_t)a, v, 2, __builtin_return_address(0)); if (vm_oob((uint32_t)a,2) || vm_null_store((uint32_t)a, v, 2, __builtin_return_address(0))) return;
-    v = __builtin_bswap16(v); VM_WRITE_COH(a, &v, 2); }
+    vm_cpu_write_sync((uint32_t)a, 2); v = __builtin_bswap16(v); VM_WRITE_COH(a, &v, 2); }
 void vm_write32(uint64_t a, uint32_t v) { a = ppu_alias_norm(a); barrier_watch_hit((uint32_t)a, v, 4, __builtin_return_address(0)); if (vm_oob((uint32_t)a,4) || vm_null_store((uint32_t)a, v, 4, __builtin_return_address(0))) return;
 #ifdef _WIN32
     /* PT restore: a full-word store of a valid pointer (high byte set) to a
@@ -2708,7 +2709,7 @@ void vm_write32(uint64_t a, uint32_t v) { a = ppu_alias_norm(a); barrier_watch_h
     if (g_pt_val>=0 && (v>>24)!=0) pt_restore((uint32_t)a);
 #endif
     { uint32_t _v = v;
-      v = __builtin_bswap32(v); VM_WRITE_COH(a, &v, 4);
+      vm_cpu_write_sync((uint32_t)a, 4); v = __builtin_bswap32(v); VM_WRITE_COH(a, &v, 4);
       /* Raw SPU problem state: run control, mailboxes and signal notification
        * have side effects. The plain store above still happens -- the registers
        * are guest memory and the PPU reads most of them straight back. */
@@ -2722,7 +2723,7 @@ void vm_write64(uint64_t a, uint64_t v) { a = ppu_alias_norm(a);
     barrier_watch_hit((uint32_t)a,     (uint32_t)(v >> 32), 4, __builtin_return_address(0));
     barrier_watch_hit((uint32_t)a + 4, (uint32_t)v,         4, __builtin_return_address(0));
     if (vm_oob((uint32_t)a,8) || vm_null_store((uint32_t)a, (uint32_t)(v >> 32), 8, __builtin_return_address(0))) return;
-    v = __builtin_bswap64(v); VM_WRITE_COH(a, &v, 8); }
+    vm_cpu_write_sync((uint32_t)a, 8); v = __builtin_bswap64(v); VM_WRITE_COH(a, &v, 8); }
 }
 
 /* ---- malloc allocation tracker (PS3_ALLOCTAG) -------------------------------
