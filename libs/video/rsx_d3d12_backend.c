@@ -4048,10 +4048,12 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     }
     const u64 alias_key = rsx_texture_alias_key(alias_mask, alias_remap, 1u);
     int exp32 = (fp_ctrl & 0x40u) ? 1 : 0;
-    /* Fold the unnormalized-scale state (mask + per-unit dims) into the key. */
+    /* Fold the unnormalized-scale state (mask + per-unit dims) into the key.
+     * Equal sizes can belong to different units, so the mask counts too. */
     u32 unnorm_key = 0;
     if (unnorm_mask) {
         u64 h = 1469598103934665603ull;
+        h ^= unnorm_mask; h *= 1099511628211ull;
         for (int _u = 0; _u < 16; _u++) if (unnorm_mask & (1u << _u)) {
             h ^= unnorm_dim ? unnorm_dim[_u][0] : 0; h *= 1099511628211ull;
             h ^= unnorm_dim ? unnorm_dim[_u][1] : 0; h *= 1099511628211ull;
@@ -4307,11 +4309,10 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         }
     }
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
-    const u64 fxc_before = s_fp_bytecode_misses; const unsigned disk_before = shader_disk_hits;
+    const u64 compiles_before = s_fp_bytecode_compiles;
     const double fxc_started = shader_cache_stats() ? perf_now() : 0;
     HRESULT hr = fp_compile_cached(fp_addr,hlsl,&pb,&e);
-    if (!shader_prefetch_active && shader_cache_stats() && s_fp_bytecode_misses != fxc_before &&
-        shader_disk_hits == disk_before)
+    if (shader_cache_stats() && s_fp_bytecode_compiles != compiles_before)
         fprintf(stderr, "[SHADERPREP] compiled at a draw: fp=0x%08X ms=%.1f bytes=%u handed_over=%d any_cube=%d"
                 " ctrl=0x%X cube=0x%X alpha=%u unnorm=0x%X alias=0x%X native_depth=%d%c",
                 fp_addr, (perf_now() - fxc_started) * 1000.0, (unsigned)strlen(hlsl),

@@ -6,6 +6,7 @@
 #include "rsx_shader_pool_backend.h"
 static rsx_shader_cache s_fp_bytecode;
 static u64 s_fp_bytecode_hits,s_fp_bytecode_misses,s_fp_bytecode_failures,s_fp_bytecode_refusals;
+static u64 s_fp_bytecode_compiles;   /* calls of the compiler by the renderer: no disk hit, no result of a worker */
 static void fp_blob_retain(void* context,void* pointer)
 { (void)context;ID3DBlob* b=(ID3DBlob*)pointer;b->lpVtbl->AddRef(b); }
 static void fp_blob_release(void* context,void* pointer)
@@ -38,6 +39,7 @@ static HRESULT fp_compile_cached(u32 fp,const char* source,ID3DBlob** blob,ID3DB
     if(shader_disk_load(&key,blob)){hr=S_OK;s_fp_disk_origin=1;}
     else if(shader_claim(&key,blob)){hr=S_OK;shader_disk_store(&key,*blob);}
     else{
+        s_fp_bytecode_compiles++;
         hr=fp_compile_uncached(&key,blob,error);
         if(SUCCEEDED(hr) && *blob)shader_disk_store(&key,*blob);
     }
