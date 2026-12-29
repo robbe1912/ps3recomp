@@ -11,6 +11,18 @@ static DWORD s_shader_disk_error;
 static const char* s_shader_disk_stage="initialize";
 static int s_shader_disk_requested;
 static volatile LONG s_shader_disk_notice;
+/* RSX_SHADER_PRELOAD=1: a thread reads the files of the cache into memory at the start.
+ * RSX_PIPELINE_PRELOAD=1 (rsx_d3d12_pipeline_store.inc) needs them and waits for the event. */
+static HANDLE s_shader_preloaded;
+static DWORD WINAPI shader_disk_preload_main(LPVOID unused)
+{
+    (void)unused;LARGE_INTEGER a,b,f;QueryPerformanceCounter(&a);
+    const unsigned files=rsx_shader_disk_preload(&s_shader_disk);
+    QueryPerformanceCounter(&b);QueryPerformanceFrequency(&f);
+    fprintf(stderr,"[SHADERPRELOAD] files=%u bytes=%llu ms=%.0f\n",files,(unsigned long long)s_shader_disk.image_bytes,
+        (double)(b.QuadPart-a.QuadPart)*1000.0/(double)f.QuadPart);
+    SetEvent(s_shader_preloaded);return 0;
+}
 static BOOL CALLBACK shader_disk_initialize(PINIT_ONCE once,PVOID arg,PVOID* result)
 {
     (void)once;(void)arg;(void)result;
@@ -30,6 +42,12 @@ static BOOL CALLBACK shader_disk_initialize(PINIT_ONCE once,PVOID arg,PVOID* res
     }
     s_shader_disk_stage="directory";
     if(!rsx_shader_disk_init(&s_shader_disk,directory,compiler))s_shader_disk_error=GetLastError();
+    const char *preload=getenv("RSX_SHADER_PRELOAD"),*pipelines=getenv("RSX_PIPELINE_PRELOAD");
+    if(s_shader_disk.enabled && ((preload && !strcmp(preload,"1")) || (pipelines && !strcmp(pipelines,"1")))){
+        s_shader_preloaded=CreateEventA(NULL,TRUE,FALSE,NULL);
+        HANDLE t=s_shader_preloaded?CreateThread(NULL,0,shader_disk_preload_main,NULL,0,NULL):NULL;
+        if(t){SetThreadPriority(t,THREAD_PRIORITY_BELOW_NORMAL);CloseHandle(t);}
+    }
     return TRUE; /* Cache refusal always falls back to compilation. */
 }
 static void shader_disk_ready(void)
