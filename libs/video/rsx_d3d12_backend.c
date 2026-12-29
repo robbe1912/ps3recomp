@@ -488,6 +488,7 @@ typedef struct {
     u32                   tex_src_offset;       /* guest RSX offset of atlas    */
     int                   tex_bound;            /* a texture is bound for draws */
     int                   tex_dirty;            /* re-upload needed this frame  */
+    int                   tex_skipped;          /* a bound atlas was not uploaded: no record sampled it */
 
     /* Real RSX vertex-program path: the captured VP is decompiled to HLSL and
      * used as the vertex shader, fed the raw float4 attrib0 + the vp_c[]
@@ -3015,6 +3016,10 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx, unsigned reason, i
 }
 
 #include "rsx_d3d12_fallback.h"
+#include "rsx_d3d12_atlas.h"
+
+/* The plan results of the process, for the [ATLASUPLOAD] line. */
+static struct rsx_atlas_counts s_atlas_counts;
 
 /* Decompile the captured RSX vertex program to HLSL and build the VP PSO
  * (decompiled VS + atlas alpha-test PS). One-shot per program. */
@@ -7303,7 +7308,8 @@ static void shader_prepare_draw(D3D12DrawRecord* dr,int use_pool)
 static ID3D12PipelineState* vp_select_draw_pso(const D3D12DrawRecord* dr,
                                                ID3D12PipelineState* compiled)
 {
-    return rsx_d3d12_fallback_select(compiled, s_d3d.tex_ready, dr->depth_slot != 0,
+    return rsx_d3d12_fallback_select(compiled,
+        rsx_atlas_present(s_d3d.tex_ready, s_d3d.tex_skipped), dr->depth_slot != 0,
         s_d3d.pipeline_state_vp, s_d3d.pipeline_state_vp_color,
         s_d3d.pipeline_state_vp_no_depth, s_d3d.pipeline_state_vp_color_no_depth);
 }
@@ -7389,6 +7395,7 @@ static void render_frame(void)
     if (phase_on()) s_phase.drain = perf_now() - ph0;
     phase_gpu_collect();
 
+    int atlas_sampled = 0;   /* a record of this batch samples the legacy atlas */
     /* Resolve depth resources before recording. No color-target change
      * discards an existing guest depth surface. Only records that test or
      * clear depth/stencil get an attachment: colour-only records keep stale
@@ -7401,6 +7408,7 @@ static void render_frame(void)
         _prev_depth_res[_di] = s_d3d.depth_cache.surfaces[_di].resource;
     for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; ++d) {
         D3D12DrawRecord* dr = &s_d3d.draws[d];
+        atlas_sampled |= rsx_atlas_sampled(dr->is_vp, dr->is_clear, dr->textured);
         if (!dr->is_vp) continue;
         if (!rsx_d3d12_depth_required(dr->is_clear, dr->clear_flags, (uint32_t)dr->ds_key)) {
             dr->depth_slot = 0;
@@ -7490,8 +7498,29 @@ static void render_frame(void)
      * every bind), not just once. Uploading only on first bind left every glyph
      * added after frame 1 sampling stale texels -> torn text. The backend is
      * synchronous (wait_for_gpu each frame), so recreating the resource per
-     * dirty frame is safe. */
-    if (s_d3d.tex_bound && (!s_d3d.tex_ready || s_d3d.tex_dirty) && s_d3d.srv_heap && s_d3d.pipeline_state_tex) {
+     * dirty frame is safe.
+     *
+     * Only when a record of this batch samples it (rsx_d3d12_atlas.h). A title
+     * that draws with vertex programs reads its B8 textures through their own
+     * slots. RSX_ATLAS_ALWAYS=1 uploads it for each batch, as before.
+     *
+     * Each plan result counts (rsx_atlas_count). The line [ATLASUPLOAD] comes
+     * at the first skip or upload, then at each 4096th batch. */
+    int atlas = RSX_ATLAS_KEEP;
+    if (s_d3d.srv_heap && s_d3d.pipeline_state_tex &&
+        rsx_atlas_stale(s_d3d.tex_bound, s_d3d.tex_ready, s_d3d.tex_dirty, s_d3d.tex_skipped)) {
+        static int always = -1;
+        if (always < 0) { const char* e = getenv("RSX_ATLAS_ALWAYS"); always = e && e[0] == '1'; }
+        atlas = rsx_atlas_plan(s_d3d.tex_bound, s_d3d.tex_ready, s_d3d.tex_dirty,
+                               s_d3d.tex_skipped, always || atlas_sampled);
+        if (atlas == RSX_ATLAS_SKIP) s_d3d.tex_skipped = 1;
+    }
+    if (rsx_atlas_count(&s_atlas_counts, atlas, s_d3d.tex_ready)) {
+        fprintf(stderr, "[ATLASUPLOAD] batches=%u skipped=%u uploaded=%u no_resource=%u\n",
+                s_atlas_counts.batches, s_atlas_counts.skipped, s_atlas_counts.uploaded, s_atlas_counts.no_resource);
+        fflush(stderr);
+    }
+    if (atlas == RSX_ATLAS_UPLOAD) {
         extern uint8_t* vm_base;
         u32 w = s_d3d.tex_w, h = s_d3d.tex_h;
         u32 pitch = (w + 255) & ~255u;   /* D3D12 requires 256-byte row pitch */
@@ -7563,6 +7592,7 @@ static void render_frame(void)
                 s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_d3d.tex_resource, &sv, sh);
 
                 s_d3d.tex_ready = 1;
+                s_d3d.tex_skipped = 0;
                 s_d3d.tex_dirty = 0;   /* content now in sync with guest atlas */
                 { static int _au = 0; if (_au++ < 3)
                     printf("[D3D12] atlas uploaded (%ux%u R8) -> textured\n", w, h); }
@@ -8255,8 +8285,8 @@ static void render_frame(void)
         /* Textured geometry (dbgfont atlas) uses the sampling PS; untextured 3D
          * (vkcube) uses the colour-only PS. Fall back to whichever exists. */
         ID3D12PipelineState* vpso =
-            (s_d3d.tex_ready && s_d3d.pipeline_state_vp) ? s_d3d.pipeline_state_vp
-                                                         : s_d3d.pipeline_state_vp_color;
+            (rsx_atlas_present(s_d3d.tex_ready, s_d3d.tex_skipped) && s_d3d.pipeline_state_vp)
+                ? s_d3d.pipeline_state_vp : s_d3d.pipeline_state_vp_color;
         if (!vpso) vpso = s_d3d.pipeline_state_vp;
         { static int cap = -1, n = 0;
           if (cap < 0) { const char* e = getenv("VP_SUBMIT"); cap = e ? atoi(e) : 0; }
@@ -11730,6 +11760,7 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
         if (s_d3d.tex_w != width || s_d3d.tex_h != height) {
             /* dims changed -> resource must be (re)created in render_frame */
             s_d3d.tex_ready = 0;
+            s_d3d.tex_skipped = 0;
         }
         s_d3d.tex_w     = width;
         s_d3d.tex_h     = height;
@@ -12169,24 +12200,6 @@ static u32 s_vca_bytes, s_vca_active, s_vc_frame = 1, s_vc_last_switch;
 static int s_vc_on = -1, s_vc_verify, s_vc_stats;
 static struct { u64 calls, hit, hit_v, fill, fill_v, dirty, bypass, full, unwatched, noncontig, reemit, reemit_v, switches,
                 verified, bad, t_hit, t_fill; } s_vcs;
-/* RSX_VC_MOVE_KB=<n>: up to n KiB of entries a present move to the active
- * arena when a draw uses them. An arena switch empties the older arena. The
- * entries that a scene still used there were converted again in one frame.
- * With the move, few used entries are left there at the next switch.
- * 512 by default; 0: no move. */
-static u32 s_vc_move_bytes, s_vc_move_left;   /* the bound of a present; what is left of it */
-/* 1 when a clean entry has to move to the active arena now: the caller fills
- * it again there. The records that read the old output keep it: only a
- * switch empties the older arena. `need` is the room that the fill asks for.
- * The last entry of a present may be larger than what is left. */
-static int vc_move_now(const vc_ent* e, u64 need)
-{
-    if (!s_vc_move_left || e->arena == (u8)s_vca_active) return 0;
-    if (s_vca[s_vca_active].top + need + 256u > s_vca_bytes / 4 * 3) return 0;   /* never the reason for a switch */
-    const u32 bytes = e->out * e->stride;
-    s_vc_move_left -= bytes < s_vc_move_left ? bytes : s_vc_move_left;
-    return 1;
-}
 static u32 vc_convert(const rsx_state* state, u32 first, u32 count, int kind)
 {
     return kind ? upload_strip_vp_indexed(state, first, count, kind == 2) : upload_tris_vp_indexed(state, first, count);
@@ -12483,7 +12496,6 @@ static int vc_enabled(void)
         s_vca[i].gpu = s_vca[i].res->lpVtbl->GetGPUVirtualAddress(s_vca[i].res);
         s_vca[i].gen = 1;
     }
-    e = getenv("RSX_VC_MOVE_KB"); s_vc_move_bytes = (e ? (u32)atoi(e) : 512u) << 10;
     e = getenv("RSX_VC_CACHE_VERIFY"); s_vc_verify = e && e[0] == '1';
     e = getenv("RSX_VC_CACHE_STATS"); s_vc_stats = e && e[0] == '1';
     fprintf(stderr, "[VCACHE] on: 2 x %u MiB arenas%s, %u entries%s\n", mb,
@@ -12495,7 +12507,6 @@ static void vc_frame(void)
 {
     if (s_vc_on != 1) return;
     ++s_vc_frame;
-    s_vc_move_left = s_vc_move_bytes;
     vc_arena* a = &s_vca[s_vca_active];
     /* Switches stay VC_SWITCH_GAP presents apart: a live set larger than
      * an arena would otherwise refill and switch every present. Until then
@@ -12620,7 +12631,7 @@ static u32 vc_upload(const rsx_state* state, u32 first, u32 count, int kind, int
          * offsets now show other data. */
         if (clean && main_mask && e->mn <= e->mx)
             clean = vc_check_main_spans(e, state, main_mask);
-        if (clean && !vc_move_now(e, (u64)(kind ? 3u : 1u) * count * stride)) {
+        if (clean) {
             if (e->last_frame != s_vc_frame) e->last_frame = s_vc_frame;
             if (s_vc_verify && ++s_vcs.verified % VC_VERIFY_EVERY == 0)
                 vc_verify_hit(e, state, first, count, kind, idx_ea);
@@ -12747,8 +12758,7 @@ static u32 vc_upload_arrays(const rsx_state* state, u32 first, u32 count, int ki
             }
             if (ok && main_mask && ent->mn <= ent->mx)
                 ok = vc_check_main_spans(ent, state, main_mask);
-            const int move = ok && vc_move_now(ent, 3ull * count * stride);
-            if (ok && !move) {
+            if (ok) {
                 if (ent->last_frame != s_vc_frame) ent->last_frame = s_vc_frame;
                 ent->pad_[0] = 0;
                 *rec = ent->off; *buf = ent->arena + 1u;
@@ -12756,10 +12766,8 @@ static u32 vc_upload_arrays(const rsx_state* state, u32 first, u32 count, int ki
                 if (s_vc_stats) { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); s_vcs.t_hit += (u64)(t1.QuadPart - t0.QuadPart); }
                 return ent->out;
             }
-            if (!move) {
-                was_dirty = 1;
-                if (ent->pad_[0] < 255u) ent->pad_[0]++;
-            }
+            was_dirty = 1;
+            if (ent->pad_[0] < 255u) ent->pad_[0]++;
         } else if (!ent->valid && ent->pad_[0] >= 2u && (s_vc_frame - ent->last_frame) <= 4u) {
             ent->last_frame = s_vc_frame;
             s_vcs.bypass++;
