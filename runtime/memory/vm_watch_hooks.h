@@ -1,5 +1,4 @@
-/* From sp00nznet/ps3recomp e85647a33ce5f9391788f0e3f52ab395a7fe6a89, PRs #727 and #728.
- * MIT; Copyright (c) 2026 Ned Heller / sp00nznet. See LICENSE. */
+/* Ported from sp00nznet/ps3recomp runtime/memory (PRs #727, #728; MIT), master e85647a3. */
 /* Optional guest write-watch hooks (runtime/memory/vm_watch.h).
  *
  * Everything here is inert until the watch is enabled: each call is one load
@@ -42,51 +41,41 @@ typedef struct {
      * with an access error. Fatal in strict mode, naming `site`. */
     void (*note_write_check)(int failed_access, const char* site);
 } ps3_vm_watch_hooks;
-/* One merged definition per program: selectany on Windows (PE) with every
- * compiler, a weak definition elsewhere. GNU as (MinGW GCC) adds the section
- * offset of a weak definition to each reference to it. A weak object that
- * does not start its section then gets a wrong address. */
-#if defined(_WIN32)
+#ifdef _MSC_VER
 __declspec(selectany) ps3_vm_watch_hooks ps3_vm_watch_hook = {0};
 #else
 __attribute__((weak)) ps3_vm_watch_hooks ps3_vm_watch_hook = {0};
 #endif
 static inline void vm_watch_forget(uint32_t addr, uint32_t size, int writable)
 {
-    void (*fn)(uint32_t, uint32_t, int) = __atomic_load_n(&ps3_vm_watch_hook.forget, __ATOMIC_ACQUIRE);
-    if (fn) fn(addr, size, writable);
+    if (ps3_vm_watch_hook.forget) ps3_vm_watch_hook.forget(addr, size, writable);
 }
 static inline void vm_watch_forget_host(const void* host, size_t size, int writable)
 {
-    void (*fn)(const void*, size_t, int) = __atomic_load_n(&ps3_vm_watch_hook.forget_host, __ATOMIC_ACQUIRE);
-    if (fn) fn(host, size, writable);
+    if (ps3_vm_watch_hook.forget_host) ps3_vm_watch_hook.forget_host(host, size, writable);
 }
-/* Keep pages unavailable to the watch until the OS call completes. */
+/* Keep the range out of the watch until the platform call completes.
+ * Pass writable only if the call succeeded and leaves the range read-write. */
 static inline void vm_watch_change_begin(const void* host, size_t size)
 {
-    void (*fn)(const void*, size_t) = __atomic_load_n(&ps3_vm_watch_hook.change_begin, __ATOMIC_ACQUIRE);
-    if (fn) fn(host, size);
+    if (ps3_vm_watch_hook.change_begin) ps3_vm_watch_hook.change_begin(host, size);
 }
 static inline void vm_watch_change_end(const void* host, size_t size, int writable)
 {
-    void (*fn)(const void*, size_t, int) = __atomic_load_n(&ps3_vm_watch_hook.change_end, __ATOMIC_ACQUIRE);
-    if (fn) fn(host, size, writable);
+    if (ps3_vm_watch_hook.change_end) ps3_vm_watch_hook.change_end(host, size, writable);
 }
 static inline void vm_note_write(uint32_t ea, size_t len)
 {
-    void (*fn)(uint32_t, size_t) = __atomic_load_n(&ps3_vm_watch_hook.note_write, __ATOMIC_ACQUIRE);
-    if (fn) fn(ea, len);
+    if (ps3_vm_watch_hook.note_write) ps3_vm_watch_hook.note_write(ea, len);
 }
 static inline void vm_note_host_write(const void* host, size_t len)
 {
-    void (*fn)(const void*, size_t) = __atomic_load_n(&ps3_vm_watch_hook.note_host_write, __ATOMIC_ACQUIRE);
-    if (fn) fn(host, len);
+    if (ps3_vm_watch_hook.note_host_write) ps3_vm_watch_hook.note_host_write(host, len);
 }
 static inline void vm_note_write_check(int failed_access, const char* site)
 {
-    if (!failed_access) return;
-    void (*fn)(int, const char*) = __atomic_load_n(&ps3_vm_watch_hook.note_write_check, __ATOMIC_ACQUIRE);
-    if (fn) fn(failed_access, site);
+    if (failed_access && ps3_vm_watch_hook.note_write_check)
+        ps3_vm_watch_hook.note_write_check(failed_access, site);
 }
 #ifdef __cplusplus
 }

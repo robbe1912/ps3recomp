@@ -7,9 +7,15 @@
 #include "../ps3_log.h"
 #include "../spu/spu_context.h"   /* spu_lane_trace: the [WAIT] line */
 #include "sys_timer.h"   /* lv2_usec_deadline: sub-ms timed waits */
+#include "sys_ppu_thread.h"   /* PPU_THREAD_MAX: the rows of the wait trace */
 #include "../memory/vm.h"
 #include <string.h>
 #include <stdlib.h>      /* getenv (else the pointer return is truncated to int) */
+/* RD_PROBE_THREADSTATES: blocked-on tagging (sys_ppu_thread.c) */
+extern void ppu_thread_wait_begin(ppu_context* ctx, const char* kind, uint64_t a, uint64_t b);
+extern void ppu_thread_wait_end(ppu_context* ctx);
+/* sys_ppu_thread.c: the guest thread name of a slot (SEMAPHORE_WAIT_TRACE) */
+extern int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name);
 
 /* ---------------------------------------------------------------------------
  * Globals
@@ -320,6 +326,223 @@ int64_t sys_semaphore_destroy(ppu_context* ctx)
 }
 
 /* ---------------------------------------------------------------------------
+ * SEMAPHORE_WAIT_TRACE=1: the waits and the posts of the semaphores, one line
+ * per game second and per guest thread. Off by default: the wait and post
+ * paths then read one static int and do nothing else.
+ *
+ *   [semwait] tid=<guest thread> name=<ppu:name> sem=<id> waits=<waits>
+ *             long_waits=<waits of 1 ms or more> long_ms=<their sum>
+ *             max_ms=<the longest> last_post_tid=<guest thread of the last post>
+ *             wake_lag_ms=<sum of wake time minus post time> t=<us>
+ *   [sempost] tid=<guest thread> sem=<id> posts=<posts> t=<us>
+ *
+ * A line holds the counts of the second that has ended, and t is the clock
+ * of its end in microseconds. The first wait or post after each whole second
+ * of the monotonic clock prints the second. wake_lag_ms sums, over the long
+ * waits that took a token, the time from the last post to the semaphore to
+ * the wake of the waiter: the time the waiter needed to run after the post.
+ * A [sempost] line comes only for a semaphore that has a [semwait] line, so
+ * that a reader can match a waiter with the threads that post to it. No
+ * heap: the rows are arrays by guest thread and semaphore id, and each line
+ * is built on the stack.
+ * -----------------------------------------------------------------------*/
+typedef struct sem_trace_row {
+    unsigned long long long_waits;   /* of the waits: 1 ms or more */
+    unsigned long long long_us;      /* their sum */
+    unsigned long long max_us;       /* the longest */
+    unsigned long long lag_us;       /* wake time minus post time */
+    unsigned long long waits;        /* waits that ended; written last */
+} sem_trace_row;
+
+#define SEM_TRACE_TID_SLOTS  (PPU_THREAD_MAX + 1)   /* slot 0: a tid outside the thread table */
+#define SEM_TRACE_WORDS      ((SYS_SEMAPHORE_MAX + 63) / 64)   /* one bit per semaphore */
+#define SEM_TRACE_NUM        32                      /* a number in ms with three decimals */
+
+static sem_trace_row     s_sem_trace_wait[SEM_TRACE_TID_SLOTS][SYS_SEMAPHORE_MAX];
+static unsigned long long s_sem_trace_post[SEM_TRACE_TID_SLOTS][SYS_SEMAPHORE_MAX];
+static unsigned long long s_sem_trace_wait_any[SEM_TRACE_WORDS];   /* semaphores with a wait */
+static unsigned long long s_sem_trace_post_any[SEM_TRACE_WORDS];   /* semaphores with a post */
+
+static int sem_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* value = getenv("SEMAPHORE_WAIT_TRACE");
+        on = (value && value[0] == '1' && value[1] == 0) ? 1 : 0;
+    }
+    return on;
+}
+
+static unsigned sem_trace_slot(unsigned long long tid)
+{
+    return (tid == 0 || tid > PPU_THREAD_MAX) ? 0u : (unsigned)tid;
+}
+
+static unsigned long long sem_trace_us(unsigned long long ticks)
+{
+    unsigned long long frequency = ppu_wait_profile_frequency();
+    return (ticks / frequency) * 1000000ull + (ticks % frequency) * 1000000ull / frequency;
+}
+
+static void sem_trace_ms(unsigned long long us, char* out)
+{
+    snprintf(out, SEM_TRACE_NUM, "%llu.%03llu", us / 1000ull, us % 1000ull);
+}
+
+/* The guest thread name in the form of the host thread name, ppu:main for
+ * the main thread when its slot has no name, and ? when the runtime has no
+ * name for the thread. */
+static void sem_trace_name(unsigned slot, char* out, size_t size)
+{
+    unsigned tid = 0, cia = 0;
+    const char* name = 0;
+    int idx;
+    if (!slot) {
+        snprintf(out, size, "?");
+        return;
+    }
+    for (idx = 0; idx < PPU_THREAD_MAX; idx++) {
+        if (ppu_prof_snapshot(idx, &tid, &cia, &name) && tid == slot && name && name[0]) {
+            snprintf(out, size, "ppu:%.32s", name);
+            return;
+        }
+    }
+    snprintf(out, size, slot == 1 ? "ppu:main" : "?");
+}
+
+/* The first wait or post after each whole second of the monotonic clock
+ * prints the second that has ended. One thread prints; the others return. */
+static void sem_trace_tick(void)
+{
+    static unsigned long long s_due;    /* clock tick that ends the second; 0: not started */
+    unsigned char waited[(SYS_SEMAPHORE_MAX + 7) / 8] = { 0 };   /* semaphores with a wait line */
+    unsigned long long any_wait[SEM_TRACE_WORDS], any_post[SEM_TRACE_WORDS], now, due, next;
+    char line[384], tid[24], name[40], long_ms[SEM_TRACE_NUM], max_ms[SEM_TRACE_NUM],
+         lag_ms[SEM_TRACE_NUM];
+    int slot, sem_id, w;
+
+    now = ppu_wait_profile_now();      /* every caller comes here with the switch on */
+    due = __atomic_load_n(&s_due, __ATOMIC_ACQUIRE);
+    if (!due) {
+        /* The first call starts the first second. */
+        __atomic_compare_exchange_n(&s_due, &due, now + ppu_wait_profile_frequency(), 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        return;
+    }
+    if (now < due)
+        return;
+    /* The next whole second of the same grid, also when this call is late. */
+    next = due + ppu_wait_profile_frequency()
+           * (1ull + (now - due) / ppu_wait_profile_frequency());
+    if (!__atomic_compare_exchange_n(&s_due, &due, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    for (w = 0; w < SEM_TRACE_WORDS; w++) {
+        any_wait[w] = __atomic_exchange_n(&s_sem_trace_wait_any[w], 0ull, __ATOMIC_ACQ_REL);
+        any_post[w] = __atomic_exchange_n(&s_sem_trace_post_any[w], 0ull, __ATOMIC_ACQ_REL);
+    }
+    for (slot = 0; slot < SEM_TRACE_TID_SLOTS; slot++) {
+        if (slot)
+            snprintf(tid, sizeof tid, "%d", slot);
+        else
+            snprintf(tid, sizeof tid, "?");
+        for (sem_id = 1; sem_id <= SYS_SEMAPHORE_MAX; sem_id++) {
+            sem_trace_row* row = &s_sem_trace_wait[slot][sem_id - 1];
+            unsigned long long long_waits, long_us, max_us, lag_us, waits;
+            if (!(any_wait[(sem_id - 1) >> 6] & (1ull << ((sem_id - 1) & 63))))
+                continue;
+            long_waits = __atomic_exchange_n(&row->long_waits, 0ull, __ATOMIC_ACQ_REL);
+            long_us    = __atomic_exchange_n(&row->long_us, 0ull, __ATOMIC_ACQ_REL);
+            max_us     = __atomic_exchange_n(&row->max_us, 0ull, __ATOMIC_ACQ_REL);
+            lag_us     = __atomic_exchange_n(&row->lag_us, 0ull, __ATOMIC_ACQ_REL);
+            waits      = __atomic_exchange_n(&row->waits, 0ull, __ATOMIC_ACQ_REL);
+            if (!waits)
+                continue;
+            waited[(sem_id - 1) >> 3] |= (unsigned char)(1u << ((sem_id - 1) & 7));
+            sem_trace_ms(long_us, long_ms);
+            sem_trace_ms(max_us, max_ms);
+            sem_trace_ms(lag_us, lag_ms);
+            sem_trace_name(slot, name, sizeof name);
+            snprintf(line, sizeof line,
+                     "[semwait] tid=%s name=%s sem=%d waits=%llu long_waits=%llu long_ms=%s "
+                     "max_ms=%s last_post_tid=%llu wake_lag_ms=%s t=%lluus\n",
+                     tid, name, sem_id, waits, long_waits, long_ms, max_ms,
+                     __atomic_load_n(&g_sys_semaphores[sem_id - 1].last_post_tid, __ATOMIC_ACQUIRE),
+                     lag_ms, sem_trace_us(now));
+            fputs(line, stderr);
+        }
+        for (sem_id = 1; sem_id <= SYS_SEMAPHORE_MAX; sem_id++) {
+            unsigned long long posts;
+            if (!(any_post[(sem_id - 1) >> 6] & (1ull << ((sem_id - 1) & 63))))
+                continue;
+            posts = __atomic_exchange_n(&s_sem_trace_post[slot][sem_id - 1], 0ull, __ATOMIC_ACQ_REL);
+            if (!posts || !(waited[(sem_id - 1) >> 3] & (1u << ((sem_id - 1) & 7))))
+                continue;
+            snprintf(line, sizeof line, "[sempost] tid=%s sem=%d posts=%llu t=%lluus\n",
+                     tid, sem_id, posts, sem_trace_us(now));
+            fputs(line, stderr);
+        }
+    }
+}
+
+static unsigned long long sem_trace_wait_begin(void)
+{
+    if (!sem_trace_on())
+        return 0;
+    return ppu_wait_profile_now();
+}
+
+/* A wait that ended: its row gets one wait, and the long parts when it lasted
+ * 1 ms or more. A wait with a bad id has no row. */
+static void sem_trace_wait_end(ppu_context* ctx, int64_t result, unsigned long long started)
+{
+    uint32_t sem_id;
+    sem_trace_row* row;
+    unsigned long long wake, us, last_post;
+
+    if (!started)
+        return;
+    sem_id = LV2_ARG_U32(ctx, 0);
+    if (sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX)
+        return;
+    row = &s_sem_trace_wait[sem_trace_slot(ctx->thread_id)][sem_id - 1];
+    last_post = __atomic_load_n(&g_sys_semaphores[sem_id - 1].last_post_ticks, __ATOMIC_ACQUIRE);
+    wake = ppu_wait_profile_now();
+    us = sem_trace_us(wake - started);
+    __atomic_fetch_add(&row->waits, 1ull, __ATOMIC_RELAXED);
+    if (us >= 1000ull) {
+        __atomic_fetch_add(&row->long_waits, 1ull, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&row->long_us, us, __ATOMIC_RELAXED);
+        if (us > __atomic_load_n(&row->max_us, __ATOMIC_RELAXED))
+            __atomic_store_n(&row->max_us, us, __ATOMIC_RELAXED);
+        if (result == CELL_OK && last_post && wake >= last_post)
+            __atomic_fetch_add(&row->lag_us, sem_trace_us(wake - last_post), __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_or(&s_sem_trace_wait_any[(sem_id - 1) >> 6], 1ull << ((sem_id - 1) & 63),
+                      __ATOMIC_RELAXED);
+    sem_trace_tick();
+}
+
+/* The last post to a semaphore, under its lock. */
+static void sem_trace_stamp_post(sys_semaphore_info* s, ppu_context* ctx)
+{
+    if (!sem_trace_on())
+        return;
+    __atomic_store_n(&s->last_post_ticks, ppu_wait_profile_now(), __ATOMIC_RELAXED);
+    __atomic_store_n(&s->last_post_tid, (unsigned long long)ctx->thread_id, __ATOMIC_RELAXED);
+}
+
+static void sem_trace_post(ppu_context* ctx, uint32_t sem_id)
+{
+    if (!sem_trace_on())
+        return;
+    __atomic_fetch_add(&s_sem_trace_post[sem_trace_slot(ctx->thread_id)][sem_id - 1], 1ull,
+                      __ATOMIC_RELAXED);
+    __atomic_fetch_or(&s_sem_trace_post_any[(sem_id - 1) >> 6], 1ull << ((sem_id - 1) & 63),
+                      __ATOMIC_RELAXED);
+    sem_trace_tick();
+}
+
+/* ---------------------------------------------------------------------------
  * sys_semaphore_wait
  *
  * r3 = sem_id
@@ -327,6 +550,7 @@ int64_t sys_semaphore_destroy(ppu_context* ctx)
  * -----------------------------------------------------------------------*/
 /* SEM_ERRDBG=1: report non-OK returns. PSGL's PlatformDevice asserts on one of
  * these once per frame, and naming the failing call beats inferring it. */
+static int64_t sys_semaphore_wait_block(ppu_context* ctx);
 static int64_t sys_semaphore_wait_impl(ppu_context* ctx);
 int64_t sys_semaphore_wait(ppu_context* ctx)
 {
@@ -339,7 +563,15 @@ int64_t sys_semaphore_wait(ppu_context* ctx)
                 (unsigned)ctx->gpr[3], (long long)r, 10); }
     return r;
 }
+/* SEMAPHORE_WAIT_TRACE measures the whole body of the wait. */
 static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
+{
+    unsigned long long started = sem_trace_wait_begin();
+    int64_t r = sys_semaphore_wait_block(ctx);
+    sem_trace_wait_end(ctx, r, started);
+    return r;
+}
+static int64_t sys_semaphore_wait_block(ppu_context* ctx)
 {
     { static int _d = -1; if (_d < 0) _d = getenv("SEM_WAITDBG") ? 1 : 0;
       if (_d) { static int _n = 0; if (_n++ < 20)
@@ -388,6 +620,7 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
     if (!s->active)
         return (int64_t)(int32_t)CELL_ESRCH;
 
+    ppu_thread_wait_begin(ctx, "semaphore_wait", sem_id, timeout_us);
 #ifdef _WIN32
     /* value is the only count. The kernel semaphore is only a wake channel;
      * every wake re-checks value under the lock. */
@@ -448,6 +681,7 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
     s->value--;
     pthread_mutex_unlock(&s->mtx);
 #endif
+    ppu_thread_wait_end(ctx);
 
     return CELL_OK;
 }
@@ -558,6 +792,7 @@ int64_t sys_semaphore_post(ppu_context* ctx)
      * value under the lock; an orphaned token (waiter already left) is benign.
      * This is the lost-wake fix — a post can NEVER skip the release now. */
     int wake = (count < s->waiters) ? count : s->waiters;
+    sem_trace_stamp_post(s, ctx);
     LeaveCriticalSection(&s->value_lock);
 
     if (wake > 0)
@@ -572,9 +807,11 @@ int64_t sys_semaphore_post(ppu_context* ctx)
     /* Wake the waiters this post can satisfy (broadcast is also correct — they
      * re-check value — but min(count,waiters) signals is precise). */
     { int wake = (count < s->waiters) ? count : s->waiters;
+      sem_trace_stamp_post(s, ctx);
       for (int i = 0; i < wake; i++) pthread_cond_signal(&s->cv); }
     pthread_mutex_unlock(&s->mtx);
 #endif
+    sem_trace_post(ctx, sem_id);
 
     return CELL_OK;
 }

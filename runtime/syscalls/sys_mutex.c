@@ -9,6 +9,10 @@
 #include "../memory/vm.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>  /* getenv/atoi: PPU_MUTEX_SPIN throttle knob (GuestCpuBudget L4) */
+/* RD_PROBE_THREADSTATES: blocked-on tagging (sys_ppu_thread.c) */
+extern void ppu_thread_wait_begin(ppu_context* ctx, const char* kind, uint64_t a, uint64_t b);
+extern void ppu_thread_wait_end(ppu_context* ctx);
 
 /* ---------------------------------------------------------------------------
  * Globals
@@ -196,6 +200,7 @@ static int64_t sys_mutex_lock_impl(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EDEADLK;
     }
 
+    ppu_thread_wait_begin(ctx, "mutex_lock", mutex_id, timeout_us);
 #ifdef _WIN32
     if (timeout_us == 0) {
         /* Infinite wait */
@@ -235,6 +240,7 @@ static int64_t sys_mutex_lock_impl(ppu_context* ctx)
         }
     }
 #endif
+    ppu_thread_wait_end(ctx);
 
     m->owner_tid = caller_tid;
     m->lock_count++;
@@ -267,6 +273,12 @@ int64_t sys_mutex_trylock(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     uint64_t caller_tid = ctx->thread_id;
+
+    /* Round-4 spin-throttle REMOVED 2026-10-09: delivered no measurable FPS
+     * change, and the round-4 batch correlated with a nondeterministic
+     * t~20s job-completion wedge (2/3 runs). Restoring the exact round-3
+ * trylock path; SwitchToThread here is reachable again via re-add if a
+ * measured need appears. */
 
     /* Recursive re-entry. MUST still acquire the host primitive: unlock
      * calls LeaveCriticalSection unconditionally per guest unlock, so every

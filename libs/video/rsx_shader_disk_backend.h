@@ -3,6 +3,7 @@
 #ifndef RSX_SHADER_DISK_BACKEND_H
 #define RSX_SHADER_DISK_BACKEND_H
 #include "rsx_shader_disk_cache.h"
+#include "rsx_pso_stage_trace.h"
 static unsigned shader_disk_hits,shader_disk_stores;
 static INIT_ONCE s_shader_disk_once=INIT_ONCE_STATIC_INIT;
 static rsx_shader_disk_cache s_shader_disk;
@@ -36,20 +37,23 @@ static void shader_disk_ready(void)
 { InitOnceExecuteOnce(&s_shader_disk_once,shader_disk_initialize,NULL,NULL); }
 static int shader_disk_load(const rsx_shader_key* key,ID3DBlob** output)
 {
+    uint64_t pso_mark=rsx_pso_trace_mark();
     shader_disk_ready();void* bytes=NULL;size_t count=0;
-    if(!rsx_shader_disk_load(&s_shader_disk,key,&bytes,&count))return 0;
+    if(!rsx_shader_disk_load(&s_shader_disk,key,&bytes,&count)){rsx_pso_trace_add(RSX_PSO_STAGE_DISK,pso_mark);return 0;}
     ID3DBlob* blob=NULL;HRESULT hr=D3DCreateBlob(count,&blob);
-    if(FAILED(hr) || !blob){if(blob)blob->lpVtbl->Release(blob);free(bytes);return 0;}
+    if(FAILED(hr) || !blob){if(blob)blob->lpVtbl->Release(blob);free(bytes);rsx_pso_trace_add(RSX_PSO_STAGE_DISK,pso_mark);return 0;}
     memcpy(blob->lpVtbl->GetBufferPointer(blob),bytes,count);*output=blob;shader_disk_hits++;
-    free(bytes);return 1;
+    free(bytes);rsx_pso_trace_add(RSX_PSO_STAGE_DISK,pso_mark);return 1;
 }
 static void shader_disk_store(const rsx_shader_key* key,ID3DBlob* blob)
 {
     shader_disk_ready();if(!blob || !s_shader_disk_requested)return;
+    uint64_t pso_mark=rsx_pso_trace_mark();
     DWORD error=s_shader_disk_error;const char* stage=s_shader_disk_stage;
     if(s_shader_disk.enabled){
         if(rsx_shader_disk_store(&s_shader_disk,key,blob->lpVtbl->GetBufferPointer(blob),
-            blob->lpVtbl->GetBufferSize(blob))){shader_disk_stores++;return;}
+            blob->lpVtbl->GetBufferSize(blob))){shader_disk_stores++;
+            rsx_pso_trace_add(RSX_PSO_STAGE_PUBLISH,pso_mark);rsx_pso_trace_count(RSX_PSO_COUNT_STORES);return;}
         error=GetLastError();stage="store";
     }
     if(InterlockedCompareExchange(&s_shader_disk_notice,1,0)==0){

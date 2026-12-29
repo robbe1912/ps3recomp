@@ -14,10 +14,13 @@
 #include "cellPad.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include "../video/rsx_capture_event.h"
 #include <string.h>
 #include <math.h>
 #include "../../runtime/platform/win32_compat.h"   /* GetTickCount64 on POSIX */
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
+#include "ps3emu/loadtime_trace.h"   /* #11 load-stage timing (observer) */
+#include "ps3emu/plan_clock.h"   /* PAD_SCRIPT_CLOCK=plan: the clock of the plan */
 
 /* ---------------------------------------------------------------------------
  * Backend selection
@@ -127,9 +130,14 @@ static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
  * another application does not drive the game. Set PAD_NO_KEYBOARD=1 to
  * disable it entirely.
  *
- * Arrows = d-pad, Z/X/A/S = cross/circle/square/triangle, Q/W = L1/R1,
- * 1/2 = L2/R2, Enter = START, Tab = SELECT. The left stick mirrors the d-pad
- * so a title that reads the stick instead is playable too. */
+ * Key map (documented contract for keyboard bring-up):
+ *   Arrows  = d-pad (and mirrored onto the left stick)
+ *   W/A/S/D = left stick  up/left/down/right   I/J/K/L = right stick
+ *   Space / Enter / Z = CROSS      X = CIRCLE   C = SQUARE   V = TRIANGLE
+ *   Q / E = L1 / R1    1 / 2 = L2 / R2          Tab = SELECT
+ *   Esc = START  (NOTE: the D3D12/null window procs also treat Esc as quit --
+ *   video-owned files; if the window dies on Esc, use Enter/Space where the
+ *   title accepts CROSS, or move the window's quit key) */
 #ifdef _WIN32
 static int pad_host_window_focused(void)
 {
@@ -153,6 +161,7 @@ static void pad_poll_keyboard(void)
         hs->buttons = 0;
         hs->analog_lx = hs->analog_ly = 128;
         hs->analog_rx = hs->analog_ry = 128;
+        hs->trigger_l2 = hs->trigger_r2 = 0;
         hs->connected = 1;
         return;
     }
@@ -161,10 +170,11 @@ static void pad_poll_keyboard(void)
         { VK_UP,     CELL_PAD_CTRL_UP },      { VK_DOWN,  CELL_PAD_CTRL_DOWN },
         { VK_LEFT,   CELL_PAD_CTRL_LEFT },    { VK_RIGHT, CELL_PAD_CTRL_RIGHT },
         { 'Z',       CELL_PAD_CTRL_CROSS },   { 'X',      CELL_PAD_CTRL_CIRCLE },
-        { 'A',       CELL_PAD_CTRL_SQUARE },  { 'S',      CELL_PAD_CTRL_TRIANGLE },
-        { 'Q',       CELL_PAD_CTRL_L1 },      { 'W',      CELL_PAD_CTRL_R1 },
+        { 'C',       CELL_PAD_CTRL_SQUARE },  { 'V',      CELL_PAD_CTRL_TRIANGLE },
+        { 'Q',       CELL_PAD_CTRL_L1 },      { 'E',      CELL_PAD_CTRL_R1 },
         { '1',       CELL_PAD_CTRL_L2 },      { '2',      CELL_PAD_CTRL_R2 },
-        { VK_RETURN, CELL_PAD_CTRL_START },   { VK_TAB,   CELL_PAD_CTRL_SELECT },
+        { VK_SPACE,  CELL_PAD_CTRL_CROSS },   { VK_RETURN, CELL_PAD_CTRL_CROSS },
+        { VK_ESCAPE, CELL_PAD_CTRL_START },   { VK_TAB,   CELL_PAD_CTRL_SELECT },
     };
 
     u16 btns = 0;
@@ -173,11 +183,31 @@ static void pad_poll_keyboard(void)
 
     hs->buttons   = btns;
     hs->connected = 1;
-    hs->analog_lx = (u8)((btns & CELL_PAD_CTRL_LEFT) ? 0 :
-                         (btns & CELL_PAD_CTRL_RIGHT) ? 255 : 128);
-    hs->analog_ly = (u8)((btns & CELL_PAD_CTRL_UP) ? 0 :
-                         (btns & CELL_PAD_CTRL_DOWN) ? 255 : 128);
-    hs->analog_rx = hs->analog_ry = 128;
+
+    /* Left stick: arrows mirror the d-pad; WASD drives the stick on its own so
+     * a title that never reads the digital bits (MotorStorm reads the stick)
+     * is steerable. WASD wins when both are held -- it is the finer control. */
+    u8 lx = 128, ly = 128;
+    if (btns & CELL_PAD_CTRL_LEFT)  lx = 0;
+    if (btns & CELL_PAD_CTRL_RIGHT) lx = 255;
+    if (btns & CELL_PAD_CTRL_UP)    ly = 0;
+    if (btns & CELL_PAD_CTRL_DOWN)  ly = 255;
+    if (GetAsyncKeyState('A') & 0x8000) lx = 0;
+    if (GetAsyncKeyState('D') & 0x8000) lx = 255;
+    if (GetAsyncKeyState('W') & 0x8000) ly = 0;
+    if (GetAsyncKeyState('S') & 0x8000) ly = 255;
+    hs->analog_lx = lx;
+    hs->analog_ly = ly;
+
+    /* Right stick: I=up, K=down, J=left, L=right (PS3 Y axis: 0 = up). */
+    u8 rx = 128, ry = 128;
+    if (GetAsyncKeyState('J') & 0x8000) rx = 0;
+    if (GetAsyncKeyState('L') & 0x8000) rx = 255;
+    if (GetAsyncKeyState('I') & 0x8000) ry = 0;
+    if (GetAsyncKeyState('K') & 0x8000) ry = 255;
+    hs->analog_rx = rx;
+    hs->analog_ry = ry;
+
     hs->trigger_l2 = (u8)((btns & CELL_PAD_CTRL_L2) ? 255 : 0);
     hs->trigger_r2 = (u8)((btns & CELL_PAD_CTRL_R2) ? 255 : 0);
 
@@ -188,21 +218,41 @@ static void pad_poll_keyboard(void)
 }
 #endif
 
-static void pad_poll_xinput(void)
+/* XInput exposes 4 ports (0..3). Polling a disconnected port walks the Windows
+ * PnP / CFGMGR32 device tree on every call. Poll connected ports at the normal
+ * 4 ms cadence and re-probe disconnected ports at 1 Hz. */
+#define PAD_XINPUT_MAX_PORTS 4
+#define PAD_XINPUT_RESCAN_MS 1000ull
+
+static int s_xinput_connected[PAD_XINPUT_MAX_PORTS];
+static unsigned long long s_xinput_next_probe_ms[PAD_XINPUT_MAX_PORTS];
+
+static void pad_poll_xinput(unsigned long long now)
 {
-    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+    int limit = PAD_MAX_HOST_PORTS < PAD_XINPUT_MAX_PORTS
+              ? PAD_MAX_HOST_PORTS : PAD_XINPUT_MAX_PORTS;
+    for (int i = 0; i < limit; i++) {
+        if (!s_xinput_connected[i] && s_xinput_next_probe_ms[i] &&
+            (long long)(now - s_xinput_next_probe_ms[i]) < 0) {
+            s_host_state[i].connected = 0;
+            continue;
+        }
+
         XINPUT_STATE state;
         memset(&state, 0, sizeof(state));
 
         DWORD result = XInputGetState((DWORD)i, &state);
         if (result != ERROR_SUCCESS) {
+            s_xinput_connected[i] = 0;
             s_host_state[i].connected = 0;
+            s_xinput_next_probe_ms[i] = now + PAD_XINPUT_RESCAN_MS;
             continue;
         }
 
+        s_xinput_connected[i] = 1;
         s_host_state[i].connected = 1;
+        s_xinput_next_probe_ms[i] = 0;
         XINPUT_GAMEPAD* gp = &state.Gamepad;
-
         /* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
         u16 btns = 0;
         if (gp->wButtons & XINPUT_GAMEPAD_BACK)           btns |= CELL_PAD_CTRL_SELECT;
@@ -253,12 +303,14 @@ static void pad_poll_xinput(void)
 
 static void pad_init_backend(void)
 {
-    /* XInput needs no explicit init */
+    memset(s_xinput_connected, 0, sizeof(s_xinput_connected));
+    memset(s_xinput_next_probe_ms, 0, sizeof(s_xinput_next_probe_ms));
 }
 
 static void pad_shutdown_backend(void)
 {
-    /* XInput needs no explicit shutdown */
+    memset(s_xinput_connected, 0, sizeof(s_xinput_connected));
+    memset(s_xinput_next_probe_ms, 0, sizeof(s_xinput_next_probe_ms));
 }
 
 #endif /* PAD_BACKEND_XINPUT */
@@ -435,7 +487,7 @@ static void pad_poll_backend(void)
     for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++) s_data_fresh[_i] = 1;
 
 #if PAD_BACKEND_XINPUT
-    pad_poll_xinput();
+    pad_poll_xinput(now);
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
 #endif
@@ -502,11 +554,83 @@ void cellPad_poll(void)
  * were fixed.) These used to be redeclared here with a 64-bit address
  * parameter, which conflicts with the header now that it is included. */
 
+/* PAD_SCRIPT_CLOCK: the clock of the events of PAD_SCRIPT. wall, or unset:
+ * seconds of the host clock since the first poll. plan: the counters of the
+ * physics plan (the block in cellPadGetData). Another value turns PAD_SCRIPT
+ * off, with one line. */
+static int pad_script_clock(void)
+{
+    static int state = -1;
+    if (state < 0) {
+        const char* e = getenv("PAD_SCRIPT_CLOCK");
+        state = 0;
+        if (e && *e && strcmp(e, "wall") != 0) {
+            if (!strcmp(e, "plan")) state = 1;
+            else {
+                printf("[cellPad] PAD_SCRIPT_CLOCK=%s is not wall or plan; PAD_SCRIPT is off\n", e);
+                fflush(stdout);
+                state = 2;
+            }
+        }
+    }
+    return state;
+}
+
+/* One event of PAD_SCRIPT with PAD_SCRIPT_CLOCK=plan. */
+struct pad_plan_event {
+    int field;          /* 'k': tick of the race; 'c': tick of the countdown;
+                         * 'f': frame of the plan */
+    long long at;       /* the value of the counter at which the event fires */
+    long long hold;     /* in ticks of the field: the press ends at at + hold */
+    long long race;     /* 0: any race; 1, 2, ...: that race */
+    unsigned mask;      /* (DIGITAL2 << 8) | DIGITAL1, as PAD_FILE */
+};
+
+/* Parses one event at *p, behind the '@':
+ * <field>=<value>[,<field>=<value>]:<mask>[:<hold>]. Returns 0 and leaves *p
+ * behind the event. Returns -1 on a malformed event. */
+static int pad_plan_parse(const char** p, struct pad_plan_event* e)
+{
+    const char* q = *p;
+    char* end;
+    e->field = 0; e->at = 0; e->hold = 1; e->race = 0; e->mask = 0;
+    for (;;) {
+        const char field = *q++;
+        long long value;
+        if (*q++ != '=') return -1;
+        value = strtoll(q, &end, 10);
+        if (end == q) return -1;
+        q = end;
+        if (field == 'r') {
+            if (value < 1) return -1;
+            e->race = value;
+        } else {
+            /* k counts from 0 (GO); c and f count from 1. One time field. */
+            if ((field != 'k' && field != 'c' && field != 'f') || e->field) return -1;
+            if (value < (field == 'k' ? 0 : 1)) return -1;
+            e->field = field; e->at = value;
+        }
+        if (*q == ',') { q++; continue; }
+        break;
+    }
+    if (!e->field || *q++ != ':') return -1;
+    e->mask = (unsigned)strtoul(q, &end, 0);
+    if (end == q || !e->mask) return -1;
+    q = end;
+    if (*q == ':') {
+        q++;
+        e->hold = strtoll(q, &end, 10);
+        if (end == q || e->hold < 1) return -1;
+        q = end;
+    }
+    /* The event ends at the end of the script or at a separator. */
+    if (*q && *q != ',' && *q != ' ') return -1;
+    *p = q;
+    return 0;
+}
+
 s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 {
-    static unsigned held_mask = 0;
-    static int held_n = 0;
-    int pad_file_applied = 0;
     { static int _once = 0;
       if (!_once++) printf("[cellPad] GetData polling begins (port %u)\n", port_no); }
     if (!s_pad_initialized)
@@ -613,7 +737,8 @@ skip_inject: ;
       } }
 
     /* PAD_SCRIPT="<sec>:<mask>,<sec>:<mask>,..." -- press a NAMED button at a
-     * given wall-clock second, each held ~250 ms. PAD_AUTOPRESS only pulses
+     * given wall-clock second, each held ~250 ms. PAD_SCRIPT_CLOCK=wall, the
+     * default. PAD_SCRIPT_CLOCK=plan is the block after this one. PAD_AUTOPRESS only pulses
      * CROSS and START, which is enough to clear a "press start" screen but not
      * to navigate a menu: You Don't Know Jack needs DOWN to move off its name
      * field before CROSS means anything. Masks are CELL_PAD_CTRL_* packed as
@@ -625,7 +750,7 @@ skip_inject: ;
       static unsigned long long t0 = 0;   /* not ULONGLONG: this builds on POSIX too */
       if (s_sc < 0) {
           s_sc = 0;
-          const char* e = getenv("PAD_SCRIPT");
+          const char* e = pad_script_clock() == 0 ? getenv("PAD_SCRIPT") : NULL;
           if (e && *e) {
               s_sc = 1; t0 = GetTickCount64();
               const char* p = e;
@@ -661,6 +786,90 @@ skip_inject: ;
           }
       } }
 
+    /* PAD_SCRIPT_CLOCK=plan: the events of PAD_SCRIPT hold a counter of the
+     * physics plan, not a second of the host clock. With MS_TICK_PATTERN the
+     * plan does not read the wall time, so the game gets an input at the same
+     * tick in each ride of one build, whatever the wall time of its load
+     * screens. Without a pattern the plan takes the measured frame time. The
+     * clock is on from the first planned frame there too, but its counters
+     * follow the frame pacing of the host: a frame without a tick holds them,
+     * a frame with two ticks moves them by two, so a poll can step over the
+     * value of an event. The counters come from the host through
+     * motorstorm_plan_clock (ps3emu/plan_clock.h).
+     *
+     *   PAD_SCRIPT="@f=402:0x4000,@c=85:0x0200:6,@k=30:0x0200:600,@r=1,k=650:0x0008"
+     *
+     * Each event is @<field>=<value>[,<field>=<value>]:<mask>[:<hold>]. One
+     * field gives the time. k is the tick of the race: 0 at GO, the k of the
+     * [fid] lines. c is the tick of the countdown: 1 is the first tick after
+     * the countdown start. f is the frame of the plan since the first planned
+     * frame, for the menu before the first race. The field r selects the race:
+     * 1 is the first race, 2 the race after the first restart. An event
+     * without r fires in the first race whose counter reaches its time. The
+     * mask is as PAD_FILE. The hold is in ticks of the field (frames for f),
+     * 1 without the field.
+     *
+     * The event fires on the first poll at or after its time and holds until
+     * the first later poll at or after time + hold. Each event fires once. The
+     * countdown of the next race ends the hold of a k event. Without the plan
+     * clock no event fires, and the pad prints one line. A malformed event
+     * turns the script off, with one line. */
+    { static int s_pc = -1;
+      static struct pad_plan_event pe[32]; static int n_pe = 0;
+      if (s_pc < 0) {
+          s_pc = 0;
+          if (pad_script_clock() == 1) {
+              const char* e = getenv("PAD_SCRIPT");
+              const char* p = e ? e : "";
+              s_pc = 1;
+              while (*p && n_pe < 32) {
+                  if (*p++ != '@' || pad_plan_parse(&p, &pe[n_pe]) != 0) {
+                      printf("[cellPad] PAD_SCRIPT plan: event %d is malformed; PAD_SCRIPT is off\n",
+                             n_pe + 1);
+                      fflush(stdout);
+                      s_pc = 0; n_pe = 0; break;
+                  }
+                  n_pe++;
+                  while (*p == ',' || *p == ' ') p++;
+              }
+              if (s_pc) {
+                  printf("[cellPad] PAD_SCRIPT plan: %d event(s)\n", n_pe);
+                  fflush(stdout);
+              }
+          }
+      }
+      if (s_pc && port_no == 0) {
+          static struct plan_clock state;
+          static int fired[32], held[32], since[32], said_off = 0;
+          if (motorstorm_plan_clock(&state) != 0) {
+              if (!said_off++)
+                  printf("[cellPad] PAD_SCRIPT plan: the plan clock is off; no event fires "
+                         "(MS_FRAME_TIME=1, MS_PHYSICS_HZ=30 with MS_FRAME_TICKS=1, MS_FIDELITY_LOG=1)\n");
+          } else {
+              for (int i = 0; i < n_pe; i++) {
+                  const struct pad_plan_event* e = &pe[i];
+                  if (e->field != 'f' && (!state.race || (e->race && state.race != e->race))) continue;
+                  long long now = e->field == 'k' ? state.race_tick
+                                : e->field == 'c' ? state.countdown_tick : state.frame;
+                  if (now < 0) { held[i] = 0; continue; }   /* the countdown ends a hold */
+                  if (!fired[i]) {
+                      if (now < e->at) continue;
+                      fired[i] = 1; held[i] = 1; since[i] = 0;
+                      printf("[cellPad] PAD_SCRIPT plan %c=%lld race=%lld press 0x%04X\n",
+                             e->field, now, state.race, e->mask);
+                      fflush(stdout);
+                  }
+                  /* Latch, do not window: a poll that comes after the whole
+                   * hold still sees the press once, as with the wall clock. */
+                  if (held[i] && since[i]++ > 0 && now >= e->at + e->hold) held[i] = 0;
+                  if (held[i]) {
+                      data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(e->mask & 0xFF);
+                      data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((e->mask >> 8) & 0xFF);
+                  }
+              }
+          }
+      } }
+
     /* PAD_FILE=<path> -- closed-loop input. Each poll, if the file holds a
      * button mask (same encoding as PAD_SCRIPT), press it for a fixed number
      * of polls and empty the file. A driver outside the process can then look
@@ -674,6 +883,7 @@ skip_inject: ;
      *                            # long hold; the default is 40)
      */
     { static int s_pf = -1; static char pf_path[512];
+      static unsigned held_mask = 0; static int held_n = 0;
       if (s_pf < 0) { const char* e = getenv("PAD_FILE");
                       s_pf = (e && *e) ? 1 : 0;
                       if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
@@ -687,15 +897,44 @@ skip_inject: ;
                       unsigned m = (unsigned)strtoul(buf, &rest, 0);
                       int n = (int)strtol(rest, 0, 0);
                       if (m) { held_mask = m; held_n = n > 0 ? n : 40;
-                               printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
+                               rsx_capture_pad_notify(m);
+                               struct plan_clock pc;
+                               if (motorstorm_plan_clock(&pc) == 0)
+                                   printf("[cellPad] PAD_FILE press 0x%04X plan f=%lld r=%lld k=%lld c=%lld\n",
+                                          m, pc.frame, pc.race, pc.race_tick, pc.countdown_tick);
+                               else
+                                   printf("[cellPad] PAD_FILE press 0x%04X\n", m);
+                               fflush(stdout);
+                               if (loadtime_on()) { char d[64];
+                                   snprintf(d, sizeof d, "mask=0x%04X polls=%d", m, held_n);
+                                   loadtime_event("pad_press", d); } }
                   }
                   fclose(f);
                   if (held_n > 0) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
               }
           }
-          if (held_n > 0) { pad_file_applied = 1;
+          if (held_n > 0) { held_n--;
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
+      } }
+
+    /* WWS_KICK=<hex-addr> -- diagnostic wedge for MS1's dead SPU job engine.
+     * All five Wws_Job SPURS workloads share one policy-module image whose
+     * interpreter run halts on NULL MFC-list transfers, so nothing ever
+     * advances the per-channel sample counters in the workload data area and
+     * the game's audio path deadlocks in a "wait until ring level >= n" loop
+     * (EBOOT 0x00CF7358). The pad poll runs continuously, so piggyback: every
+     * 16th poll, pin the six u16 levels at addr+0x14.. to the cap at addr+0x12
+     * -- the game reads "audio is flowing", releases its waits, and boot
+     * progression can be observed even though SPU jobs produce nothing. */
+    { static int s_wk = -1; static unsigned wk_addr = 0; static unsigned wk_n = 0;
+      if (s_wk < 0) { const char* e = getenv("WWS_KICK");
+                      s_wk = (e && *e) ? 1 : 0;
+                      if (s_wk) wk_addr = (unsigned)strtoul(e, 0, 0); }
+      if (s_wk && wk_addr && port_no == 0 && (++wk_n & 15) == 0) {
+          volatile u16* tbl = GUEST_PTR(wk_addr, volatile u16*);
+          u16 cap = tbl[9];                        /* +0x12 */
+          if (cap) { for (int i = 0; i < 6; i++) tbl[10 + i] = cap; } /* +0x14.. */
       } }
 
     /* Analog sticks */
@@ -831,9 +1070,6 @@ emit:
             else                        s_data_fresh[port_no] = 0;
         }
     }
-    /* A drain call does not deliver the synthetic button. Count only reports;
-     * keep injection before pressure synthesis so both representations agree. */
-    if (pad_file_applied && data->len > 0) --held_n;
     {
         unsigned int ea = (unsigned int)(uintptr_t)data_guest;
         vm_write32((unsigned long long)ea + 0, (unsigned int)data->len);   /* len (s32) */
@@ -1041,6 +1277,34 @@ s32 cellPadSetPressMode(u32 port_no, u32 mode)
         s_port_setting[port_no] |= CELL_PAD_SETTING_PRESS_ON;
     else
         s_port_setting[port_no] &= ~(u32)CELL_PAD_SETTING_PRESS_ON;
+    return CELL_OK;
+}
+
+/* cellPadInfoSensorMode (NID 0x78200559) / cellPadSetSensorMode (NID 0xBE5BE3BA)
+ *
+ * Six-axis sensor reporting: same shape as the press-mode pair above. The
+ * virtual controller already advertises CELL_PAD_CAPABILITY_SENSOR_MODE and
+ * cellPadGetData fills the accelerometer slots when the setting bit is on,
+ * so Info/Set must exist and agree instead of falling to unresolved-NID. */
+s32 cellPadInfoSensorMode(u32 port_no)
+{
+    if (!s_pad_initialized)
+        return CELL_PAD_ERROR_NOT_OPENED;
+    if (port_no >= CELL_PAD_MAX_PORT_NUM)
+        return CELL_PAD_ERROR_INVALID_PARAMETER;
+    return 1;                                  /* supported */
+}
+
+s32 cellPadSetSensorMode(u32 port_no, u32 mode)
+{
+    if (!s_pad_initialized)
+        return CELL_PAD_ERROR_NOT_OPENED;
+    if (port_no >= CELL_PAD_MAX_PORT_NUM)
+        return CELL_PAD_ERROR_INVALID_PARAMETER;
+    if (mode)
+        s_port_setting[port_no] |= CELL_PAD_SETTING_SENSOR_ON;
+    else
+        s_port_setting[port_no] &= ~(u32)CELL_PAD_SETTING_SENSOR_ON;
     return CELL_OK;
 }
 

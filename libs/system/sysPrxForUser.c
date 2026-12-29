@@ -6,11 +6,10 @@
  * Heap uses standard malloc with tracking.
  */
 
+#include "../../runtime/memory/vm_watch_hooks.h"   /* OS writes into guest memory are announced */
 #include "sysPrxForUser.h"
 #include <ps3emu/guest_call.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32: translate + byte-swap */
-#include "../../runtime/memory/vm_watch_hooks.h"
-#include <errno.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -1094,14 +1093,12 @@ s32 sys_get_random_number(void* buf, u64 size)
 {
     if (!buf || size == 0) return CELL_EFAULT;
     buf = yz_g2h(buf);   /* guest EA -> host pointer before the OS fills it */
-    vm_note_host_write(buf, (size_t)size);
 
 #ifdef _WIN32
     /* Use BCryptGenRandom on Windows */
     #include <bcrypt.h>
     NTSTATUS status = BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)size,
                                        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    vm_note_write_check((uint32_t)status == 0xC0000005u, "sys_get_random_number");
     if (status != 0) {
         /* Fallback: fill with simple pseudo-random */
         u8* p = (u8*)buf;
@@ -1112,8 +1109,8 @@ s32 sys_get_random_number(void* buf, u64 size)
     /* Use /dev/urandom on Unix */
     FILE* f = fopen("/dev/urandom", "rb");
     if (f) {
+        vm_note_host_write(buf, (size_t)size);
         fread(buf, 1, (size_t)size, f);
-        vm_note_write_check(ferror(f) && errno == EFAULT, "sys_get_random_number");
         fclose(f);
     } else {
         u8* p = (u8*)buf;
@@ -1156,5 +1153,16 @@ s32 sys_process_get_paramsfo(void* buf)
     /* PARAM.SFO data — return a minimal valid SFO with title ID */
     if (!buf) return CELL_EFAULT;
     memset(yz_g2h(buf), 0, 256);
+    return CELL_OK;
+}
+
+/* sys_spu_image_close (NID 0xE0DA8EFD): counterpart of the runtime's
+ * _sys_spu_image_import. Import maps SPU segments into a bump-allocated
+ * guest region that is never unmapped, so close only clears the guest's
+ * sys_spu_image header (type back to CLOSED) and always succeeds. */
+s32 sys_spu_image_close(void* img)
+{
+    printf("[sysPrxForUser] sys_spu_image_close(img=0x%08X)\n",
+           (unsigned)(uintptr_t)img);
     return CELL_OK;
 }

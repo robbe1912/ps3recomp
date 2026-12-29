@@ -12,19 +12,36 @@ typedef void (*vm_read_sync_handler)(uint32_t address, uint32_t bytes, void *opa
 extern volatile unsigned char vm_read_sync_pages[1u << 20];
 /* Nonzero after `vm_read_sync_mark_range` marks its first page. No function
  * clears a mark, so the flag stays nonzero. While it is zero,
- * `vm_cpu_read_sync` reads no table byte. One merged definition per program
- * (like ps3_vm_watch_hook in vm_watch_hooks.h): a unit that calls
- * `vm_cpu_read_sync` without runtime/memory/guest_read_sync.c still links. */
-/* selectany on Windows with every compiler, weak elsewhere: see the comment
- * on ps3_vm_watch_hook. */
-#if defined(_WIN32)
-__declspec(selectany) volatile uint32_t vm_read_sync_any = 0;
-#else
-__attribute__((weak)) volatile uint32_t vm_read_sync_any = 0;
-#endif
+ * `vm_cpu_read_sync` reads no table byte. */
+extern volatile uint32_t vm_read_sync_any;
 void vm_read_sync_set_handler(vm_read_sync_handler handler, void *opaque);
 int vm_read_sync_mark_range(uint32_t address, uint64_t bytes);
 void vm_read_sync_dispatch(uint32_t address, uint32_t bytes);
+/* Hook of the fast memory path of the PPU (PPU_FM4). After
+ * `vm_read_sync_mark_range` marked its pages and set the flag, it calls
+ * the hook with the first and the last page of the range. The hook sets
+ * the page byte of the fast memory path for these pages, and for the page
+ * before the range. NULL (the start): only the marks are set. The paths
+ * of the fast memory before PPU_FM4 test the marks inline, so they need
+ * no hook. Install it before the first mark, as the handler. */
+typedef void (*vm_read_sync_mark_hook)(unsigned first_page, unsigned last_page);
+void vm_read_sync_set_mark_hook(vm_read_sync_mark_hook hook);
+
+/* Hook of the page before a range (PPU_FM4). vm_read_sync_mark_edge calls
+ * it with the first page of a range that is marked already. The mark hook
+ * gives the page before a range only its read route bit, and the alias
+ * table can clear that bit, so a mark of such a range must set the bit
+ * again. The hook sets it. Install it with the mark hook. NULL
+ * (the start): vm_read_sync_mark_edge answers 0. */
+typedef void (*vm_read_sync_edge_hook)(unsigned first_page);
+void vm_read_sync_set_edge_hook(vm_read_sync_edge_hook hook);
+/* The part of a second `vm_read_sync_mark_range` of a marked range that can
+ * change state: the page before the range. The marks, the flag and the page
+ * bytes of the range stay set. Returns 1 when the edge hook ran. Returns 0
+ * when first_page is 0 or when a hook is not installed: then the caller
+ * marks the range again. */
+int vm_read_sync_mark_edge(unsigned first_page);
+
 /* Small immutable native views. The provider must establish device visibility
  * before filling the staging buffer. No installed provider means unavailable;
  * this API never substitutes an unsynchronized guest-memory read.

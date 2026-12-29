@@ -95,6 +95,8 @@
 #include <sys/types.h>
 #endif
 
+int g_spu_job_dump;
+
 #define JD_MAGIC        0x55444A53u
 #define JD_VERSION      1u
 #define JD_HEADER_SIZE  192u

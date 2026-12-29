@@ -157,6 +157,7 @@ extern "C" {
  * at instruction 0 for every draw. */
 #define NV4097_SET_TRANSFORM_PROGRAM_START      0x00001EA0
 #define NV4097_SET_TRANSFORM_PROGRAM            0x00000B80
+#define NV4097_SET_TRANSFORM_PROGRAM_DWORDS     32
 #define NV4097_SET_TRANSFORM_CONSTANT_LOAD      0x00001EFC
 /* Vertex constants are written as up to 32 dwords (8 vec4s) per command,
  * 0x1F00..0x1F7C. Slot = transform_constant_load + (reg/4); lane = reg%4.
@@ -194,15 +195,13 @@ extern "C" {
 #define NV4097_SET_POLYGON_OFFSET_SCALE_FACTOR  0x00000A78
 #define NV4097_SET_POLYGON_OFFSET_BIAS          0x00000A7C
 #define NV4097_SET_STENCIL_TEST_ENABLE          0x00000328
+#define NV4097_SET_STENCIL_MASK                 0x0000032C
 #define NV4097_SET_STENCIL_FUNC                 0x00000330
 #define NV4097_SET_STENCIL_FUNC_REF             0x00000334
 #define NV4097_SET_STENCIL_FUNC_MASK            0x00000338
 #define NV4097_SET_STENCIL_OP_FAIL              0x0000033C
 #define NV4097_SET_STENCIL_OP_ZFAIL             0x00000340
 #define NV4097_SET_STENCIL_OP_ZPASS             0x00000344
-#define NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE     0x00000380
-#define NV4097_SET_DEPTH_BOUNDS_MIN             0x00000384  /* float */
-#define NV4097_SET_DEPTH_BOUNDS_MAX             0x00000388  /* float */
 
 /* Culling */
 #define NV4097_SET_CULL_FACE_ENABLE             0x0000183C
@@ -291,6 +290,7 @@ typedef struct rsx_state {
     /* Stencil */
     int stencil_test_enable;
     u32 stencil_func, stencil_ref, stencil_mask;
+    u32 stencil_write_mask; /* NV4097_SET_STENCIL_MASK: planes a stencil op may write */
     u32 stencil_op_fail, stencil_op_zfail, stencil_op_zpass;
 
     /* Culling */
@@ -312,6 +312,13 @@ typedef struct rsx_state {
     u32 alpha_func;
     u32 alpha_ref;
     int alpha_dirty;
+
+    /* Fog (NV4097_SET_FOG_MODE 0x08CC, SET_FOG_PARAMS 0x08D0/0x08D4): the
+     * hardware turns the vertex program's fog coordinate into the factor a
+     * fragment program reads from FOGC. Params are raw float bits. */
+    u32 fog_mode;
+    u32 fog_param0;
+    u32 fog_param1;
 
     /* Textures */
     rsx_texture_state textures[RSX_MAX_TEXTURES];
@@ -378,6 +385,11 @@ typedef struct rsx_state {
     u32 vertex_constants_lo;
     u32 vertex_constants_hi;
     int vertex_constants_dirty;
+    /* Write counter of the bank and the counter value of the last write of
+     * each slot. A reader learns which slots changed since a counter value
+     * (the constant slot reuse of the D3D12 backend). */
+    u32 vertex_constants_seq;
+    u32 vertex_constants_slot_seq[RSX_MAX_VERTEX_CONSTANTS];
 
     /* Captured RSX vertex program microcode (NV40 ISA), filled by
      * NV4097_SET_TRANSFORM_PROGRAM. Words are host-endian (as delivered by the
@@ -386,6 +398,9 @@ typedef struct rsx_state {
                                * truncation dropped the end bit + HPOS write) */
     u32 vp_ucode_write;       /* byte write cursor (from SET_TRANSFORM_PROGRAM_LOAD) */
     u32 vp_ucode_bytes;       /* highest byte written + 1 */
+    u64 vp_ucode_epoch;       /* new process-wide value at every vp_ucode write;
+                               * 0 until the first one. Equal epochs mean equal
+                               * vp_ucode/vp_ucode_bytes. */
     int vp_dirty;             /* program changed since last translate */
 
     /* Dirty flags for incremental state updates */
@@ -411,8 +426,16 @@ void rsx_state_init(rsx_state* state);
  * Returns 0 on success, -1 if method is unrecognized. */
 int rsx_process_method(rsx_state* state, u32 method, u32 data);
 
+/* The words of one inline array packet of the FIFO with increasing methods,
+ * all inside NV4097_SET_TRANSFORM_CONSTANT, in one loop. Returns 1 when it
+ * applied the packet and the state equals the state after rsx_process_method
+ * per word. Returns 0 when a debug switch of rsx_process_method is on, or
+ * when a word does not land in a slot: the caller runs the per-word path. */
+int rsx_transform_constant_packet(rsx_state* state, u32 method, const u32* words, u32 count);
+int rsx_transform_program_packet(rsx_state* state, u32 method, const u32* words, u32 count);
+
 /* Process a command buffer segment.
- * buf:  pointer to command buffer data (host memory)
+ * buf:  aligned host-order u32 words. The caller decodes guest byte order.
  * size: size in bytes
  * Returns number of methods processed. */
 int rsx_process_command_buffer(rsx_state* state, const u32* buf, u32 size);

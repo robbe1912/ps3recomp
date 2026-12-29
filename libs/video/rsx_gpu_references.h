@@ -7,6 +7,7 @@
 #endif
 typedef struct rsx_gpu_references {
  void *objects[RSX_GPU_REFERENCES_MAX];unsigned count;
+ unsigned last;   /* the slot of the last answer: most draws repeat their object */
 } rsx_gpu_references;
 typedef struct rsx_gpu_reference_ops {
  void *context;
@@ -16,7 +17,8 @@ typedef struct rsx_gpu_reference_ops {
 } rsx_gpu_reference_ops;
 static int rsx_gpu_reference_hold(rsx_gpu_references *refs,void *object,const rsx_gpu_reference_ops *ops) {
  if(!object)return 0;
- for(unsigned i=0;i<refs->count;++i)if(refs->objects[i]==object)return 1;
+ if(refs->last<refs->count&&refs->objects[refs->last]==object)return 1;
+ for(unsigned i=0;i<refs->count;++i)if(refs->objects[i]==object){refs->last=i;return 1;}
  if(refs->count>=RSX_GPU_REFERENCES_MAX)return 0;
  ops->retain(ops->context,object);refs->objects[refs->count++]=object;return 1;
 }
