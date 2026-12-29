@@ -1154,6 +1154,7 @@ static int cpu_surface_snapshot_recheck(const VmReadSnapshotRange *ranges,u32 co
 #define CPU_SURFACE_SNAPSHOT_TRIES 16
 static int s_cpu_surface_snapshot_fast;   /* RSX_CPU_SURFACE_SNAPSHOT_FAST=1 */
 static _Atomic u64 s_cpu_surface_snapshot_served, s_cpu_surface_snapshot_queued;
+static _Atomic u64 s_cpu_surface_snapshot_retried;
 /* Returns 1 when it served the request and staging holds the bytes. Returns 0
  * when the request takes the boundary path. */
 static int cpu_surface_snapshot_fast(const VmReadSnapshotRange *ranges,u32 count,void *staging,u32 output_bytes,u32 client_thread) {
@@ -1164,8 +1165,8 @@ static int cpu_surface_snapshot_fast(const VmReadSnapshotRange *ranges,u32 count
         if(!ranges[i].bytes || (u64)ranges[i].address+ranges[i].bytes>0x100000000ull || (u64)ranges[i].output_offset+ranges[i].bytes>output_bytes)return 0;
     unsigned char bytes[VM_READ_SNAPSHOT_MAX_BYTES];
     u64 seen[CPU_SURFACE_SNAPSHOT_SEEN];
-    int clear=-1;
-    for(int tries=0;clear<0;tries++) {
+    int clear=-1,tries;
+    for(tries=0;clear<0;tries++) {
         if(tries==CPU_SURFACE_SNAPSHOT_TRIES)goto queued;
         clear=cpu_surface_snapshot_clear(ranges,count,seen);
         if(!clear)goto queued;
@@ -1183,7 +1184,13 @@ static int cpu_surface_snapshot_fast(const VmReadSnapshotRange *ranges,u32 count
     fast.profile.queued=fast.profile.started=fast.profile.finished=fast.profile.returned=cpu_surface_tick();
     fast.profile.matched=fast.profile.hits=seen[CPU_SURFACE_SNAPSHOT_MATCHED];cpu_surface_profile_emit(&fast);
     u64 served=cpu_surface_view_increase(&s_cpu_surface_snapshot_served);
-    if(served==1 || !(served&255))fprintf(stderr,"[CPUSURFACE_SNAPSHOT_FAST] served=%llu queued=%llu\n",(unsigned long long)served,(unsigned long long)cpu_surface_view_load(&s_cpu_surface_snapshot_queued));
+    u64 retried=tries>1?cpu_surface_view_increase(&s_cpu_surface_snapshot_retried):0;
+    if(served==1 || !(served&255) || retried==1) {
+        if(!retried)retried=cpu_surface_view_load(&s_cpu_surface_snapshot_retried);
+        fprintf(stderr,"[CPUSURFACE_SNAPSHOT_FAST] served=%llu queued=%llu retried=%llu\n",
+            (unsigned long long)served,(unsigned long long)cpu_surface_view_load(&s_cpu_surface_snapshot_queued),
+            (unsigned long long)retried);
+    }
     return 1;
 queued:
     cpu_surface_view_increase(&s_cpu_surface_snapshot_queued);
