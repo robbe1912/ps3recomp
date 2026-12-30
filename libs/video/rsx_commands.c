@@ -15,11 +15,19 @@
  */
 
 #include "rsx_commands.h"
+#include "rsx_fifo_block.h"     /* rsx_process_block -- the FIFO block decode (issue 333) */
 #include "ps3emu/milestone.h"   /* ps3_ms -- boot milestone log */
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
+
+/* The cold half of the method ladder: never inlined into the hot function. */
+#if defined(_MSC_VER)
+#define RSX_COLD_NOINLINE __declspec(noinline)
+#else
+#define RSX_COLD_NOINLINE __attribute__((noinline))
+#endif
 
 /* ---------------------------------------------------------------------------
  * Global backend
@@ -32,6 +40,7 @@ static rsx_backend* s_backend = NULL;
  * reports it as reached; cellGcmSys mirrors this into the guest control
  * register after each drain so those waits (cellGcmFinish / wait-label) unblock. */
 u32 g_rsx_last_reference = 0;
+void (*g_rsx_before_progress)(int what);
 
 void rsx_set_backend(rsx_backend* backend)
 {
@@ -43,12 +52,16 @@ rsx_backend* rsx_get_backend(void)
     return s_backend;
 }
 
+static void rsx_dispatch_init(void);
+static RSX_COLD_NOINLINE int rsx_process_method_cold(rsx_state* state, u32 method, u32 data);
+
 /* ---------------------------------------------------------------------------
  * State initialization
  * -----------------------------------------------------------------------*/
 
 void rsx_state_init(rsx_state* state)
 {
+    rsx_dispatch_init();
     memset(state, 0, sizeof(rsx_state));
     /* RSX reset value for the constant vertex attributes is (0,0,0,1); a zeroed
      * struct would leave w at 0. */
@@ -80,6 +93,7 @@ void rsx_state_init(rsx_state* state)
     state->stencil_func = 0x0207; /* ALWAYS */
     state->stencil_ref = 0;
     state->stencil_mask = 0xFF;
+    state->stencil_write_mask = 0xFF;
     state->stencil_op_fail = 0x1E00;  /* KEEP */
     state->stencil_op_zfail = 0x1E00; /* KEEP */
     state->stencil_op_zpass = 0x1E00; /* KEEP */
@@ -87,6 +101,12 @@ void rsx_state_init(rsx_state* state)
     /* Default alpha test */
     state->alpha_func = 0x0207; /* ALWAYS */
     state->alpha_ref = 0;
+
+    /* Default fog: linear, both params zero (the factor a program reads
+     * stays whatever the title programs before it samples FOGC). */
+    state->fog_mode = 0x2601;
+    state->fog_param0 = 0;
+    state->fog_param1 = 0;
 
     /* Default shader control: 32-bit colour exports (r0..) -- matches every
      * title that never programs the register. */
@@ -336,6 +356,95 @@ static int process_vertex_attrib_method(rsx_state* state, u32 method, u32 data)
  * Main method dispatch
  * -----------------------------------------------------------------------*/
 
+/* Dispatch table of rsx_process_method (issue 333). Index: method >> 2.
+ * K_LADDER (0) sends the word to the ladder of the function, which stays the
+ * reference for every method. A hot kind jumps to the same handler inside the
+ * ladder. A word that reaches the end of the ladder returns -1 and writes
+ * nothing: its slot becomes K_NONE, and the next word of that method returns
+ * at once. Every block of the ladder returns, so -1 does not depend on the
+ * data. check_rsx_decode_table.py holds the two paths equal for each slot.
+ * RSX_DECODE_TABLE=0 keeps every slot at K_LADDER. */
+#define RSX_METHOD_SLOTS 8192
+enum { K_LADDER = 0, K_NONE, K_VP_LOAD, K_VP_START, K_VP_WORD,
+       K_ATTRIB, K_TEX, K_TEX_CONTROL3, K_BEGIN_END, K_DRAW_ARRAYS, K_DRAW_INDEX };
+static unsigned char s_kind[RSX_METHOD_SLOTS];
+static int s_decode_table = 0;
+
+static void rsx_kind_fill(u32 first, u32 methods, unsigned char kind)
+{
+    for (u32 m = first; m < first + methods * 4u; m += 4) s_kind[m >> 2] = kind;
+}
+
+/* Runs in rsx_state_init, before the thread of the FIFO starts. Every caller
+ * passes a method of at most 15 bits, so the index stays inside the table. */
+static void rsx_dispatch_init(void)
+{
+    const char* e;
+    e = getenv("RSX_DECODE_TABLE");
+    s_decode_table = !(e && !strcmp(e, "0"));
+    memset(s_kind, 0, sizeof s_kind);
+    if (!s_decode_table) return;
+    s_kind[NV4097_SET_TRANSFORM_PROGRAM_LOAD >> 2] = K_VP_LOAD;
+    s_kind[NV4097_SET_TRANSFORM_PROGRAM_START >> 2] = K_VP_START;
+    rsx_kind_fill(NV4097_SET_TRANSFORM_PROGRAM, 32, K_VP_WORD);
+    rsx_kind_fill(0x1740, RSX_MAX_VERTEX_ATTRIBS, K_ATTRIB);   /* vertex attrib FORMAT */
+    rsx_kind_fill(0x1680, RSX_MAX_VERTEX_ATTRIBS, K_ATTRIB);   /* vertex attrib OFFSET */
+    rsx_kind_fill(0x1A00, RSX_MAX_TEXTURES * 8, K_TEX);        /* 0x20 bytes per texture */
+    rsx_kind_fill(NV4097_SET_TEXTURE_CONTROL3, RSX_MAX_TEXTURES, K_TEX_CONTROL3);
+    s_kind[NV4097_SET_BEGIN_END >> 2] = K_BEGIN_END;
+    s_kind[NV4097_DRAW_ARRAYS >> 2] = K_DRAW_ARRAYS;
+    s_kind[NV4097_DRAW_INDEX_ARRAY >> 2] = K_DRAW_INDEX;
+}
+
+/* process_surface_method returns -1 for a method outside its switch, before it
+ * writes. The result depends on the method alone, so the slot is trained. */
+static inline int rsx_train_none(u32 method, int result)
+{
+    if (s_decode_table && result < 0) s_kind[method >> 2] = K_NONE;
+    return result;
+}
+
+/* The kind table of the methods for the counter line of the FIFO (issue 333).
+ * The table itself, not a copy: rsx_dispatch_init clears it, and the ladder
+ * trains its slots while the game runs. */
+const unsigned char* rsx_method_kinds(void)
+{
+    return s_kind;
+}
+
+/* The value of the kind that rsx_process_block does not pass. */
+u32 rsx_method_none_kind(void)
+{
+    return K_NONE;
+}
+
+/* FIFO block decode (issue 333): the words of one packet of the FIFO, read
+ * by the caller per IO page. The method increases by step for each word
+ * (type 0), or stays (type 2, step 0). rsx_process_method returns -1 at
+ * once for a word whose slot is K_NONE, before it writes anything, so the
+ * block path does not call it for that word. The per-word path gives the
+ * same state. RSX_TRACE prints each word inside rsx_process_method: when
+ * it is set, every word goes there.
+ * *none is the number of words with the slot K_NONE, in both modes. The
+ * answer is the number of calls of rsx_process_method. */
+u32 rsx_process_block(rsx_state* state, u32 method, u32 step, const unsigned char* words, u32 count, u32* none)
+{
+    static int s_trace = -1;
+    const unsigned char* kind = s_kind;
+    u32 skipped = 0;
+    if (s_trace < 0) s_trace = getenv("RSX_TRACE") ? 1 : 0;
+    for (u32 i = 0; i < count; i++, method += step, words += 4u) {
+        if (kind[method >> 2] != K_NONE) {
+            rsx_process_method(state, method, rsx_fifo_block_word(words));
+        } else {
+            skipped++;
+            if (s_trace) rsx_process_method(state, method, rsx_fifo_block_word(words));
+        }
+    }
+    *none = skipped;
+    return s_trace ? count : count - skipped;
+}
+
 int rsx_process_method(rsx_state* state, u32 method, u32 data)
 {
     /* RSX_TRACE=<N>: trace the first N methods (bare "1" keeps the old 250).
@@ -407,20 +516,38 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     }
 
+    /* The two blocks above are the head of the ladder. The table routes every
+     * other method: K_NONE returns at once, a hot kind jumps to its handler. */
+    { const unsigned char kind = s_kind[method >> 2];
+      if (kind == K_NONE) return -1;
+      switch (kind) {
+      case K_VP_LOAD: goto lab_transform_program_load;
+      case K_VP_START: goto lab_transform_program_start;
+      case K_VP_WORD: goto lab_transform_program;
+      case K_ATTRIB: goto lab_vertex_attrib;
+      case K_TEX: goto lab_texture;
+      case K_TEX_CONTROL3: goto lab_texture_control3;
+      case K_BEGIN_END: goto lab_begin_end;
+      case K_DRAW_ARRAYS: goto lab_draw_arrays;
+      case K_DRAW_INDEX: goto lab_draw_index;
+      default: break;
+      } }
+
     /* Vertex attribute FORMAT: 0x1740..0x177C and OFFSET: 0x1680..0x16BC */
     if ((method >= 0x1740 && method < 0x1740 + RSX_MAX_VERTEX_ATTRIBS * 4) ||
         (method >= 0x1680 && method < 0x1680 + RSX_MAX_VERTEX_ATTRIBS * 4))
-        return process_vertex_attrib_method(state, method, data);
+        lab_vertex_attrib: return process_vertex_attrib_method(state, method, data);
 
     /* Texture methods: 0x1A00..0x1A00 + 16*0x20 - 1 and CONTROL3: 0x1840..0x187C */
     if (method >= 0x1A00 && method < 0x1A00 + RSX_MAX_TEXTURES * 0x20)
-        return process_texture_method(state, method, data);
+        lab_texture: return process_texture_method(state, method, data);
     if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
         method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4)
-        return process_texture_control3(state, method, data);
+        lab_texture_control3: return process_texture_control3(state, method, data);
 
     /* Draw / Begin-End */
     if (method == NV4097_SET_BEGIN_END) {
+        lab_begin_end: ;
         if (data != 0) {
             state->primitive_type = data;
             state->in_begin_end = 1;
@@ -473,6 +600,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     }
 
     if (method == NV4097_DRAW_ARRAYS) {
+        lab_draw_arrays: ;
         u32 first = data & 0xFFFFFF;
         u32 count = ((data >> 24) & 0xFF) + 1;
         { static int _d=0; if (_d++ < 32) fprintf(stderr, "[RSX] DRAW_ARRAYS prim=%u first=%u count=%u\n", state->primitive_type, first, count); }
@@ -499,6 +627,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     }
 
     if (method == NV4097_DRAW_INDEX_ARRAY) {
+        lab_draw_index: ;
         u32 first = data & 0xFFFFFF;
         u32 count = ((data >> 24) & 0xFF) + 1;
         { static int _d=0; if (_d++ < 8) fprintf(stderr, "[RSX] DRAW_INDEX_ARRAY prim=%u first=%u count=%u idxoff=0x%X dma=0x%X\n", state->primitive_type, first, count, state->index_array_offset, state->index_array_dma); }
@@ -509,6 +638,55 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     }
 
+
+    if (method == NV4097_SET_TRANSFORM_PROGRAM_LOAD) {
+        lab_transform_program_load: ;
+        /* Vertex program load slot — instruction index (each = 16 bytes).
+         * Following NV4097_SET_TRANSFORM_PROGRAM words fill from here. */
+        state->transform_program_load = data;
+        state->vp_ucode_write = data * 16;
+        state->shader_dirty = 1;
+        return 0;
+    }
+
+    if (method == NV4097_SET_TRANSFORM_PROGRAM_START) {
+        lab_transform_program_start: ;
+        if (state->transform_program_start != data) state->vp_dirty = 1;
+        state->transform_program_start = data;
+        state->shader_dirty = 1;
+        return 0;
+    }
+
+    /* NV4097_SET_TRANSFORM_PROGRAM[0..31] — a run of 32-bit vertex-program
+     * microcode words appended at the current write cursor. Capture them so the
+     * backend can decompile the real VP (4 words = one NV40 instruction). */
+    if (method >= NV4097_SET_TRANSFORM_PROGRAM &&
+        method <  NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
+        lab_transform_program: ;
+        u32 w = state->vp_ucode_write;
+        if (w + 4 <= sizeof(state->vp_ucode)) {
+            /* data is host-endian already; store as little-endian bytes. */
+            state->vp_ucode[w+0] = (u8)(data);
+            state->vp_ucode[w+1] = (u8)(data >> 8);
+            state->vp_ucode[w+2] = (u8)(data >> 16);
+            state->vp_ucode[w+3] = (u8)(data >> 24);
+            state->vp_ucode_write = w + 4;
+            if (w + 4 > state->vp_ucode_bytes) state->vp_ucode_bytes = w + 4;
+            { static u64 s_vp_ucode_epoch; state->vp_ucode_epoch = ++s_vp_ucode_epoch; }
+            state->vp_dirty = 1;
+        }
+        return 0;
+    }
+
+    return rsx_process_method_cold(state, method, data);
+}
+
+/* The rest of the ladder of rsx_process_method, after the hot methods.
+ * Its own function: the register saves of this code stay out of the path
+ * of the hot methods. check_rsx_decode_table.py holds it equal to the
+ * ladder of one function. */
+static RSX_COLD_NOINLINE int rsx_process_method_cold(rsx_state* state, u32 method, u32 data)
+{
     /* Back-end write label / semaphore (cellGcmSetWriteBackEndLabel): the RSX
      * writes a value to a report/label the CPU polls for CPU<->RSX sync (double
      * buffering). Real hardware DOES this; without it the game's frame-fence
@@ -533,12 +711,14 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
          * 0x00010000 != 1 and spun forever (gcm/cube sample hang after init).
          * Apply the same swap the hardware does so the pre-swap cancels out. */
         u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
+        rsx_before_progress(RSX_PROGRESS_LABEL);
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
         { static int _l=0; if(_l++<8) fprintf(stderr,"[RSX] label write @0x%08X = 0x%08X (sync fence, raw 0x%08X)\n", VM_HLE_INJECT_BASE+(s_sem_off&0xFFFFFF), val, data); }
         return 0;
       }
       if (method == 0x1D74) {
         extern void vm_write32(uint32_t a, uint32_t v);
+        rsx_before_progress(RSX_PROGRESS_LABEL);
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
         return 0;
       } }
@@ -546,7 +726,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         method == NV4097_SET_CONTEXT_DMA_COLOR_C || method == NV4097_SET_CONTEXT_DMA_COLOR_D ||
         (method >= 0x200 && method <= 0x23C) ||
         (method >= 0x280 && method <= 0x28C))
-        return process_surface_method(state, method, data);
+        return rsx_train_none(method, process_surface_method(state, method, data));
 
 
     /* Vertex texture units: 0x0900..0x097C */
@@ -614,6 +794,27 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     }
 
+    /* Fog mode and the two fog params (see rsx_state.fog_mode). [FOG] logs
+     * each distinct setting once (capped), so a run shows what the title
+     * programs. */
+    if (method == 0x08CCu || method == 0x08D0u || method == 0x08D4u) {
+        if (method == 0x08CCu) state->fog_mode = data;
+        else if (method == 0x08D0u) state->fog_param0 = data;
+        else state->fog_param1 = data;
+        { static u32 seen[16][3]; static int ns = 0;
+          const u32 cur[3] = { state->fog_mode, state->fog_param0, state->fog_param1 };
+          int known = 0;
+          for (int i = 0; i < ns; i++)
+              if (!memcmp(seen[i], cur, sizeof cur)) { known = 1; break; }
+          if (!known && ns < 16) {
+              memcpy(seen[ns++], cur, sizeof cur);
+              float p0, p1; memcpy(&p0, &cur[1], 4); memcpy(&p1, &cur[2], 4);
+              fprintf(stderr, "[FOG] mode=0x%04X p0=%g p1=%g (raw %08X %08X)\n",
+                      cur[0], p0, p1, cur[1], cur[2]);
+          } }
+        return 0;
+    }
+
     /* Clear */
     if (method == NV4097_SET_COLOR_CLEAR_VALUE) {
         state->color_clear_value = data;
@@ -627,7 +828,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         { static int _c=0; if (_c++ < 12) fprintf(stderr, "[RSX] CLEAR_SURFACE mask=0x%X color=0x%08X\n", data, state->color_clear_value); }
         if (s_backend && s_backend->clear) {
             float depth = (float)(state->zstencil_clear_value >> 8) / (float)0xFFFFFF;
-            u8 stencil = state->zstencil_clear_value & 0xFF;
+            u8 stencil = (u8)(state->zstencil_clear_value & 0xFF);
             s_backend->clear(s_backend->userdata, data,
                            state->color_clear_value, depth, stencil);
         }
@@ -681,6 +882,11 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     /* Stencil */
     if (method == NV4097_SET_STENCIL_TEST_ENABLE) {
         state->stencil_test_enable = data ? 1 : 0;
+        state->stencil_dirty = 1;
+        return 0;
+    }
+    if (method == NV4097_SET_STENCIL_MASK) {
+        state->stencil_write_mask = data & 0xFFu;
         state->stencil_dirty = 1;
         return 0;
     }
@@ -755,40 +961,6 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         state->shader_dirty = 1;
         return 0;
     }
-    if (method == NV4097_SET_TRANSFORM_PROGRAM_LOAD) {
-        /* Vertex program load slot — instruction index (each = 16 bytes).
-         * Following NV4097_SET_TRANSFORM_PROGRAM words fill from here. */
-        state->transform_program_load = data;
-        state->vp_ucode_write = data * 16;
-        state->shader_dirty = 1;
-        return 0;
-    }
-
-    if (method == NV4097_SET_TRANSFORM_PROGRAM_START) {
-        if (state->transform_program_start != data) state->vp_dirty = 1;
-        state->transform_program_start = data;
-        state->shader_dirty = 1;
-        return 0;
-    }
-
-    /* NV4097_SET_TRANSFORM_PROGRAM[0..31] — a run of 32-bit vertex-program
-     * microcode words appended at the current write cursor. Capture them so the
-     * backend can decompile the real VP (4 words = one NV40 instruction). */
-    if (method >= NV4097_SET_TRANSFORM_PROGRAM &&
-        method <  NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
-        u32 w = state->vp_ucode_write;
-        if (w + 4 <= sizeof(state->vp_ucode)) {
-            /* data is host-endian already; store as little-endian bytes. */
-            state->vp_ucode[w+0] = (u8)(data);
-            state->vp_ucode[w+1] = (u8)(data >> 8);
-            state->vp_ucode[w+2] = (u8)(data >> 16);
-            state->vp_ucode[w+3] = (u8)(data >> 24);
-            state->vp_ucode_write = w + 4;
-            if (w + 4 > state->vp_ucode_bytes) state->vp_ucode_bytes = w + 4;
-            state->vp_dirty = 1;
-        }
-        return 0;
-    }
     if (method == NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK) {
         state->vertex_attrib_output_mask = data;
         return 0;
@@ -801,8 +973,8 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
      * instead; its duck shader computes (lighting * col0) * texture + spec, so a
      * zero col0 multiplies the texture away and the ducks rendered as a dim grey
      * specular term only -- present in the framebuffer, invisible on screen.
-     * SET_VERTEX_DATA2F/4UB/2S/4S are the other encodings of the same register
-     * file; add them if a title needs them. */
+     * SET_VERTEX_DATA2F/2S/4UB/4S below are the other encodings of the same
+     * register file. */
     if (method >= 0x1C00u && method < 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u) {
         u32 idx  = (method - 0x1C00u) >> 4;         /* attribute */
         u32 lane = ((method - 0x1C00u) >> 2) & 3;   /* x/y/z/w   */
@@ -812,6 +984,45 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
           static int _n = 0;
           if (_d && _n < 400) { _n++;
             fprintf(stderr, "[VDATA4F] attr=%u lane=%u = %.4f%c", idx, lane, f, 10); } }
+        return 0;
+    }
+    /* The remaining inline ("current") vertex-attribute encodings, per RPCS3
+     * gcm_enums.h (NV4097_SET_VERTEX_DATA*_M) and psdevwiki RSXFIFOCommands:
+     *   SET_VERTEX_DATA2F_M 0x1880  16 attrs x 2 words (attr stride 8)
+     *   SET_VERTEX_DATA2S_M 0x1900  16 attrs x 1 word (attr stride 4)
+     *   SET_VERTEX_DATA4UB_M 0x1940 16 attrs x 1 word (attr stride 4)
+     *   SET_VERTEX_DATA4S_M 0x1980  16 attrs x 2 words (attr stride 8)
+     * All write the same vertex_data4f register file as floats. 2F/2S leave
+     * z/w untouched (the register keeps its (0,0,0,1) reset semantics for
+     * unwritten lanes, like glVertex2f/glVertex2s). */
+    if (method >= 0x1880u && method < 0x1880u + RSX_MAX_VERTEX_ATTRIBS * 8u) {
+        /* 2F: one raw float per word, two words per attribute. */
+        u32 idx = (method - 0x1880u) >> 3;
+        float f; memcpy(&f, &data, 4);
+        state->vertex_data4f[idx][((method - 0x1880u) >> 2) & 1u] = f;
+        return 0;
+    }
+    if (method >= 0x1900u && method < 0x1900u + RSX_MAX_VERTEX_ATTRIBS * 4u) {
+        /* 2S: one word = two s16 -> float, NOT normalized (glVertex2s). */
+        u32 idx = (method - 0x1900u) >> 2;
+        state->vertex_data4f[idx][0] = (float)(short)(data & 0xFFFFu);
+        state->vertex_data4f[idx][1] = (float)(short)(data >> 16);
+        return 0;
+    }
+    if (method >= 0x1940u && method < 0x1940u + RSX_MAX_VERTEX_ATTRIBS * 4u) {
+        /* 4UB: one word = four u8, normalized to [0,1] (glColor4ub). */
+        u32 idx = (method - 0x1940u) >> 2;
+        for (u32 c = 0; c < 4; c++)
+            state->vertex_data4f[idx][c] =
+                (float)((data >> (c * 8)) & 0xFFu) / 255.0f;
+        return 0;
+    }
+    if (method >= 0x1980u && method < 0x1980u + RSX_MAX_VERTEX_ATTRIBS * 8u) {
+        /* 4S: two words of two s16 each -> float, NOT normalized. */
+        u32 idx  = (method - 0x1980u) >> 3;
+        u32 half = ((method - 0x1980u) >> 2) & 2u;   /* word 0: x,y; word 1: z,w */
+        state->vertex_data4f[idx][half]     = (float)(short)(data & 0xFFFFu);
+        state->vertex_data4f[idx][half + 1] = (float)(short)(data >> 16);
         return 0;
     }
 
@@ -873,6 +1084,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
      * GCM control register can report completion back to the guest and unblock
      * the spin. Class 0 (software) method, no subchannel state needed here. */
     if (method == 0x0050) {
+        rsx_before_progress(RSX_PROGRESS_REFERENCE);
         g_rsx_last_reference = data;
         return 0;
     }
@@ -881,7 +1093,8 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
      * The draw engine handles the actual present; suppress the unknown log. */
     if (method == 0xE920 || method == 0xE924) return 0;
 
-    /* Unrecognized method -- log in debug builds */
+    /* Unrecognized method -- log in debug builds. Every block above returns,
+     * so this method has no handler: the next word of it returns at once. */
 #ifndef NDEBUG
     static int s_unknown_count = 0;
     if (s_unknown_count < 50) {
@@ -889,6 +1102,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         s_unknown_count++;
     }
 #endif
+    if (s_decode_table) s_kind[method >> 2] = K_NONE;
 
     return -1;
 }
