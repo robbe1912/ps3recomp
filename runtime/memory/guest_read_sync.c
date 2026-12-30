@@ -50,6 +50,41 @@ int vm_read_sync_mark_range(uint32_t address, uint64_t bytes) {
     if(s_mark_hook)s_mark_hook(first,last);
     return 0;
 }
+static vm_read_sync_unmark_hook s_unmark_hook;
+void vm_read_sync_set_unmark_hook(vm_read_sync_unmark_hook hook) {
+    s_unmark_hook=hook;
+}
+void vm_read_sync_unmark_range(unsigned first_page, unsigned last_page) {
+    if(last_page>=(1u<<20)||first_page>last_page) return;
+    for(unsigned page=first_page;page<=last_page;page++) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        _InterlockedExchange8((volatile char *)&vm_read_sync_pages[page],0);
+#else
+        __atomic_store_n(&vm_read_sync_pages[page],0,__ATOMIC_RELEASE);
+#endif
+    }
+    /* After the marks: the hook looks at them. */
+    if(s_unmark_hook)s_unmark_hook(first_page,last_page);
+}
+static vm_read_sync_handler s_given_handler;
+static void *s_given_opaque;
+void vm_memory_given_set_handler(vm_read_sync_handler handler, void *opaque) {
+    if(handler) s_given_opaque=opaque;
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedExchangePointer((void *volatile *)&s_given_handler,(void *)handler);
+#else
+    __atomic_store_n(&s_given_handler,handler,__ATOMIC_RELEASE);
+#endif
+}
+void vm_memory_given(uint32_t address, uint32_t bytes) {
+    if(!bytes || (uint64_t)address+bytes>UINT64_C(0x100000000)) return;
+#if defined(_MSC_VER) && !defined(__clang__)
+    vm_read_sync_handler handler=(vm_read_sync_handler)_InterlockedCompareExchangePointer((void *volatile *)&s_given_handler,NULL,NULL);
+#else
+    vm_read_sync_handler handler=__atomic_load_n(&s_given_handler,__ATOMIC_ACQUIRE);
+#endif
+    if(handler) handler(address,bytes,s_given_opaque);
+}
 void vm_read_sync_dispatch(uint32_t address, uint32_t bytes) {
 #if defined(_MSC_VER) && !defined(__clang__)
     vm_read_sync_handler handler=(vm_read_sync_handler)_InterlockedCompareExchangePointer((void *volatile *)&s_handler,NULL,NULL);

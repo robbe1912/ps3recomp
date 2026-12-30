@@ -2105,6 +2105,29 @@ static void ppu_fm_mark_sync_edge(unsigned first)
     ppu_fm_page_or(first - 1u, (unsigned char)(PPU_FM_K_READ | PPU_FM_K_WRITE));
 }
 
+/* PPU_FM4: the read sync ended its marks of a range (vm_read_sync_unmark_range).
+ * The page bytes get the value that they have without the marks: the bits of
+ * the arm rule, of the flag word and of the coherent lines stay, and the route
+ * bits stay on a page that is marked or lies before a marked one. The page
+ * before the range can lose its bits too. The alias table owns the bytes of its
+ * window, so these pages stay out of line. */
+static void ppu_fm_unmark_sync(unsigned first, unsigned last)
+{
+    for (unsigned p = first ? first - 1u : 0u; p <= last && p < PPU_FM_PAGES; p++) {
+        const uint32_t e = p << PPU_FM_PAGE_SHIFT;
+        if (e >= PPU_FM_ALIAS_LO && e < PPU_FM_ALIAS_HI) continue;
+        const unsigned char arm = ppu_fm_page_kind(e);
+        unsigned char old = __atomic_load_n(&ppu_fm_kind[p], __ATOMIC_ACQUIRE);
+        unsigned char next;
+        do {
+            next = (unsigned char)(arm | (old & (PPU_FM_K_SLOW_R | PPU_FM_K_SLOW_W)));
+            if (old & PPU_FM_K_COH) next |= (unsigned char)(PPU_FM_K_WRITE | PPU_FM_K_COH);
+            if (vm_read_sync_page(p)) next |= (unsigned char)(PPU_FM_K_READ | PPU_FM_K_WRITE | PPU_FM_K_SYNC);
+            else if (p + 1u < PPU_FM_PAGES && vm_read_sync_page(p + 1u)) next |= (unsigned char)(PPU_FM_K_READ | PPU_FM_K_WRITE);
+        } while (!__atomic_compare_exchange_n(&ppu_fm_kind[p], &old, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    }
+}
+
 static void ppu_fm_mark_coh(uint32_t page)
 {
     ppu_fm_page_or(page, (unsigned char)(PPU_FM_K_WRITE | PPU_FM_K_COH));
@@ -2192,6 +2215,7 @@ extern "C" void ppu_fm_arm(void)
 #if PPU_FM4
     vm_read_sync_set_mark_hook(ppu_fm_mark_sync);
     vm_read_sync_set_edge_hook(ppu_fm_mark_sync_edge);
+    vm_read_sync_set_unmark_hook(ppu_fm_unmark_sync);
 #endif
 #if PPU_FM4
     spu_coh_set_mark_hook(ppu_fm_mark_coh);
