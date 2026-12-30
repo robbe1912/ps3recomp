@@ -404,6 +404,65 @@ static inline int rsx_train_none(u32 method, int result)
     return result;
 }
 
+/* Transform constant packet (issue 333): the words of one inline array
+ * packet of the FIFO with increasing methods, all inside
+ * NV4097_SET_TRANSFORM_CONSTANT, in one loop and one update of the write
+ * counters. The state after the packet equals the state after
+ * rsx_process_method per word: the bytes, vertex_constants_lo and hi,
+ * vertex_constants_seq, and the sequence of each slot (the value after its
+ * last word). check_rsx_const_packets.py holds the two equal.
+ * Returns 1 when it applied the packet. Returns 0 when a debug switch
+ * prints per word, or when the words do not all land in a slot: the caller
+ * runs the per-word loop. Port of 535 group F (RSX_CONST_PACKET). */
+int rsx_transform_constant_packet(rsx_state* state, u32 method, const u32* words, u32 count)
+{
+    /* The debug switches of the constant branch of rsx_process_method read
+     * each word: TCONST_ALL and TCONST_MAX act only with TCONST_DBG. */
+    static int s_packet_off = -1;
+    if (s_packet_off < 0) {
+        s_packet_off = (getenv("RSX_TRACE") || getenv("RSX_METHOD_STATS") ||
+                        getenv("TCONST_DBG") || getenv("SEQ_DBG")) ? 1 : 0;
+    }
+    const u32 base = NV4097_SET_TRANSFORM_CONSTANT;
+    const u32 span = NV4097_SET_TRANSFORM_CONSTANT_DWORDS * 4u;
+    if (s_packet_off || !count || count > NV4097_SET_TRANSFORM_CONSTANT_DWORDS || method < base ||
+        method - base >= span || method - base + (count - 1u) * 4u >= span)
+        return 0;
+    const u32 first = (method - base) >> 2;
+    const u32 last = first + count - 1u;
+    const u32 slot_first = state->transform_constant_load + (first >> 2);
+    const u32 slot_last = state->transform_constant_load + (last >> 2);
+    /* Every word must land in a slot: no wrap of the slot number, and the
+     * last slot below the limit. The slots grow with the words. */
+    if (slot_last < state->transform_constant_load || slot_last >= RSX_MAX_VERTEX_CONSTANTS)
+        return 0;
+    const u32 seq0 = state->vertex_constants_seq;
+    for (u32 i = 0; i < count; i++) {
+        const u32 reg = first + i;
+        const u32 slot = state->transform_constant_load + (reg >> 2);
+        unsigned char* cell = (unsigned char*)&state->vertex_constants[slot][reg & 3u];
+        memcpy(cell, &words[i], 4);
+    }
+    /* One update of the counters: a word adds one to the write counter, a
+     * slot keeps the counter after its last word. */
+    state->vertex_constants_seq = seq0 + count;
+    for (u32 slot = slot_first; ; slot++) {
+        const u32 reg_last = (slot - state->transform_constant_load) * 4u + 3u;
+        const u32 i_last = reg_last < last ? reg_last - first : count - 1u;
+        state->vertex_constants_slot_seq[slot] = seq0 + i_last + 1u;
+        if (slot == slot_last) break;
+    }
+    if (!state->vertex_constants_dirty) {
+        state->vertex_constants_dirty = 1;
+        state->vertex_constants_lo = slot_first;
+        state->vertex_constants_hi = slot_first;
+    } else if (slot_first < state->vertex_constants_lo) {
+        state->vertex_constants_lo = slot_first;
+    }
+    if (slot_last > state->vertex_constants_hi) state->vertex_constants_hi = slot_last;
+    return 1;
+}
+
 /* The kind table of the methods for the counter line of the FIFO (issue 333).
  * The table itself, not a copy: rsx_dispatch_init clears it, and the ladder
  * trains its slots while the game runs. */
@@ -466,6 +525,9 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
             float f;
             memcpy(&f, &data, 4);
             state->vertex_constants[slot][lane] = f;
+            /* Write counters of the slot (constant slot reuse of the D3D12
+             * backend). rsx_transform_constant_packet gives the same values. */
+            state->vertex_constants_slot_seq[slot] = ++state->vertex_constants_seq;
             if (!state->vertex_constants_dirty) {
                 state->vertex_constants_lo = slot;
                 state->vertex_constants_hi = slot;

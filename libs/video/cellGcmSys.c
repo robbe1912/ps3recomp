@@ -1208,6 +1208,35 @@ static int gcm_fc_on(void)
  * the counters of a line are whole. */
 static _Atomic int s_fc_direct_flip = 0;
 
+/* The big-endian words of one block of the FIFO at ea: n words in host
+ * order in out. One read for the block (as gcm_fifo_block). */
+static void gcm_fifo_read(u32 ea, u32* out, u32 n)
+{
+    const u8* p = vm_read_pointer(ea, n * 4u);
+    for (u32 i = 0; i < n; i++) out[i] = rsx_fifo_block_word(p + i * 4u);
+}
+
+/* RSX_CONST_PACKET=1 (default 0): the words of one inline array packet of
+ * the FIFO inside NV4097_SET_TRANSFORM_CONSTANT go to the state in one
+ * loop (rsx_transform_constant_packet) in place of one call of
+ * rsx_process_method per word. Port of 535 group F, off by default: with
+ * the switch off the drain runs the path of main. */
+static int const_packet_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = rsx_env_once("RSX_CONST_PACKET"); v = e ? atoi(e) != 0 : 0; }
+    return v;
+}
+
+/* Count of the transform constant packets that rsx_transform_constant_packet
+ * applied. The [SEGMENT] line of the D3D12 backend reads it
+ * (gcm_const_packets). Only the thread of the drain writes it. */
+static _Atomic unsigned long long s_const_packets;
+unsigned long long gcm_const_packets(void)
+{
+    return atomic_load_explicit(&s_const_packets, memory_order_relaxed);
+}
+
 /* The per-word path counts one word before its call. */
 static void gcm_fc_word(u32 method)
 {
@@ -2394,6 +2423,23 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         u32 end_m = method + (count - 1u) * 4u;
                         if (!((method <= 0x50u && end_m >= 0x50u) ||
                               (method <= 0x1800u && end_m >= 0x1800u))) {
+                            /* Transform constant packet (RSX_CONST_PACKET): the
+                             * words of the packet in one buffer, then one update
+                             * of the state. */
+                            if (const_packet_on() && method >= NV4097_SET_TRANSFORM_CONSTANT && count <= NV4097_SET_TRANSFORM_CONSTANT_DWORDS) {
+                                u32 words[NV4097_SET_TRANSFORM_CONSTANT_DWORDS];
+                                if (!s_fifo_block)
+                                    for (u32 i = 0; i < count; i++)
+                                        words[i] = vm_read32(base_ea + i * 4u);
+                                else
+                                    gcm_fifo_read(base_ea, words, count);
+                                if (rsx_transform_constant_packet(&s_state, method, words, count)) {
+                                    ++s_const_packets;
+                                    if (gcm_fc_on()) { s_fc_words += count; s_fc_passed += count; }
+                                    s_fifo_getoff += 4u + count * 4u;
+                                    continue;
+                                }
+                            }
                             if (s_fifo_block) {
                                 gcm_fifo_block(&s_state, base_ea, count, method, 4u);
                                 s_fifo_getoff += 4u + count * 4u;
