@@ -33,7 +33,6 @@ static HANDLE s_cpu_surface_event;
 static u64 s_cpu_surface_fence_value;
 static int s_cpu_surface_live;
 static int s_cpu_surface_recording;
-static int s_cpu_surface_flush;   /* RSX_CPU_SURFACE_FLUSH, defined with the prompt service below */
 /* Ranges of the read sync marks: a bind of a surface that an earlier bind marked
  * makes no second mark (rsx_read_sync_memo.h). The render thread owns it. */
 static rsx_read_sync_memo s_cpu_surface_mark_memo;
@@ -1175,6 +1174,7 @@ static void cpu_surface_forget(u32 address,u32 bytes) {
 static int cpu_surface_given_early(const CpuSurfaceRequest *request) {
     return request->write==CPU_SURFACE_GIVEN && GetTickCount64()-request->queued_ms<CPU_SURFACE_GIVEN_MS;
 }
+static int s_cpu_surface_flush;   /* RSX_CPU_SURFACE_FLUSH, defined with the prompt service below */
 static void cpu_surface_service(int snapshot_boundary) {
     LONG thread=(LONG)GetCurrentThreadId();
     LONG owner=InterlockedCompareExchange(&s_cpu_surface_thread,thread,0);
