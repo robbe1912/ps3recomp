@@ -6202,7 +6202,11 @@ static int merge_refused(D3D12DrawRecord* dr, int rule)
  * the draw. A draw that is not a vertex program draw of an expanded
  * triangle list counts under rule 1. The guest primitive is not a
  * condition: QUADS, TRIANGLE_STRIP and TRIANGLE_FAN reach the record sites
- * as expanded triangle lists. Each test refuses for one rule, so the first
+ * as expanded triangle lists. One record of that rule is not an expanded
+ * list: with RSX_STRIP_NATIVE=1, a TRIANGLE_STRIP of 8 or more vertices
+ * makes a strip record (RSX_TOPOLOGY_TRIANGLE_STRIP). Rule 1 refuses that
+ * record as the previous record and as the new record, so it never joins
+ * a triangle list. Each test refuses for one rule, so the first
  * failed rule gets the count. The two calls with an effect stay where they
  * were: guest_sampler_record before the compare of the samplers, and
  * vp_cb_equal last. */
@@ -11777,6 +11781,15 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             dr->vertex_count   = emitted;
             dr->index_count = 0;
             dr->topology       = strip_native ? RSX_TOPOLOGY_TRIANGLE_STRIP : RSX_TOPOLOGY_TRIANGLES;
+            /* Proof line of the native strip path: the first strip record,
+             * then each 65536th. Only a strip record reads the counter. */
+            if (strip_native) {
+                static u32 strip_records;
+                if ((++strip_records & 0xffffu) == 1) {
+                    fprintf(stderr, "[rsx-strip] records=%u vertices=%u\n", strip_records, emitted);
+                    fflush(stderr);
+                }
+            }
             dr->textured       = s_d3d.tex_bound;
             dr->is_vp          = 1;
             dr->fp_addr = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_program : 0;
