@@ -7126,7 +7126,7 @@ static int srv_draw_tex_equal(const D3D12DrawRecord* a, const D3D12DrawRecord* b
     while (m) {
         unsigned u = rsx_ctz32(m);
         m &= m - 1u;
-        if (!memcmp(&a->tex[u], &b->tex[u], sizeof a->tex[u])) return 0;
+        if (memcmp(&a->tex[u], &b->tex[u], sizeof a->tex[u]) != 0) return 0;
     }
     return 1;
 }

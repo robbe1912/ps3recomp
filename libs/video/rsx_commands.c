@@ -420,8 +420,7 @@ int rsx_transform_constant_packet(rsx_state* state, u32 method, const u32* words
      * each word: TCONST_ALL and TCONST_MAX act only with TCONST_DBG. */
     static int s_packet_off = -1;
     if (s_packet_off < 0) {
-        s_packet_off = (getenv("RSX_TRACE") || getenv("RSX_METHOD_STATS") ||
-                        getenv("TCONST_DBG") || getenv("SEQ_DBG")) ? 1 : 0;
+        s_packet_off = (getenv("RSX_TRACE") || getenv("TCONST_DBG") || getenv("SEQ_DBG")) ? 1 : 0;
     }
     const u32 base = NV4097_SET_TRANSFORM_CONSTANT;
     const u32 span = NV4097_SET_TRANSFORM_CONSTANT_DWORDS * 4u;
