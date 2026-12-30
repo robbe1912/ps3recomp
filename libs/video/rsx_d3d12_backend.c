@@ -270,9 +270,6 @@ typedef struct {
     D3D12_RESOURCE_STATES snap_st;
 } OffRT;
 static void off_rt_changed(void);   /* a slot's res or off changed: see off_rt_find */
-static void off_rt_drop(int slot);
-static void rt_cube_forget(u32 address, u64 end);
-static void wait_for_gpu_required(void);
 #define INITIAL_OFF_RTS 16
 /* Per-draw SRV windows: each VP draw gets 16 consecutive descriptors (t0-t15)
  * so decompiled fragment programs -- which declare rsx_tex[16] -- can sample
@@ -6121,20 +6118,23 @@ static int off_rt_grow(void)
     return 0;
 }
 
-/* The target of a slot goes. The caller waited for the GPU. What the target
- * still holds for guest memory lands first (cpu_surface_retire). */
-static void off_rt_drop(int slot)
+#include "rsx_rt_fill.h"
+/* RSX_RT_FILL_THREADS=<2 to 8>: the first fill of a target of a million texels or
+ * more uses that many threads. Unset or 1: the render thread alone, as before. */
+#define RT_FILL_TEXELS (1u << 20)
+static int off_rt_fill_threads(void)
 {
-    OffRT* r = &s_d3d.off_rt[slot];
-    cpu_surface_retire(r);
-    if (r->snap) { r->snap->lpVtbl->Release(r->snap); r->snap = NULL; }
-    r->res->lpVtbl->Release(r->res); r->res = NULL;
-    off_rt_changed();
-    if (r->up) { r->up->lpVtbl->Release(r->up); r->up = NULL; }
+    static int threads = 0;
+    if (!threads) {
+        const char* e = getenv("RSX_RT_FILL_THREADS");
+        threads = e && e[0] >= '1' && e[0] <= '8' && !e[1] ? e[0] - '0' : 1;
+        if (e && threads == 1 && strcmp(e, "1") != 0)
+            fprintf(stderr, "[RTFILL] RSX_RT_FILL_THREADS=%s is not 1 to 8: one thread\n", e);
+    }
+    return threads;
 }
-
 /* Ensure an RT resource and its CPU RTV exist. SRVs live in draw tables. */
-static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 guest_pitch, u32 guest_address)
+static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 guest_pitch)
 {
     if (!off || !s_d3d.rt_rtv_heap || !s_d3d.srv_heap) return -1;
     if (!w) w = s_d3d.width;
@@ -6158,7 +6158,11 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 guest_pitch, u32 g
          * replacement reads back empty. Let the GPU finish first. Recreations are
          * rare (a surface changing size), so the stall costs nothing. */
         wait_for_gpu_required();
-        off_rt_drop(slot);   /* dims/format changed */
+        cpu_surface_retire(r);
+        if (r->snap) { r->snap->lpVtbl->Release(r->snap); r->snap = NULL; }
+        r->res->lpVtbl->Release(r->res); r->res = NULL;   /* dims/format changed */
+        off_rt_changed();
+        if (r->up) { r->up->lpVtbl->Release(r->up); r->up = NULL; }
     } else {
         for (int i = 0; i < s_d3d.off_rt_cap; i++)
             if (!s_d3d.off_rt[i].res) { slot = i; break; }
@@ -6174,7 +6178,18 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 guest_pitch, u32 g
                 }
             } else {
                 wait_for_gpu_required();
-                off_rt_drop(slot);
+                cpu_surface_retire(&s_d3d.off_rt[slot]);
+                if (s_d3d.off_rt[slot].snap) {
+                    s_d3d.off_rt[slot].snap->lpVtbl->Release(s_d3d.off_rt[slot].snap);
+                    s_d3d.off_rt[slot].snap = NULL;
+                }
+                s_d3d.off_rt[slot].res->lpVtbl->Release(s_d3d.off_rt[slot].res);
+                s_d3d.off_rt[slot].res = NULL;
+                off_rt_changed();
+                if (s_d3d.off_rt[slot].up) {
+                    s_d3d.off_rt[slot].up->lpVtbl->Release(s_d3d.off_rt[slot].up);
+                    s_d3d.off_rt[slot].up = NULL;
+                }
             }
         }
     }
@@ -6225,7 +6240,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 guest_pitch, u32 g
                       rsx_fmt & 31u, w, h, guest_pitch,
                       gbpp ? "guest-format" : "argb8-4byte");
           } }
-        u32 src = guest_address && guest_address != 0xFFFFFFFFu ? guest_address : cellGcmResolveOffset(off);
+        u32 src = cellGcmResolveOffset(off);
         if (vm_base && src != 0xFFFFFFFFu) {
             D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
             D3D12_RESOURCE_DESC bd = {0};
@@ -6241,10 +6256,15 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u32 guest_pitch, u32 g
                 if (SUCCEEDED(r->up->lpVtbl->Map(r->up, 0, &nr, &mp)) && mp) {
                     const u8* sp = vm_base + src;
                     if (gbpp) {
-                        if (rsx_surface_upload_rows(mp, (size_t)pitch * h, pitch, sp,
-                                (size_t)(h - 1) * gpitch + grow, gpitch, w, h, rsx_fmt))
+                        const int threads = (u64)w * h >= RT_FILL_TEXELS ? off_rt_fill_threads() : 1;
+                        const double from = perf_now();
+                        if (rsx_rt_fill_rows(mp, (size_t)pitch * h, pitch, sp,
+                                (size_t)(h - 1) * gpitch + grow, gpitch, w, h, rsx_fmt, threads))
                             fprintf(stderr, "[RTINIT] fill rejected: fmt=0x%02X %ux%u pitch=%u\n",
                                     rsx_fmt & 31u, w, h, gpitch);
+                        if (threads > 1)
+                            fprintf(stderr, "[RTFILL] 0x%08X %ux%u fmt=0x%02X: %.2f ms on %d threads\n",
+                                    off, w, h, rsx_fmt & 31u, (perf_now() - from) * 1e3, threads);
                     } else for (u32 y = 0; y < h; y++) {
                         /* guest A8R8G8B8 (bytes A,R,G,B) -> R,G,B,A */
                         const u8* srow = sp + (u64)y * gpitch;
@@ -6857,7 +6877,6 @@ static int rt_cube_on(void)
 { static int v = -1; if (v < 0) { const char* e = getenv("RSX_RT_CUBE"); v = e && e[0] == '1' && !e[1]; } return v; }
 typedef struct {
     u32 off, w, h, dxgi;
-    u32 address;   /* guest address of face 0 */
     ID3D12Resource* res;
     D3D12_RESOURCE_STATES st;
     int face[6];
@@ -6878,20 +6897,6 @@ static int rt_cube_lookup(u32 off)
 {
     for (int i = 0; i < s_rt_cube_n; i++) if (s_rt_cube[i].off == off && s_rt_cube[i].res) return i;
     return -1;
-}
-/* Between two batches, the GPU has passed every use: the cube with face 0 at
- * this offset is gone with its faces. Without this each track took places of
- * the list until it was full, and no vehicle of the fifth track had its dirt. */
-static void rt_cube_forget(u32 address, u64 end)
-{
-    int gone = 0;
-    for (int i = 0; i < s_rt_cube_n;) {
-        if (s_rt_cube[i].address < address || s_rt_cube[i].address >= end) { i++; continue; }
-        if (!gone++) wait_for_gpu_required();
-        if (s_rt_cube[i].res) s_rt_cube[i].res->lpVtbl->Release(s_rt_cube[i].res);
-        s_rt_cube[i] = s_rt_cube[--s_rt_cube_n];
-    }
-    if (gone) s_srv_res_gen++;
 }
 /* Pre-pass: the cube for a unit whose face 0 is offscreen target rt0, or -1
  * when the six faces are not all resident at one size and format. */
@@ -6941,7 +6946,6 @@ static int rt_cube_get(u32 off, int rt0)
             fprintf(stderr, "[RTCUBE] cube 0x%08X %ux%u dxgi=%u stride=0x%X\n", off, r0->w, r0->h, r0->dxgi, stride); }
     }
     for (int f = 0; f < 6; f++) e->face[f] = face[f];
-    e->address = r0->cpu_address;
     return c;
 }
 static void rt_cube_state(RtCube* e, D3D12_RESOURCE_STATES to)
@@ -7889,12 +7893,12 @@ static void render_frame(void)
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
         if (dr->is_vp && dr->rt_off) {
-            int index=off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt, dr->cpu_pitch[0], dr->cpu_address[0]);
+            int index=off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt, dr->cpu_pitch[0]);
             cpu_surface_bind(index,dr,0);
         }
         for (int _m = 0; _m < 3; _m++)
             if (dr->is_vp && dr->rt_mrt[_m])
-                {int index=off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt, dr->cpu_pitch[_m + 1], dr->cpu_address[_m + 1]);cpu_surface_bind(index,dr,(unsigned)_m+1);}
+                {int index=off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt, dr->cpu_pitch[_m + 1]);cpu_surface_bind(index,dr,(unsigned)_m+1);}
     }
 
     /* Resolve each draw's textures before recording commands. Equal resolved
