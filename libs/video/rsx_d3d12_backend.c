@@ -10271,7 +10271,7 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
         if (job) {
             rsx_vertex_fetch_plan_init(&job->plan, state, s_vp_layout.slot, nslots);
             job->first = first; job->count = quads * 4u; job->nslots = nslots;
-            job->quads = 1; job->out = (rsx_vertex_value*)out;
+            job->kind = VW_QUADS; job->out = (rsx_vertex_value*)out;
             vertex_worker_push(job);
             o = quads * 6u;
         } else {
@@ -10338,11 +10338,11 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
     }
     { double _tv = perf_on() ? perf_now() : 0.0;
 #ifdef PS3RECOMP_RSX_VERTEX_FETCH_H
-      VertexJob* job = s_vc_io.dst ? NULL : vertex_worker_slot(count);
+      VertexJob* job = vertex_worker_slot(count);
       if (job) {
           rsx_vertex_fetch_plan_init(&job->plan, state, s_vp_layout.slot, nslots);
           job->first = first; job->count = count; job->nslots = nslots;
-          job->quads = 0; job->out = (rsx_vertex_value*)out;
+          job->kind = VW_ARRAY; job->out = (rsx_vertex_value*)out;
           vertex_worker_push(job);
       } else {
           rsx_vertex_fetch_plan fetch_plan;
@@ -12378,6 +12378,39 @@ static VC_NOINLINE int vc_check_main_spans(const vc_ent* e, const rsx_state* sta
     }
     return 1;
 }
+/* The conversion of a fill as a job of the helper threads (RSX_VERTEX_WORKER),
+ * 1 when it is queued. The caller needs the number of vertices and the strip
+ * after the draw at once: both follow from the indices alone. The watch is
+ * armed already, so a guest write before the job ends makes the entry dirty. */
+#ifdef PS3RECOMP_RSX_VERTEX_FETCH_H
+#define VC_DRAIN(site) vertex_worker_drain(site)
+static int vc_fill_queue(const rsx_state* state, u32 count, int kind, int skip_restart,
+                         const u8* index, u32 isz, VPSlot* out, u32* emitted)
+{
+    const u32 nslots = s_vp_layout.count;
+    VertexJob* const job = nslots < 16u ? vertex_worker_slot(count) : NULL;
+    if (!job) return 0;
+    rsx_vertex_fetch_plan_init(&job->plan, state, s_vp_layout.slot, nslots);
+    job->first = 0; job->count = count; job->nslots = nslots;
+    job->kind = !kind ? VW_LIST : kind == 1 ? VW_STRIP : VW_FAN;
+    job->out = (rsx_vertex_value*)out;
+    job->index = index; job->index32 = isz == 4u;
+    job->restarts = skip_restart; job->restart = state->restart_index;
+    job->cursor = s_vc_io.cursor;
+    if (kind) {
+        *emitted = 3u * vp_strip_triangles(&s_vc_io.cursor, index, count, isz == 4u, kind == 2,
+                                           skip_restart, state->restart_index);
+    } else {
+        *emitted = count;
+        s_req_verts += count; s_req_draws++;   /* as upload_tris_vp_indexed counts them */
+    }
+    vertex_worker_push(job);
+    return 1;
+}
+#else
+#define VC_DRAIN(site) ((void)0)
+#define vc_fill_queue(state, count, kind, skip, index, isz, out, emitted) 0
+#endif
 static VC_NOINLINE void vc_verify_hit(const vc_ent* e, const rsx_state* state, u32 first, u32 count, int kind, u32 idx_ea)
 {
     /* Convert again into cached scratch memory and compare. The
@@ -12391,6 +12424,7 @@ static VC_NOINLINE void vc_verify_hit(const vc_ent* e, const rsx_state* state, u
         free(scratch); scratch = (VPSlot*)malloc((size_t)vneed); scratch_bytes = scratch ? vneed : 0;
     }
     if (scratch) {
+        VC_DRAIN(VW_READ);   /* a helper may still write the stored copy */
         if (kind) s_vc_io.cursor = e->cur_in;
         s_vc_io.dst = scratch; s_vc_io.room = vneed;
         const u32 n = vc_convert(state, first, count, kind);
@@ -12516,10 +12550,14 @@ static VC_NOINLINE u32 vc_fill(vc_ent* e, vc_ent* victim, u64 key, const rsx_sta
     }
     if (!e->valid) s_vcs.unwatched++;
     if (kind) e->cur_in = s_vc_io.cursor;
-    s_vc_io.dst = (VPSlot*)(a->mem + at);
-    s_vc_io.room = need;
-    const u32 n = vc_convert(state, first, count, kind);
-    s_vc_io.dst = NULL;
+    VPSlot* const out = (VPSlot*)(a->mem + at);
+    u32 n = 0;
+    if (!vc_fill_queue(state, count, kind, skip_restart, ip, isz, out, &n)) {
+        s_vc_io.dst = out;
+        s_vc_io.room = need;
+        n = vc_convert(state, first, count, kind);
+        s_vc_io.dst = NULL;
+    }
     if (kind) e->cur_out = s_vc_io.cursor;
     e->off = (u32)at; e->out = n; e->stride = (u16)stride;
     e->arena = (u8)s_vca_active; e->gen = a->gen; e->last_frame = s_vc_frame;
@@ -12630,6 +12668,7 @@ static void vc_frame(void)
      * a full arena sends fills to the ring, as with the cache off. */
     if (a->top > s_vca_bytes / 4 * 3 && s_vc_frame - s_vc_last_switch >= VC_SWITCH_GAP && s_d3d.draw_count == 0) {
         /* Every record that could read the other arena has been submitted. */
+        VC_DRAIN(VW_GROW);   /* the job of a draw that made no record */
         wait_for_gpu_required();
         s_vc_last_switch = s_vc_frame;
         s_vca_active ^= 1;
@@ -12774,7 +12813,7 @@ static void vc_join_run(u32 rec, u32 rec_buf, u32 emitted)
     /* Growth can replace the mapping and move parity 1. Reserve before
      * taking pointers. A failed reservation stops recording, not the merge. */
     vp_upload_reserve_bytes(prior_bytes + (rec_buf ? cur_bytes : 0));
-    vertex_worker_drain(VW_READ);   /* a helper may still write the vertices of this draw */
+    VC_DRAIN(VW_READ);   /* a helper may still write the vertices of this draw */
     u8* ring = (u8*)s_d3d.vp_vb_mapped +
         (u64)s_d3d.vp_parity * s_d3d.vp_capacity * VP_VERT_STRIDE;
     if (rec_buf)
