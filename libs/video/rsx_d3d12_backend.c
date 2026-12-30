@@ -717,6 +717,7 @@ static double perf_now(void)
     return (double)c.QuadPart / (double)f.QuadPart;
 }
 #include "rsx_shader_prepare_backend.h"
+#include "rsx_shader_prepare_driver.h"
 #include "rsx_shader_bytecode_backend.h"
 
 static int perf_on(void)
@@ -2025,6 +2026,7 @@ static int init_d3d12(u32 width, u32 height)
             s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0,
                 sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
                 &IID_ID3D12RootSignature, (void**)&s_d3d.vp_root_sig);
+            driver_prepare_start(s_d3d.device, s_d3d.vp_root_sig);
             sig->lpVtbl->Release(sig);
         } else if (err) { printf("[D3D12] VP root sig: %s\n", (const char*)err->lpVtbl->GetBufferPointer(err)); err->lpVtbl->Release(err); }
 
@@ -12349,6 +12351,7 @@ void rsx_d3d12_backend_shutdown(void)
         shader_forget_vs_source(s_d3d.vp_vs[i].disk_source);s_d3d.vp_vs[i].disk_source=NULL;
     }
     shader_prepare_finish();
+    driver_prepare_finish();
     shader_pool_finish();
     rsx_shader_cache_clear(&s_fp_bytecode,&s_fp_blob_ops);
     /* Per-draw decompiled VS cache had no teardown of its own. */
