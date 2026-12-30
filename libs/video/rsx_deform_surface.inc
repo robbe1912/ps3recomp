@@ -992,11 +992,19 @@ typedef struct {
     u64 key;             /* the texture words the brush was decoded from             */
     u32 width, height;
     u8* bytes;           /* width * height bytes: blue of each texel, as B8 is stored */
+    u8* raw;             /* the guest bytes that were decoded, in the same block      */
+    u64 frame;           /* the batch that read the guest bytes last (s_deform_batch) */
     u32 wrap_s, wrap_t;  /* address mode: 1 wrap, 2 mirror, 3 clamp, 4 border, 6 once */
     int linear;
 } DeformBrush;
 
 static DeformBrush s_deform_brush[2];
+
+/* The number of the batch that the painter is in: one more at the hand-over of each batch
+ * (rsx_deform_batch_count, which render_frame calls on the render thread). The brush note
+ * uses it and not s_d3d.frame_count, because d3d12_present sets frame_count to 0 about
+ * once a second and a first use on the count of the last note would skip the compare. */
+static u64 s_deform_batch;
 
 static u64 deform_brush_key(const rsx_texture_state* t)
 {
@@ -1063,28 +1071,43 @@ static u32 deform_brush_sample(const DeformBrush* b, float u, float v)
 }
 
 /* Renderer thread. The decoded base level of the brush texture, or 0 when
- * the painter cannot sample it. */
+ * the painter cannot sample it. The first use in a frame compares the guest
+ * bytes with those the brush was decoded from: another track can put another
+ * texture with the same words at the same address. */
 static const DeformBrush* deform_brush_get(const rsx_texture_state* t)
 {
     extern u32 cellGcmResolveLocated(int local, u32 offset);
     u32 format = (t->format >> 8) & 0xFFu;
     u32 width = (t->image_rect >> 16) & 0xFFFFu, height = t->image_rect & 0xFFFFu;
     if (!width || !height || (t->format & 4u)) return NULL;      /* none, or a cube */
-    u64 key = deform_brush_key(t);
+    const u64 key = deform_brush_key(t), frame = s_deform_batch;
     DeformBrush* b = &s_deform_brush[0];
     if (s_deform_brush[1].key == key) b = &s_deform_brush[1];
-    else if (b->key != key) {
+    if (b->key != key || b->frame != frame) {
         rsx_tex_layout layout;
         rsx_texture_layout_pitched(format, width, height, t->control3 & 0xFFFFFu, &layout);
         if (layout.compressed || layout.bytes_per_texel != 1 || layout.dst_bytes_per_texel != 1) return NULL;
-        u32 address = cellGcmResolveLocated((t->format & 3u) == 1u, t->offset);
-        u8* bytes = (u8*)malloc((size_t)width * height);
+        const u8* guest = vm_base + cellGcmResolveLocated((t->format & 3u) == 1u, t->offset);
+        /* The range ends at the last texel, as in the decode: the rest of the
+         * last row can belong to something else. Other bytes between two rows
+         * only cost a decode. */
+        const size_t texels = (size_t)width * height;
+        const size_t raw_bytes = (size_t)layout.row_bytes * (height - 1u) + width;
+        if (b->key == key && memcmp(b->raw, guest, raw_bytes) == 0) {
+            b->frame = frame;
+            return b;
+        }
+        u8* bytes = (u8*)malloc(texels + raw_bytes);
         if (!bytes) return NULL;
-        memset(bytes, 0, (size_t)width * height);
-        rsx_texture_decode(bytes, width, vm_base + address, width, height, &layout,
+        memset(bytes, 0, texels);
+        /* Decode the copy: the game can write the guest bytes meanwhile. */
+        memcpy(bytes + texels, guest, raw_bytes);
+        rsx_texture_decode(bytes, width, bytes + texels, width, height, &layout,
                            rsx_texture_argb_is_rgba());
         free(b->bytes);
         b->bytes = bytes;
+        b->raw = bytes + texels;
+        b->frame = frame;
         b->key = key;
         b->width = width;
         b->height = height;
@@ -1945,11 +1968,27 @@ static void rsx_deform_init(void)
 }
 
 /* Hook of the backend: after cpu_surface_frame_complete(), when a batch is
- * submitted and its queued reads are served. Shadow mode only. */
+ * submitted and its queued reads are served. The shadow compare runs in shadow
+ * mode only. This hook does not count the batch: with the helper thread it
+ * runs after the render thread recorded the paints of the next batch. */
 static void rsx_deform_batch_end(void)
 {
-    if (!deform_on() || !s_deform.shadow) return;
+    if (!deform_on()) return;
+    if (!s_deform.shadow) return;
     for (int i = 0; i < s_deform.n_offsets; i++) deform_shadow_compare(&s_deform_surface[i]);
+}
+
+/* Hook of the backend: rsx_deform_batch_count() in render_frame, at the
+ * hand-over of every batch and before the helper thread gets the records. The
+ * count stands there and not at the end of the batch: the render thread
+ * records the next batch while the helper runs the batch before it, and the
+ * first paint of that next batch must compare the guest bytes of the brush
+ * with the bytes the brush was decoded from. Only the render thread reads and
+ * counts the batch number. */
+static void rsx_deform_batch_count(void)
+{
+    if (!deform_on()) return;
+    s_deform_batch++;
 }
 
 /* Hook of the backend: after the clear record fields are set in d3d12_clear

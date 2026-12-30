@@ -902,6 +902,7 @@ static void cpu_surface_prefetch_shutdown(void) {
 }
 static void cpu_surface_copy(OffRT *r) {
     extern uint8_t *vm_base;
+    replay_join();
     if(s_cpu_surface_deform.owned&&s_cpu_surface_deform.owned(r->off))return;
     if(!r->res || !r->cpu_address || !r->cpu_pitch || !r->gpu_generation || r->cpu_generation==r->gpu_generation){if(s_cpu_surface_profile_active)s_cpu_surface_profile_active->hits++;return;}
     if(cpu_surface_prefetch_take(r))return;   /* the prefetched copy holds this generation */
@@ -981,6 +982,7 @@ static void cpu_surface_copy(OffRT *r) {
 }
 static void cpu_surface_read(u32 address,u32 bytes) {
     if(s_cpu_surface_deform.serve&&s_cpu_surface_deform.serve(address,bytes))return;
+    replay_join();
     for(int i=0;i<CPU_SURFACE_CAPACITY;i++) {
         OffRT *r=&s_d3d.off_rt[i];
         if(!r->res || !r->cpu_address)continue;
@@ -1001,6 +1003,7 @@ static void cpu_surface_read(u32 address,u32 bytes) {
 static unsigned long long s_cpu_surface_write_copies;
 static void cpu_surface_write(u32 address,u32 bytes) {
     if(s_cpu_surface_deform.serve&&s_cpu_surface_deform.serve(address,bytes))return;
+    replay_join();
     for(int i=0;i<CPU_SURFACE_CAPACITY;i++) {
         OffRT *r=&s_d3d.off_rt[i];
         if(!r->res || !r->cpu_address || !r->cpu_pitch || !r->gpu_generation || r->cpu_generation==r->gpu_generation)continue;
@@ -1143,6 +1146,7 @@ static void cpu_surface_forget(u32 address,u32 bytes) {
     const u64 end=(u64)address+bytes;
     u64 last=end;
     unsigned gone=0,pending=0;
+    replay_join();
     if(s_cpu_surface_recording)cpu_surface_fail("memory given away while a batch is recorded",E_FAIL);
     if(s_cpu_surface_deform.given)s_cpu_surface_deform.given(address,bytes);
     for(int i=0;i<CPU_SURFACE_CAPACITY;i++) {
@@ -1185,6 +1189,9 @@ static void cpu_surface_service(int snapshot_boundary) {
         if(!s_cpu_surface_head) { s_rsx_flip_head_hint.ran++; return; }   /* unlocked hint, as in flush_wanted */
         s_rsx_flip_head_hint.fell_back++;
     }
+    /* The helper still records a batch: a queued request waits for it, and an
+     * empty queue has nothing to serve. A later request signals the kick. */
+    if(replay_in_flight()) { if(!s_cpu_surface_head)return; replay_join(); }
     AcquireSRWLockExclusive(&s_cpu_surface_lock);
     CpuSurfaceRequest *pending=s_cpu_surface_head,*request=NULL,**taken=&request,*kept=NULL;
     int behind=0;   /* a snapshot and its suffix wait for their boundary; a given block does not wait for them */
@@ -1233,6 +1240,7 @@ static void cpu_surface_frame_complete(void) {
 static void submit_record_capacity(void* context, int present);
 static int cpu_surface_snapshot_boundary(void *opaque) {
     (void)opaque;
+    replay_join();
     if(s_cpu_surface_recording)cpu_surface_fail("CPU snapshot before command submission",E_FAIL);
     /* Completed records use normal nonpresenting capacity submission after
      * primitive closure. */
@@ -1343,11 +1351,12 @@ static void cpu_surface_request(u32 address,u32 bytes,void *opaque) {
     cpu_surface_queue(address,bytes,write,client_thread);
 }
 /* The store side. A store of the renderer thread while it records a batch
- * cannot wait for that batch: it goes to the guest memory at once. */
+ * cannot wait for that batch: it goes to the guest memory at once. A batch at
+ * the replay helper ends first. */
 static void cpu_surface_write_request(u32 address,u32 bytes,void *opaque) {
     (void)opaque;
     static int store;
-    if(s_cpu_surface_recording && (LONG)GetCurrentThreadId()==InterlockedCompareExchange(&s_cpu_surface_thread,0,0))return;
+    if((LONG)GetCurrentThreadId()==InterlockedCompareExchange(&s_cpu_surface_thread,0,0)) { replay_join(); if(s_cpu_surface_recording)return; }
     cpu_surface_request(address,bytes,&store);
 }
 /* Snapshot fast path, client thread. RSX_CPU_SURFACE_SNAPSHOT_FAST=1 enables
@@ -1519,18 +1528,20 @@ static _Atomic u64 s_cpu_surface_pending_overflow;
  * before and after the list saw one state of the list. */
 static _Atomic u64 s_cpu_surface_pending_sequence;
 static int s_cpu_surface_prompt;
+static u64 s_cpu_surface_pending_split;        /* the first entry of the batch being recorded */
+static int s_cpu_surface_pending_overflow_new; /* that batch overflowed the list */
 static void cpu_surface_pending_insert(u32 address,u32 pitch,u32 height) {
     if(!address || address==0xffffffffu || !pitch)return;
     cpu_surface_view_recorded(1);
-    if(!height){cpu_surface_view_store(&s_cpu_surface_pending_overflow,1);cpu_surface_extent_changed();return;}   /* unknown extent: serve nothing early */
+    if(!height){s_cpu_surface_pending_overflow_new=1;cpu_surface_view_store(&s_cpu_surface_pending_overflow,1);cpu_surface_extent_changed();return;}   /* unknown extent: serve nothing early */
     u64 begin=address,end=begin+(u64)pitch*height;
     u64 count=cpu_surface_view_load(&s_cpu_surface_pending_count);
     /* Most draws repeat the target of the draw before: look at its range first. */
     static u64 hit;
-    if(hit<count && cpu_surface_view_load(&s_cpu_surface_pending[hit].begin)<=begin && end<=cpu_surface_view_load(&s_cpu_surface_pending[hit].end))return;
-    for(u64 i=0;i<count;i++)
+    if(hit<count && hit>=s_cpu_surface_pending_split && cpu_surface_view_load(&s_cpu_surface_pending[hit].begin)<=begin && end<=cpu_surface_view_load(&s_cpu_surface_pending[hit].end))return;
+    for(u64 i=s_cpu_surface_pending_split;i<count;i++)
         if(cpu_surface_view_load(&s_cpu_surface_pending[i].begin)<=begin && end<=cpu_surface_view_load(&s_cpu_surface_pending[i].end)){hit=i;return;}
-    if(count==CPU_SURFACE_PENDING_MAX){cpu_surface_view_store(&s_cpu_surface_pending_overflow,1);cpu_surface_extent_changed();return;}
+    if(count==CPU_SURFACE_PENDING_MAX){s_cpu_surface_pending_overflow_new=1;cpu_surface_view_store(&s_cpu_surface_pending_overflow,1);cpu_surface_extent_changed();return;}
     cpu_surface_view_store(&s_cpu_surface_pending[count].begin,begin);
     cpu_surface_view_store(&s_cpu_surface_pending[count].end,end);
     cpu_surface_view_store(&s_cpu_surface_pending_count,count+1);
@@ -1637,10 +1648,25 @@ static int cpu_surface_snapshot_recheck(const VmReadSnapshotRange *ranges,u32 co
 }
 /* render_frame submitted every recorded draw. */
 static void cpu_surface_batch_submitted(void) {
+    /* The entries before the split belong to the submitted batch. Without a
+     * helper every entry does: the split is 0 and the caller recorded nothing
+     * since, so cpu_surface_batch_closed set it to the count. */
+    const u64 split=s_cpu_surface_pending_split,count=cpu_surface_view_load(&s_cpu_surface_pending_count);
     cpu_surface_view_store(&s_cpu_surface_pending_sequence,cpu_surface_view_load(&s_cpu_surface_pending_sequence)+1);
-    cpu_surface_view_store(&s_cpu_surface_pending_count,0);cpu_surface_view_store(&s_cpu_surface_pending_overflow,0);
+    for(u64 i=split;i<count;i++) {
+        cpu_surface_view_store(&s_cpu_surface_pending[i-split].begin,cpu_surface_view_load(&s_cpu_surface_pending[i].begin));
+        cpu_surface_view_store(&s_cpu_surface_pending[i-split].end,cpu_surface_view_load(&s_cpu_surface_pending[i].end));
+    }
+    cpu_surface_view_store(&s_cpu_surface_pending_count,count-split);
+    cpu_surface_view_store(&s_cpu_surface_pending_overflow,(u64)s_cpu_surface_pending_overflow_new);
     cpu_surface_view_store(&s_cpu_surface_pending_sequence,cpu_surface_view_load(&s_cpu_surface_pending_sequence)+1);
-    cpu_surface_view_recorded(0);
+    s_cpu_surface_pending_split=0;
+    cpu_surface_view_recorded(count>split || s_cpu_surface_pending_overflow_new);
+}
+/* render_frame took every recorded draw: later draws belong to the next batch. */
+static void cpu_surface_batch_closed(void) {
+    s_cpu_surface_pending_split=cpu_surface_view_load(&s_cpu_surface_pending_count);
+    s_cpu_surface_pending_overflow_new=0;
 }
 static void cpu_surface_service_ready(void) {
     if(!s_cpu_surface_prompt)return;
@@ -1732,6 +1758,7 @@ static void cpu_surface_init(void) {
         LARGE_INTEGER f;if(!QueryPerformanceFrequency(&f)||f.QuadPart<=0)cpu_surface_fail("flip pipeline frequency",E_FAIL);
         s_rsx_flip_frequency=(u64)f.QuadPart;
     }
+    cpu_surface_batch_closed();
     cpu_surface_batch_submitted();
     cpu_surface_eager_configure(getenv("RSX_CPU_SURFACE_EAGER"));
     if(s_cpu_surface_profile) {
@@ -1824,6 +1851,10 @@ static void cpu_surface_bind(int index,const D3D12DrawRecord *draw,unsigned targ
     r->cpu_address=address;r->cpu_pitch=pitch;r->cpu_format=draw->rt_fmt;
     if(address && rsx_read_sync_memo_mark(&s_cpu_surface_mark_memo,address,(u64)pitch*r->h))cpu_surface_fail("guest surface registration",E_INVALIDARG);
     cpu_surface_view_update(r);
+}
+static void cpu_surface_replayed(int primary,const int secondary[3]) {
+    if(primary>=0)s_d3d.off_rt[primary].replay_writes++;
+    for(int i=0;i<3;i++)if(secondary[i]>=0)s_d3d.off_rt[secondary[i]].replay_writes++;
 }
 static void cpu_surface_written(int primary,const int secondary[3]) {
     if(primary>=0){s_d3d.off_rt[primary].gpu_generation++;if(s_rsx_flip_fence_nonblock.on)s_d3d.off_rt[primary].gpu_fence=RSX_FLIP_WRITER_PENDING;cpu_surface_view_update(&s_d3d.off_rt[primary]);}
