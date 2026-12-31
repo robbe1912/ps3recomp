@@ -243,7 +243,7 @@ int main(void) {
   vm_base = memory;
   memset(memory, OLD, sizeof memory);
   s_cpu_surface_fast = 1;
-  boot("");
+  boot("",NULL);
   const u32 inside = 0x1020; /* row 1, column 0 of the surface at 0x1000 */
 
   /* A. Serving rules. */
@@ -323,7 +323,7 @@ int main(void) {
   client_served(inside, 4, "the renderer finished the view");
 
   /* B. A served read asks the prefetch for the next generation. */
-  boot("1F00");
+  boot("1F00",NULL);
   cpu_surface_retire(a);
   a = bind_surface(0, 0x1F00, 0x1000);
   client_served(inside, 4, "a listed surface without a recorded write");

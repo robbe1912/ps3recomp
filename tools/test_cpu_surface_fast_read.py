@@ -50,11 +50,13 @@ def wiring(source, region, request, init, backend):
     assert init.count(SWITCH) == 1, "RSX_CPU_SURFACE_FAST=0 keeps every read queued"
     assert init.count("vm_read_sync_set_handler(cpu_surface_request,NULL);") == 1, "one coherent read handler"
     assert region.count(RECHECK) == 1, "a client uses a view only when its sequence number did not change"
-    for name in ("cpu_surface_copy", "cpu_surface_prefetch_take"):
+    for name, pack in (("cpu_surface_copy", "rsx_surface_readback_rows("),
+                       ("cpu_surface_prefetch_take", "cpu_surface_prefetch_pack(")):
         body = function(region, name)
-        assert body.index("rsx_surface_readback_rows(") < body.index("cpu_surface_view_update(r);"), (
+        assert body.index(pack) < body.index("cpu_surface_view_update(r);"), (
             name + " publishes a copy after it packed the bytes"
         )
+    assert "rsx_surface_readback_rows(" in function(region, "cpu_surface_prefetch_pack"), "the prefetched pack packs the copy bytes"
     for hook in ("cpu_surface_bind(", "cpu_surface_written(", "cpu_surface_retire("):
         assert backend.count(hook) >= 1, "the renderer reaches " + hook[:-1] + " through the backend"
     written = function(source, "cpu_surface_written")
@@ -160,6 +162,9 @@ WIRING_MUTANTS = [
     ("copy-publishes-before-pack", {"region": lambda text: in_function(
         text, "cpu_surface_copy", "    D3D12_RANGE range={0,(SIZE_T)bytes};void *mapped=NULL;\n",
         "    cpu_surface_view_update(r);\n    D3D12_RANGE range={0,(SIZE_T)bytes};void *mapped=NULL;\n")}),
+    ("take-publishes-before-pack", {"region": lambda text: in_function(
+        text, "cpu_surface_prefetch_take", "    cpu_surface_prefetch_pack(e,r,r->gpu_generation);e->used++;cpu_surface_view_update(r);\n",
+        "    cpu_surface_view_update(r);\n    cpu_surface_prefetch_pack(e,r,r->gpu_generation);e->used++;\n")}),
 ]
 
 
@@ -175,12 +180,14 @@ def main():
     fixture = fixture_path.read_text(encoding="utf-8")
     prefetch_path = ROOT / "libs/video/tests/test_cpu_surface_prefetch.c"
     prefetch = prefetch_path.read_text(encoding="utf-8")
+    scenario_path = ROOT / "libs/video/tests/cpu_surface_fake_scenario.h"
+    scenario = scenario_path.read_text(encoding="utf-8")
     for marker in ("/* PREFETCH_MODEL */", "/* PRODUCTION_REGION */", "/* PRODUCTION_TAIL */",
                    "/* PREFETCH_HELPERS */"):
         assert fixture.count(marker) == 1, marker
     assert prefetch.count("/* PRODUCTION */") == 1
     model = prefetch[: prefetch.index("/* PRODUCTION */")]
-    helpers = prefetch[prefetch.index("/* ---- Scenario helpers ---- */"): prefetch.index("int main(int argc")]
+    helpers = scenario[scenario.index("/* ---- Scenario helpers ---- */"): scenario.rindex("#endif")]
     assert "static OffRT *surface(" in helpers and "static void boot(" in helpers
     for marker in (START, STOP):
         assert source.count(marker) == 1, marker
@@ -195,7 +202,7 @@ def main():
         "qualification": "Production bodies against the authored GPU model of the prefetch fixture, plus two real threads. Actual D3D12 coverage runs separately on Windows.",
         "source_sha256": {
             str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (source_path, backend_path, fixture_path, prefetch_path, Path(__file__))
+            for path in (source_path, backend_path, fixture_path, prefetch_path, scenario_path, Path(__file__))
         },
         "commands": [],
         "mutants_rejected": [],
@@ -215,7 +222,7 @@ def main():
     )
     assert compiler, "No C compiler found; pass --compiler"
     msvc = Path(compiler).name.lower() in ("cl", "cl.exe", "clang-cl", "clang-cl.exe")
-    video, include = ROOT / "libs/video", ROOT / "include"
+    video, include, tests = ROOT / "libs/video", ROOT / "include", ROOT / "libs/video/tests"
 
     def build(name, region_text, tail_text):
         folder = out / name
@@ -229,12 +236,12 @@ def main():
         exe = folder / ("check.exe" if os.name == "nt" else "check")
         sync = ROOT / "runtime/memory/guest_read_sync.c"
         if msvc:
-            cmd = [compiler, "/nologo", "/O2", "/UNDEBUG", "/std:c11", "/I" + str(video), "/I" + str(include),
+            cmd = [compiler, "/nologo", "/O2", "/UNDEBUG", "/std:c11", "/I" + str(video), "/I" + str(include), "/I" + str(tests),
                    str(c), str(sync), "/Fo" + str(folder) + os.sep, "/Fe" + str(exe)]
         else:
             cmd = [compiler, "-std=c11", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
                    "-Wno-unused-function", "-Wno-unused-parameter", "-I" + str(video), "-I" + str(include),
-                   str(c), str(sync), "-o", str(exe), "-pthread"]
+                   "-I" + str(tests), str(c), str(sync), "-o", str(exe), "-pthread"]
         r = subprocess.run(cmd, capture_output=True, text=True)
         (folder / "build.log").write_text(r.stdout + r.stderr, encoding="utf-8")
         report["commands"].append({"name": name, "command": cmd, "returncode": r.returncode, "kind": "build"})

@@ -236,7 +236,7 @@ def main():
     )
     assert compiler, "No C compiler found; pass --compiler"
     msvc = Path(compiler).name.lower() in ("cl", "cl.exe", "clang-cl", "clang-cl.exe")
-    video, include = ROOT / "libs/video", ROOT / "include"
+    video, include, tests = ROOT / "libs/video", ROOT / "include", ROOT / "libs/video/tests"
 
     def check(name, changed):
         """None when the composed program passes, else the reason it fails."""
@@ -254,12 +254,12 @@ def main():
         exe = folder / ("check.exe" if os.name == "nt" else "check")
         sync = ROOT / "runtime/memory/guest_read_sync.c"
         if msvc:
-            cmd = [compiler, "/nologo", "/O2", "/UNDEBUG", "/std:c11", "/I" + str(video), "/I" + str(include),
+            cmd = [compiler, "/nologo", "/O2", "/UNDEBUG", "/std:c11", "/I" + str(video), "/I" + str(include), "/I" + str(tests),
                    str(c), str(sync), "/Fo" + str(folder) + os.sep, "/Fe" + str(exe)]
         else:
             cmd = [compiler, "-std=c11", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
                    "-Wno-unused-function", "-Wno-unused-parameter", "-I" + str(video), "-I" + str(include),
-                   str(c), str(sync), "-o", str(exe), "-pthread"]
+                   "-I" + str(tests), str(c), str(sync), "-o", str(exe), "-pthread"]
         r = subprocess.run(cmd, capture_output=True, text=True)
         (folder / "build.log").write_text(r.stdout + r.stderr, encoding="utf-8")
         report["commands"].append({"name": name, "command": cmd, "returncode": r.returncode, "kind": "build"})
