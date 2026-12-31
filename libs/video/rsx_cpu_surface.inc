@@ -1196,7 +1196,8 @@ static void cpu_surface_capture(D3D12DrawRecord *draw) {
     cpu_surface_service_ready();
 }
 static void cpu_surface_bind(int index,const D3D12DrawRecord *draw,unsigned target) {
-    if(index<0)return;OffRT *r=&s_d3d.off_rt[index];
+    if(index<0)return;
+    OffRT *r=&s_d3d.off_rt[index];
     u32 address=draw->cpu_address[target],pitch=draw->cpu_pitch[target];
     if(address==0xffffffffu || !pitch)return;
     if(r->cpu_address && address!=r->cpu_address)cpu_surface_fail("surface memory identity changed at one offset",E_INVALIDARG);
