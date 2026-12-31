@@ -26,8 +26,84 @@ static void check(int ok, const char* what)
     g_fail++;
     printf("  FAIL: %s\n", what);
 }
-
 #define CHECK(cond)  check((cond), #cond)
+
+
+/* Owner enumeration for the compact registry. Ownership now lives in
+ * SPU_MAX_CONTEXTS inline owner pointers plus the private overflow list that
+ * backs every context beyond those slots; the old single linked list held all
+ * owners and no longer exists. */
+static int mfc_owner_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < SPU_MAX_CONTEXTS; i++)
+        if (ReadPointerAcquire(&s_mfc_owners[i]) != NULL) ++n;
+    for (spu_mfc_overflow* slot = s_mfc_overflow; slot; slot = slot->next) ++n;
+    return n;
+}
+
+static int mfc_owns(spu_context* ctx)
+{
+    for (int i = 0; i < SPU_MAX_CONTEXTS; i++)
+        if (ReadPointerAcquire(&s_mfc_owners[i]) == ctx) return 1;
+    for (spu_mfc_overflow* slot = s_mfc_overflow; slot; slot = slot->next)
+        if (slot->ctx == ctx) return 1;
+    return 0;
+}
+
+static int mfc_overflow_nodes(void)
+{
+    int n = 0;
+    for (spu_mfc_overflow* slot = s_mfc_overflow; slot; slot = slot->next) ++n;
+    return n;
+}
+
+/* The inline slots and the overflow list must partition ownership exactly: an
+ * owner holds one inline slot, a context past the last slot gets its own
+ * private engine, and nothing is ever shared or lost between the two. */
+#define OVF_EXTRA 4
+static void check_overflow_partition(void)
+{
+    int total = SPU_MAX_CONTEXTS + OVF_EXTRA;
+    spu_context** ctx = calloc((size_t)total, sizeof(*ctx));
+    mfc_engine** eng = calloc((size_t)total, sizeof(*eng));
+    CHECK(ctx != NULL && eng != NULL);
+    for (int i = 0; i < total; i++) {
+        ctx[i] = (spu_context*)calloc(1, sizeof(spu_context));
+        CHECK(ctx[i] != NULL);
+        eng[i] = mfc_for(ctx[i]);
+        CHECK(eng[i] != NULL);
+    }
+    /* The first SPU_MAX_CONTEXTS claims fill the inline slots, so the list is
+     * still empty and every engine points inside the inline array. */
+    CHECK(mfc_owner_count() == total);
+    CHECK(mfc_overflow_nodes() == OVF_EXTRA);
+    int inline_slots = 0;
+    for (int i = 0; i < total; i++) {
+        int distinct = 1;
+        for (int j = 0; j < i; j++) if (eng[j] == eng[i]) distinct = 0;
+        CHECK(distinct);                       /* no engine handed to two owners */
+        CHECK(mfc_owns(ctx[i]));
+        int inline_i = 0;
+        for (int s = 0; s < SPU_MAX_CONTEXTS; s++)
+            if (eng[i] == &s_mfc_engines[s].mfc) inline_i = 1;
+        inline_slots += inline_i;
+    }
+    CHECK(inline_slots == SPU_MAX_CONTEXTS);   /* the rest are private engines  */
+    /* Writing through one overflow engine must not reach an inline neighbour. */
+    eng[0]->tag_completed = 0;
+    for (int i = 1; i < total; i++)
+        if (eng[i]->tag_completed == 0) CHECK(eng[i] == eng[0]);
+    /* Dropping the private owners leaves every inline slot in place. */
+    for (int i = SPU_MAX_CONTEXTS; i < total; i++) spu_mfc_release(ctx[i]);
+    CHECK(mfc_overflow_nodes() == 0);
+    CHECK(mfc_owner_count() == SPU_MAX_CONTEXTS);
+    for (int i = 0; i < SPU_MAX_CONTEXTS; i++) CHECK(mfc_owns(ctx[i]));
+    for (int i = 0; i < total; i++) { spu_mfc_release(ctx[i]); free(ctx[i]); }
+    CHECK(mfc_owner_count() == 0);
+    free(ctx);
+    free(eng);
+}
 
 /* ---------------------------------------------------------------------------
  * More than eight contexts claiming concurrently, across repeated lifetimes
@@ -218,9 +294,11 @@ int main(void)
     free(idle);
     for (int r = 0; r < ROUNDS; r++)
         for (int w = 0; w < NCTX; w++) free(g_ctx[r][w]);
+    check_overflow_partition();
 
     /* Thread-exit cleanup forgets all abandoned owners in a stack range,
-     * including adjacent list nodes, and preserves owners outside that range. */
+     * inline slots and overflow nodes alike, and preserves owners outside that
+     * range. */
     spu_context* range = calloc(3, sizeof(*range));
     spu_context* outside = calloc(1, sizeof(*outside));
     CHECK(range != NULL && outside != NULL);
@@ -230,14 +308,14 @@ int main(void)
     spu_mfc_forget_range((uintptr_t)range, (uintptr_t)(range + 3));
     CHECK(mfc_for(outside) == outside_engine);
     CHECK(outside_engine->tag_completed == 0x12345678);
-    CHECK(s_mfc_slots && s_mfc_slots->ctx == outside && !s_mfc_slots->next);
+    CHECK(mfc_owns(outside) && mfc_owner_count() == 1);
     free(range);
     spu_mfc_release(outside);
     free(outside);
 
     for (unsigned i = 0; i < 12; ++i) {
         CHECK(spu_run_lifted_job_img(transient_job, NULL, 0, 0) == 0);
-        CHECK(s_mfc_slots == NULL); /* stack context actually relinquished its node */
+        CHECK(mfc_owner_count() == 0); /* stack context relinquished its engine */
     }
     printf("SPU MFC engine slots: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

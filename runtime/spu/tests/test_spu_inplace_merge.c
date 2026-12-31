@@ -457,6 +457,48 @@ int main(int argc, char** argv)
     check(keeps_records(q, LSA), "resident code span context keeps its records"); job_free(q);
     q = plain_new(0);
     check(keeps_records(q, LSA), "image zero context keeps its records"); job_free(q);
+
+    /* 23. Active-mask ring wrap, newest-first precedence and EA invalidation. */
+    spu_context* w = job_new(211);
+    spu_ipm_state* ws = spu_ipm_for(w);
+    /* Teach (EA + SIZE, SIZE) first so slot 0 has a snapshot baseline after wrap. */
+    fill(guest(EA + SIZE), SIZE, 0x60);
+    get(w, LSA + SIZE, EA + SIZE, SIZE);
+    put(w, LSA + SIZE, EA + SIZE, SIZE);
+    spu_ipm_release(ws);
+    ws->next = 63u;
+    fill(guest(EA), 2 * SIZE, 0x61);
+    get(w, LSA, EA, SIZE);                             /* slot 63 */
+    get(w, LSA + SIZE, EA + SIZE, SIZE);               /* slot 0 (wrap) */
+    check(ws->active_mask == ((1ULL << 63) | 1ULL), "active_mask tracks wrapped slots 63 and 0");
+    fill(guest(EA), 64, 0xAA);
+    fill(guest(EA + SIZE), 64, 0xBB);
+    put(w, LSA, EA, SIZE);
+    put(w, LSA + SIZE, EA + SIZE, SIZE);
+    check(all(guest(EA), 64, 0xAA), "ring wrap: slot 63 merges");
+    check(all(guest(EA + SIZE), 64, 0xBB), "ring wrap: slot 0 merges");
+    spu_ipm_invalidate_ea(w, EA + 64, 64);
+    check((ws->active_mask & (1ULL << 63)) == 0 && (ws->active_mask & 1ULL) != 0,
+          "invalidate_ea clears matching slot bit only");
+    fill(guest(EA), 64, 0xCC);
+    put(w, LSA, EA, SIZE);
+    check(all(guest(EA), 64, 0x61), "invalidate_ea disables merge on cleared slot");
+    /* Synthetic newest-first check: two active slots covering the same range
+     * with slot 0 older and slot 1 newer (next = 2). put_snap_mode must select
+     * the newer slot (slot 1), not slot 0. */
+    spu_ipm_release(ws);
+    check(ws->active_mask == 0, "release zeroes active_mask");
+    uint8_t* snap0 = (uint8_t*)calloc(1, 0x1000 + 0x200);
+    uint8_t* snap1 = (uint8_t*)calloc(1, 0x1000 + 0x200);
+    ws->records[0].ea = EA; ws->records[0].lsa = LSA; ws->records[0].size = SIZE;
+    ws->records[0].cap = 0x1000; ws->records[0].snap = snap0; ws->records[0].has = 2;
+    ws->records[1].ea = EA; ws->records[1].lsa = LSA; ws->records[1].size = SIZE;
+    ws->records[1].cap = 0x1000; ws->records[1].snap = snap1; ws->records[1].has = 2;
+    ws->next = 2u;
+    ws->active_mask = 3ULL;
+    uint8_t* picked = spu_ipm_put_snap_mode(w, LSA, EA, 64, 1);
+    check(picked == snap1, "newest-first active_mask picks slot 1 over slot 0");
+    job_free(w);
     job_free(x); job_free(c);
     check(g_spu_ipm_stat[0] >= 4 && g_spu_ipm_stat[1] > 0 && g_spu_ipm_stat[2] >= 1, "counters");
     printf(failures ? "FAILED %d\n" : "PASS\n", failures);
