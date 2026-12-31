@@ -22,16 +22,41 @@
  * Exit code: 0 if all passed, 1 if any failed. Final line prints summary.
  */
 
-/* The unit under test, compiled straight in: it is one small file whose only
- * dependency on the rest of the runtime is spu_ch_wake, stubbed below. */
+/* The units under test, compiled straight in: spu_coherency.c plus cellSync.c.
+ * Only spu_ch_wake is stubbed below. */
 #include "../spu_coherency.c"
 
 /* The real PPU store and store-conditional path the hook lives in. */
 #include "../../ppu/ppu_memory.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <time.h>
+#endif
+
+#ifdef SPU_COH_TEST_HOOK_PAUSE
+static atomic_uint g_sync_pauses;
+static inline void test_sync_pause_hook(void)
+{
+    atomic_fetch_add_explicit(&g_sync_pauses, 1u, memory_order_relaxed);
+#if defined(_WIN32)
+    YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+#define SYNC_PAUSE() test_sync_pause_hook()
+#endif
+
+#include "../../../libs/sync/cellSync.c"
 /* ---------------------------------------------------------------------------
  * The runtime pieces a real build supplies, stubbed.
  * -----------------------------------------------------------------------*/
@@ -420,6 +445,387 @@ static void test_many_contexts(void)
 }
 
 /* ===========================================================================
+ * Directory fast path, clear_resv, lazy clear, notify_except, and overflow
+ * ===========================================================================*/
+static void test_directory_and_clear(void)
+{
+    TEST("g_lockline is 64-byte aligned");
+    CHECK((((uintptr_t)&g_lockline) & 63u) == 0u);
+
+    TEST("0 active reservations fast exit wakes nothing");
+    CHECK(s_coh_active_mask == 0u);
+    CHECK(s_coh_overflow == NULL);
+    g_wakes = 0;
+    unsigned long raised_before = g_spu_lr_raise;
+    spu_lockline_lock();
+    spu_coh_notify_write(LINE_A);
+    spu_coh_notify_write_except(LINE_A, &g_spu_a);
+    spu_lockline_unlock();
+    CHECK(g_wakes == 0);
+    CHECK(g_spu_lr_raise == raised_before);
+
+    TEST("spu_coh_clear_resv clears active bit so notify does not touch ctx");
+    spu_reset(&g_spu_a, 0);
+    spu_getllar(&g_spu_a, LINE_A);
+    CHECK(s_coh_active_mask != 0u);
+    spu_lockline_lock();
+    spu_coh_clear_resv(&g_spu_a);
+    CHECK(s_coh_active_mask == 0u);
+    /* Leave resv_valid=1 intentionally to verify notify skips the cleared slot. */
+    g_wakes = 0;
+    spu_coh_notify_write(LINE_A);
+    spu_lockline_unlock();
+    CHECK(g_wakes == 0);
+    CHECK(g_spu_a.resv_valid == 1);
+    CHECK_EQ_U32(g_spu_a.event_status, 0);
+
+    TEST("lazy clear drops active bit when resv_valid is cleared without clear_resv");
+    spu_getllar(&g_spu_a, LINE_A);
+    CHECK(s_coh_active_mask != 0u);
+    g_spu_a.resv_valid = 0;
+    g_wakes = 0;
+    spu_lockline_lock();
+    spu_coh_notify_write(LINE_A);
+    CHECK(s_coh_active_mask == 0u);
+    g_spu_a.resv_valid = 1;
+    spu_coh_notify_write(LINE_A);
+    spu_lockline_unlock();
+    CHECK(g_wakes == 0);
+    CHECK(g_spu_a.resv_valid == 1);
+    CHECK_EQ_U32(g_spu_a.event_status, 0);
+
+    TEST("lazy clear also works inside notify_write_except");
+    spu_getllar(&g_spu_a, LINE_A);
+    g_spu_a.resv_valid = 0;
+    g_wakes = 0;
+    spu_lockline_lock();
+    spu_coh_notify_write_except(LINE_A, &g_spu_b);
+    CHECK(s_coh_active_mask == 0u);
+    spu_lockline_unlock();
+    CHECK(g_wakes == 0);
+
+    TEST("spu_coh_unregister clears the active mask bit");
+    spu_getllar(&g_spu_a, LINE_A);
+    CHECK(s_coh_active_mask != 0u);
+    spu_coh_unregister(&g_spu_a);
+    CHECK(s_coh_active_mask == 0u);
+}
+
+static void test_notify_except_and_32_slots(void)
+{
+    enum { N = SPU_COH_MAX_CTX };
+    spu_context* c[N];
+    for (unsigned i = 0; i < N; ++i) {
+        c[i] = (spu_context*)calloc(1, sizeof(*c[i]));
+        CHECK(c[i] != NULL);
+        spu_reset(c[i], i);
+    }
+
+    TEST("notify_write_except preserves self active bit and wakes peer");
+    spu_getllar(c[0], LINE_A);
+    spu_getllar(c[1], LINE_A);
+    spu_getllar(c[2], LINE_B);
+    g_wakes = 0;
+    unsigned long raised_before = g_spu_lr_raise;
+    spu_lockline_lock();
+    spu_coh_notify_write_except(LINE_A, c[0]);
+    spu_lockline_unlock();
+    CHECK(g_wakes == 1);
+    CHECK(g_spu_lr_raise == raised_before + 1);
+    CHECK(c[1]->resv_valid == 0);
+    CHECK_EQ_U32(c[1]->event_status & SPU_EVENT_LR, SPU_EVENT_LR);
+    CHECK(c[0]->resv_valid == 1);
+    CHECK_EQ_U32(c[0]->event_status, 0);
+    CHECK(c[2]->resv_valid == 1);
+    CHECK_EQ_U32(c[2]->event_status, 0);
+    /* Follow-up write by another writer must still wake self. */
+    spu_lockline_lock();
+    spu_coh_notify_write(LINE_A);
+    spu_lockline_unlock();
+    CHECK(g_wakes == 2);
+    CHECK(c[0]->resv_valid == 0);
+    CHECK_EQ_U32(c[0]->event_status & SPU_EVENT_LR, SPU_EVENT_LR);
+    CHECK(c[2]->resv_valid == 1);
+    spu_coh_unregister(c[2]);
+    spu_coh_unregister(c[1]);
+    spu_coh_unregister(c[0]);
+    CHECK(s_coh_active_mask == 0u);
+
+    TEST("32 contexts on distinct lines: notify wakes only the matching slot");
+    for (unsigned i = 0; i < N; ++i) {
+        c[i]->event_status = 0;
+        spu_getllar(c[i], 0x00050000u + i * 128u);
+    }
+    CHECK(s_coh_active_mask == 0xFFFFFFFFu);
+    CHECK(s_coh_overflow == NULL);
+    g_wakes = 0;
+    raised_before = g_spu_lr_raise;
+    spu_lockline_lock();
+    spu_coh_notify_write(0x00050000u + 17u * 128u + 44u);
+    spu_lockline_unlock();
+    CHECK(g_wakes == 1);
+    CHECK(g_spu_lr_raise == raised_before + 1);
+    for (unsigned i = 0; i < N; ++i) {
+        if (i == 17u) {
+            CHECK(c[i]->resv_valid == 0);
+            CHECK_EQ_U32(c[i]->event_status & SPU_EVENT_LR, SPU_EVENT_LR);
+        } else {
+            CHECK(c[i]->resv_valid == 1);
+            CHECK_EQ_U32(c[i]->event_status, 0);
+        }
+    }
+
+    TEST("32 contexts on shared lines: notify wakes only matching group");
+    for (unsigned i = 0; i < N; ++i) {
+        c[i]->event_status = 0;
+        spu_getllar(c[i], (i & 1u) ? LINE_B : LINE_A);
+    }
+    g_wakes = 0;
+    spu_lockline_lock();
+    spu_coh_notify_write(LINE_A + 64u);
+    spu_lockline_unlock();
+    CHECK(g_wakes == N / 2);
+    for (unsigned i = 0; i < N; ++i) {
+        if ((i & 1u) == 0u) {
+            CHECK(c[i]->resv_valid == 0);
+            CHECK_EQ_U32(c[i]->event_status & SPU_EVENT_LR, SPU_EVENT_LR);
+        } else {
+            CHECK(c[i]->resv_valid == 1);
+            CHECK_EQ_U32(c[i]->event_status, 0);
+        }
+    }
+
+    for (unsigned i = 0; i < N; ++i) {
+        spu_coh_unregister(c[i]);
+        free(c[i]);
+    }
+    CHECK(s_coh_active_mask == 0u);
+}
+
+static void test_overflow_40_contexts(void)
+{
+    enum { N = 40 };
+    spu_context* c = (spu_context*)calloc(N, sizeof(*c));
+    CHECK(c != NULL);
+    for (unsigned i = 0; i < N; ++i) {
+        spu_reset(&c[i], i);
+        spu_getllar(&c[i], LINE_A);
+    }
+    CHECK(s_coh_overflow != NULL);
+
+    TEST("notify_write_except with 40 contexts leaves overflow self intact");
+    g_wakes = 0;
+    spu_lockline_lock();
+    spu_coh_notify_write_except(LINE_A, &c[35]);
+    spu_lockline_unlock();
+    CHECK(g_wakes == N - 1);
+    CHECK(c[35].resv_valid == 1);
+    CHECK_EQ_U32(c[35].event_status, 0);
+    for (unsigned i = 0; i < N; ++i) {
+        if (i != 35u) {
+            CHECK(c[i].resv_valid == 0);
+            CHECK_EQ_U32(c[i].event_status & SPU_EVENT_LR, SPU_EVENT_LR);
+        }
+    }
+    g_wakes = 0;
+    spu_lockline_lock();
+    spu_coh_notify_write(LINE_A);
+    spu_lockline_unlock();
+    CHECK(g_wakes == 1);
+    CHECK(c[35].resv_valid == 0);
+
+    TEST("notify_write wakes all 40 contexts including overflow list");
+    for (unsigned i = 0; i < N; ++i) {
+        c[i].event_status = 0;
+        spu_getllar(&c[i], LINE_B);
+    }
+    g_wakes = 0;
+    spu_lockline_lock();
+    spu_coh_notify_write(LINE_B + 12u);
+    spu_lockline_unlock();
+    CHECK(g_wakes == N);
+    for (unsigned i = 0; i < N; ++i) {
+        CHECK(c[i].resv_valid == 0);
+        CHECK_EQ_U32(c[i].event_status & SPU_EVENT_LR, SPU_EVENT_LR);
+    }
+
+    TEST("unregister removes overflow contexts selectively");
+    for (unsigned i = 0; i < N; ++i) {
+        c[i].event_status = 0;
+        spu_getllar(&c[i], LINE_C);
+    }
+    for (unsigned i = 32; i < 36; ++i)
+        spu_coh_unregister(&c[i]);
+    g_wakes = 0;
+    spu_lockline_lock();
+    spu_coh_notify_write(LINE_C);
+    spu_lockline_unlock();
+    CHECK(g_wakes == N - 4);
+    for (unsigned i = 32; i < 36; ++i)
+        CHECK_EQ_U32(c[i].event_status, 0);
+    for (unsigned i = 36; i < N; ++i)
+        CHECK_EQ_U32(c[i].event_status & SPU_EVENT_LR, SPU_EVENT_LR);
+
+    TEST("forget_range clears both inline slots and overflow list");
+    for (unsigned i = 0; i < N; ++i) {
+        c[i].event_status = 0;
+        spu_getllar(&c[i], LINE_A);
+    }
+    spu_coh_forget_range((uintptr_t)c, (uintptr_t)(c + N));
+    CHECK(s_coh_active_mask == 0u);
+    CHECK(s_coh_overflow == NULL);
+    free(c);
+    g_wakes = 0;
+    spu_lockline_lock();
+    spu_coh_notify_write(LINE_A);
+    spu_lockline_unlock();
+    CHECK(g_wakes == 0);
+}
+
+/* ===========================================================================
+ * Multi-threaded lockline and cellSyncMutex contention tests
+ * ===========================================================================*/
+#define CONTEND_THREADS 4
+#define CONTEND_ITERS   5000
+#define SYNC_MUTEX_EA   0x00080000u
+
+static int g_lockline_counter;
+static int g_sync_mutex_counter;
+
+#ifdef _WIN32
+static DWORD WINAPI lockline_worker(LPVOID arg)
+#else
+static void* lockline_worker(void* arg)
+#endif
+{
+    (void)arg;
+    for (int i = 0; i < CONTEND_ITERS; ++i) {
+        spu_lockline_lock();
+        g_lockline_counter++;
+        spu_lockline_unlock();
+    }
+    return 0;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI sync_mutex_worker(LPVOID arg)
+#else
+static void* sync_mutex_worker(void* arg)
+#endif
+{
+    (void)arg;
+    CellSyncMutex* m = (CellSyncMutex*)(uintptr_t)SYNC_MUTEX_EA;
+    for (int i = 0; i < CONTEND_ITERS; ++i) {
+        if (cellSyncMutexLock(m) == CELL_OK) {
+            g_sync_mutex_counter++;
+            cellSyncMutexUnlock(m);
+        }
+    }
+    return 0;
+}
+
+#ifdef SPU_COH_TEST_HOOK_PAUSE
+static atomic_int g_pause_worker_done;
+
+#ifdef _WIN32
+static DWORD WINAPI pause_hook_worker(LPVOID arg)
+#else
+static void* pause_hook_worker(void* arg)
+#endif
+{
+    (void)arg;
+    CellSyncMutex* m = (CellSyncMutex*)(uintptr_t)SYNC_MUTEX_EA;
+    if (cellSyncMutexLock(m) == CELL_OK)
+        cellSyncMutexUnlock(m);
+    atomic_store(&g_pause_worker_done, 1);
+    return 0;
+}
+#endif
+
+static void test_sleep_1ms(void)
+{
+#ifdef _WIN32
+    Sleep(1);
+#else
+    struct timespec ts = { 0, 1000000 };
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static void test_contention(void)
+{
+    TEST("spu_lockline_lock/unlock 4 threads x 5000 = 20000");
+    g_lockline_counter = 0;
+#ifdef _WIN32
+    HANDLE th[CONTEND_THREADS];
+    for (int i = 0; i < CONTEND_THREADS; ++i) {
+        th[i] = CreateThread(NULL, 0, lockline_worker, NULL, 0, NULL);
+        CHECK(th[i] != NULL);
+    }
+    WaitForMultipleObjects(CONTEND_THREADS, th, TRUE, INFINITE);
+    for (int i = 0; i < CONTEND_THREADS; ++i) CloseHandle(th[i]);
+#else
+    pthread_t th[CONTEND_THREADS];
+    for (int i = 0; i < CONTEND_THREADS; ++i)
+        CHECK(pthread_create(&th[i], NULL, lockline_worker, NULL) == 0);
+    for (int i = 0; i < CONTEND_THREADS; ++i)
+        CHECK(pthread_join(th[i], NULL) == 0);
+#endif
+    CHECK(g_lockline_counter == CONTEND_THREADS * CONTEND_ITERS);
+
+    TEST("cellSyncMutexLock/Unlock 4 threads x 5000 = 20000");
+    CellSyncMutex* m = (CellSyncMutex*)(uintptr_t)SYNC_MUTEX_EA;
+    CHECK(cellSyncMutexInitialize(m) == CELL_OK);
+    g_sync_mutex_counter = 0;
+#ifdef _WIN32
+    for (int i = 0; i < CONTEND_THREADS; ++i) {
+        th[i] = CreateThread(NULL, 0, sync_mutex_worker, NULL, 0, NULL);
+        CHECK(th[i] != NULL);
+    }
+    WaitForMultipleObjects(CONTEND_THREADS, th, TRUE, INFINITE);
+    for (int i = 0; i < CONTEND_THREADS; ++i) CloseHandle(th[i]);
+#else
+    for (int i = 0; i < CONTEND_THREADS; ++i)
+        CHECK(pthread_create(&th[i], NULL, sync_mutex_worker, NULL) == 0);
+    for (int i = 0; i < CONTEND_THREADS; ++i)
+        CHECK(pthread_join(th[i], NULL) == 0);
+#endif
+    CHECK(g_sync_mutex_counter == CONTEND_THREADS * CONTEND_ITERS);
+
+#ifdef SPU_COH_TEST_HOOK_PAUSE
+    TEST("contended cellSyncMutexLock executes SYNC_PAUSE");
+    CHECK(cellSyncMutexInitialize(m) == CELL_OK);
+    atomic_store(&g_sync_pauses, 0u);
+    atomic_store(&g_pause_worker_done, 0);
+    CHECK(cellSyncMutexLock(m) == CELL_OK);
+#ifdef _WIN32
+    HANDLE pth = CreateThread(NULL, 0, pause_hook_worker, NULL, 0, NULL);
+    CHECK(pth != NULL);
+#else
+    pthread_t pth;
+    CHECK(pthread_create(&pth, NULL, pause_hook_worker, NULL) == 0);
+#endif
+    for (int ms = 0; ms < 200; ++ms) {
+        if (atomic_load(&g_sync_pauses) > 0u) break;
+        test_sleep_1ms();
+    }
+    unsigned int observed_pauses = atomic_load(&g_sync_pauses);
+    CHECK(cellSyncMutexUnlock(m) == CELL_OK);
+#ifdef _WIN32
+    WaitForSingleObject(pth, INFINITE);
+    CloseHandle(pth);
+#else
+    CHECK(pthread_join(pth, NULL) == 0);
+#endif
+    CHECK(atomic_load(&g_pause_worker_done) == 1);
+    CHECK(observed_pauses > 0u);
+    (void)test_sync_pause_hook;
+#else
+    (void)test_sleep_1ms;
+#endif
+}
+
+/* ===========================================================================
  * main: run all and report
  * ===========================================================================*/
 int main(void)
@@ -433,6 +839,10 @@ int main(void)
     spu_coh_unregister(&g_spu_a);
     spu_coh_unregister(&g_spu_b);
     test_many_contexts();
+    test_directory_and_clear();
+    test_notify_except_and_32_slots();
+    test_overflow_40_contexts();
+    test_contention();
 
     printf("\nSPU lock-line coherence tests: %d passed, %d failed\n",
            g_pass, g_fail);

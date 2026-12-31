@@ -27,6 +27,7 @@ void spu_lockguard_check(spu_context*,uint32_t,const uint8_t*,uint32_t,const cha
 /* Reserve more address space than the authored committed range, like the VM. */
 int mfc_ea_range_committed(uint32_t ea,uint32_t n){return ea<=4096&&n<=4096-ea;}
 void yz_lockstep_tick(spu_context*){}
+void spu_coh_clear_resv(spu_context*){assert(fixture_lock_held);}
 void spu_coh_reserve(spu_context*,uint32_t){assert(fixture_lock_held);}
 static uint64_t now(void*){
     assert(!fixture_lock_held); /* Clock and delivery must both be outside locks. */
