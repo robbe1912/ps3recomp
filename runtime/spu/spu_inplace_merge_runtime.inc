@@ -80,20 +80,18 @@ static uint32_t spu_ipm_slot(uint64_t key)
     return (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 52) & (SPU_IPM_KEYS - 1u);
 }
 
+/* Every GET of every SPU asks here, so it takes no lock: a pair is only added,
+ * never changed or removed, and its key is stored last. */
 int spu_ipm_learned(uint64_t key, int image_id, int any_image)
 {
-    int found = 0;
-    AcquireSRWLockShared(&s_ipm_keys_lock);
     for (uint32_t n = 0, i = spu_ipm_slot(key); n < SPU_IPM_KEYS;
          ++n, i = (i + 1u) & (SPU_IPM_KEYS - 1u)) {
-        if (!s_ipm_keys[i].key) break;
-        if (s_ipm_keys[i].key == key && (any_image || s_ipm_keys[i].image_id == image_id)) {
-            found = 1;
-            break;
-        }
+        const uint64_t held = __atomic_load_n(&s_ipm_keys[i].key, __ATOMIC_ACQUIRE);
+        if (!held) return 0;
+        if (held == key && (any_image || __atomic_load_n(&s_ipm_keys[i].image_id, __ATOMIC_RELAXED) == image_id))
+            return 1;
     }
-    ReleaseSRWLockShared(&s_ipm_keys_lock);
-    return found;
+    return 0;
 }
 
 void spu_ipm_learn(uint64_t key, int image_id)
@@ -104,8 +102,8 @@ void spu_ipm_learn(uint64_t key, int image_id)
          ++n, i = (i + 1u) & (SPU_IPM_KEYS - 1u)) {
         if (s_ipm_keys[i].key == key && s_ipm_keys[i].image_id == image_id) break;
         if (s_ipm_keys[i].key) continue;
-        s_ipm_keys[i].key = key;
-        s_ipm_keys[i].image_id = image_id;
+        __atomic_store_n(&s_ipm_keys[i].image_id, image_id, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_ipm_keys[i].key, key, __ATOMIC_RELEASE);
         long long count = __atomic_add_fetch(&g_spu_ipm_stat[3], 1, __ATOMIC_RELAXED);
         if (count <= 16 || (count & 255) == 0)
             fprintf(stderr, "[ipm] learned in-place range #%lld image=%d ea=0x%08X size=%u\n",

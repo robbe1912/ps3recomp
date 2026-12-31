@@ -147,6 +147,20 @@ static inline void spu_ipm_invalidate_ea(spu_context* spu, uint32_t ea, uint32_t
     }
 }
 
+/* The code of a job outside of the filter runs. No PUT of its own can merge or
+ * teach, and a job does not hand its local store to the next one: the GETs of
+ * such a job need no record. The kernel and the policy module fetch input for
+ * every job, and their code is in no span, so their GETs keep one. */
+static inline int spu_ipm_foreign_job(const spu_context* spu)
+{
+    const uint32_t pc = spu->pc & SPU_LS_MASK;
+    for (unsigned r = 0; r < 4; ++r)
+        if (spu->resident_code[r].image_id && pc >= spu->resident_code[r].lsa &&
+            pc - spu->resident_code[r].lsa < spu->resident_code[r].size)
+            return !spu_ipm_image_allowed(spu->resident_code[r].image_id);
+    return 0;
+}
+
 /* Capture every issuing image, including a kernel GET before a job PUT.
  * Keep bytes only for ranges learned by at least one permitted image. */
 static inline void spu_ipm_note_get(spu_context* spu, uint32_t lsa, uint32_t ea,
@@ -154,6 +168,7 @@ static inline void spu_ipm_note_get(spu_context* spu, uint32_t lsa, uint32_t ea,
 {
     if (!spu_ipm_context_eligible(spu)) return;
     spu_ipm_invalidate(spu, lsa, size);
+    if (spu_ipm_foreign_job(spu)) return;
     if (!spu_ipm_on() || spu->ls != spu->ls_store || size < 16 || size > 0x10000u ||
         __atomic_load_n(&spu->ipm_ls_exposed, __ATOMIC_ACQUIRE)) return;
     spu_ipm_state* state = spu_ipm_for(spu);
