@@ -97,17 +97,29 @@ enum { CPU_SURFACE_VIEW_CHANGING, CPU_SURFACE_VIEW_CLEAR, CPU_SURFACE_VIEW_PENDI
 static _Atomic u64 s_cpu_surface_views;
 static int s_cpu_surface_fast;      /* RSX_CPU_SURFACE_FAST=0 keeps every read queued */
 static _Atomic u64 s_cpu_surface_fast_served;
+/* Clang names the C11 atomics __c11_atomic_*; GCC has the __atomic_* builtins only. */
+#if defined(__clang__)
+#define CPU_SURFACE_ATOMIC_LOAD(p,order) __c11_atomic_load(p,order)
+#define CPU_SURFACE_ATOMIC_STORE(p,value,order) __c11_atomic_store(p,value,order)
+#define CPU_SURFACE_ATOMIC_EXCHANGE(p,value,order) __c11_atomic_exchange(p,value,order)
+#define CPU_SURFACE_ATOMIC_FETCH_ADD(p,value,order) __c11_atomic_fetch_add(p,value,order)
+#else
+#define CPU_SURFACE_ATOMIC_LOAD(p,order) __atomic_load_n(p,order)
+#define CPU_SURFACE_ATOMIC_STORE(p,value,order) __atomic_store_n(p,value,order)
+#define CPU_SURFACE_ATOMIC_EXCHANGE(p,value,order) __atomic_exchange_n(p,value,order)
+#define CPU_SURFACE_ATOMIC_FETCH_ADD(p,value,order) __atomic_fetch_add(p,value,order)
+#endif
 static u64 cpu_surface_view_load(const _Atomic u64 *value) {
-    return __c11_atomic_load(value,__ATOMIC_ACQUIRE);
+    return CPU_SURFACE_ATOMIC_LOAD(value,__ATOMIC_ACQUIRE);
 }
 static void cpu_surface_view_store(_Atomic u64 *value,u64 next) {
-    __c11_atomic_store(value,next,__ATOMIC_RELEASE);
+    CPU_SURFACE_ATOMIC_STORE(value,next,__ATOMIC_RELEASE);
 }
 static u64 cpu_surface_view_exchange(_Atomic u64 *value,u64 next) {
-    return __c11_atomic_exchange(value,next,__ATOMIC_ACQ_REL);
+    return CPU_SURFACE_ATOMIC_EXCHANGE(value,next,__ATOMIC_ACQ_REL);
 }
 static u64 cpu_surface_view_increase(_Atomic u64 *value) {
-    return __c11_atomic_fetch_add(value,1,__ATOMIC_RELAXED)+1;
+    return CPU_SURFACE_ATOMIC_FETCH_ADD(value,1,__ATOMIC_RELAXED)+1;
 }
 /* One client read of guest bytes [address, address+bytes) against view v. */
 static int cpu_surface_view_probe(const CpuSurfaceView *v,u32 address,u32 bytes) {
