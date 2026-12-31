@@ -16,6 +16,7 @@ SPU = ROOT / 'runtime/spu'
 PLATFORM = ROOT / 'runtime/platform'
 FIXTURE = ROOT / 'runtime/spu/tests/test_spu_wrch_registers.c'
 HEADS = ('static int channel_is_mfc(uint32_t ch)',
+         'static inline int spu_mfc_fast_write(spu_context* ctx, uint32_t channel, uint32_t v)',
          'static void spu_wrch_channel(spu_context* ctx, uint32_t channel, u128 value)')
 BLOCK_START = '    /* The MFC parameter channels only latch a value in the context (see\n'
 BLOCK_END = '    default: break;\n    }\n'
@@ -144,12 +145,13 @@ def main():
     if not cc:
         raise SystemExit('FAIL: no C compiler')
     channels, dma = read(SPU / 'spu_channels.c'), read(SPU / 'spu_dma.h')
-    head, wrch = (function(channels, h) for h in HEADS)
+    head, fast, wrch = (function(channels, h) for h in HEADS)
+    production = head + '\n\n' + fast + '\n\n' + wrch
     source_checks(wrch, dma)
     print('PASS source: six latches equal mfc_channel_write, after the history, before the engine')
     ok = True
     with tempfile.TemporaryDirectory() as tmp:
-        state, text = build_run(Path(tmp), 'current', head + '\n\n' + wrch, cc)
+        state, text = build_run(Path(tmp), 'current', production, cc)
         ok = state == 'pass'
         print(state.upper() + ' current: ' + text[:700])
         for name, mutate in MUTANTS:
@@ -159,7 +161,8 @@ def main():
                 ok = False
                 continue
             # A mutant is rejected when the fixture fails, not when it does not compile.
-            state, text = build_run(Path(tmp), name, head + '\n\n' + changed, cc)
+            state, text = build_run(Path(tmp), name,
+                                    head + '\n\n' + fast + '\n\n' + changed, cc)
             caught = state == 'fail'
             print(f"{'mutant' if caught else 'FAIL mutant'} {name} "
                   f"{'caught' if caught else state}: {text[:300]}")

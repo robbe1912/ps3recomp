@@ -833,6 +833,17 @@ static int channel_is_mfc(uint32_t ch)
     }
 }
 
+/* SPU_DMA_FAST=1: a plain PUT or GET runs on mfc_submit_fast. The call sits
+ * after the register latch of spu_wrch_channel, so the registers take the
+ * same store on both paths. Only the command write reads the switch.
+ * Returns 1 when the command is complete. Returns 0 when spu_wrch_channel
+ * must run its default path. */
+static inline int spu_mfc_fast_write(spu_context* ctx, uint32_t channel, uint32_t v)
+{
+    return channel == MFC_Cmd && mfc_fast_on()
+        && mfc_submit_fast(mfc_for(ctx), ctx, v);
+}
+
 /* ===========================================================================
  * Channel write
  * ===========================================================================*/
@@ -863,6 +874,9 @@ static void spu_wrch_channel(spu_context* ctx, uint32_t channel, u128 value)
     case MFC_WrTagMask: ctx->mfc_tag_mask = v;   return;
     default: break;
     }
+
+    if (spu_mfc_fast_write(ctx, channel, v))
+        return;
 
     if (channel_is_mfc(channel)) {
         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
