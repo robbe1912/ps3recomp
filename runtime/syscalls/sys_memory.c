@@ -89,17 +89,26 @@ static int64_t memory_allocate(uint32_t size, uint32_t flags,
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
 
-    uint32_t address = VM_ALIGN_UP(g_sys_mem_bump_ptr ? g_sys_mem_bump_ptr : SYS_MEM_ALLOC_BASE, alignment);
     extern int sysmem_alias_va_conflicts(uint32_t, uint32_t);
-    while (address <= SYS_MEM_ALLOC_END - size &&
+    /* The addresses of a freed block of the same kind come first. A title that
+     * takes and frees the same blocks for each level would reach the end of the
+     * window otherwise, with most of its memory free. */
+    int slot = -1, again = 0;
+    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
+        const sys_mem_alloc_info* freed = &g_sys_mem_allocs[i];
+        if (freed->active) continue;
+        if (freed->addr && freed->size == size && freed->page_size == alignment &&
+            !sysmem_alias_va_conflicts(freed->addr, size)) { slot = i; again = 1; break; }
+        if (slot < 0 || (!freed->addr && g_sys_mem_allocs[slot].addr)) slot = i;   /* one that was never used, if there is one */
+    }
+    uint32_t address = again ? g_sys_mem_allocs[slot].addr
+                             : VM_ALIGN_UP(g_sys_mem_bump_ptr ? g_sys_mem_bump_ptr : SYS_MEM_ALLOC_BASE, alignment);
+    while (!again && address <= SYS_MEM_ALLOC_END - size &&
            sysmem_alias_va_conflicts(address, size)) address += alignment;
     if (address > SYS_MEM_ALLOC_END - size) {
         bump_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
-    int slot = -1;
-    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++)
-        if (!g_sys_mem_allocs[i].active) { slot = i; break; }
     if (slot < 0) {
         bump_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
@@ -109,8 +118,13 @@ static int64_t memory_allocate(uint32_t size, uint32_t flags,
         bump_unlock();
         return (int64_t)rc;
     }
-    extern void sysmem_alias_record(uint32_t, uint32_t);
-    sysmem_alias_record(address, size);
+    if (again) {
+        memset(vm_to_host(address), 0, size);   /* new memory is zero */
+    } else {
+        extern void sysmem_alias_record(uint32_t, uint32_t);
+        sysmem_alias_record(address, size);
+        g_sys_mem_bump_ptr = address + size;
+    }
     sys_mem_alloc_info* allocation = &g_sys_mem_allocs[slot];
     allocation->addr = address;
     allocation->size = size;
@@ -119,7 +133,6 @@ static int64_t memory_allocate(uint32_t size, uint32_t flags,
     allocation->active = 1;
     s_total_allocated += size;
     if (container) container->used_size += size;
-    g_sys_mem_bump_ptr = address + size;
     if (addr_out) write_be32(addr_out, address);
     bump_unlock();
     fprintf(stderr, "[sys_memory] allocate -> 0x%08X\n", address);
