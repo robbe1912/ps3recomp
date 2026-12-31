@@ -821,7 +821,11 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
      * Reserve two 1-MB pages per port so reopening reuses its own storage. */
     u32 guest_buf = 0x58000000u + (u32)found * 0x200000u;
     u32 guest_ridx = guest_buf + 0x100000u;
-    if (vm_commit(guest_buf, 0x200000u) != CELL_OK) {
+    /* An allocation of the title can lie 0x05000000 below this buffer. Without
+     * the record each block that the SPU mixer writes here went there instead:
+     * the port stayed silent, and 64 KB of the title's memory were overwritten. */
+    extern int sysmem_alias_own(uint32_t addr, uint32_t size);
+    if (!sysmem_alias_own(guest_buf, 0x200000u) || vm_commit(guest_buf, 0x200000u) != CELL_OK) {
         port->in_use = 0;
         mutex_unlock(&s_audio_mutex);
         return CELL_AUDIO_ERROR_AUDIOSYSTEM;

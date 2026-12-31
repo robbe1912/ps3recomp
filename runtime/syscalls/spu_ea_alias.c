@@ -63,6 +63,41 @@ static int spu_alias_in_table(uint32_t ea)
     return 0;
 }
 
+/* Guest memory that the runtime places itself, outside of every container: the
+ * buffers of the audio ports. It has no alias image, and it is not the image
+ * of an allocation, also when one lies 0x05000000 below it. */
+#define SPU_ALIAS_OWN_MAX 16
+static spu_alias_range s_own[SPU_ALIAS_OWN_MAX];
+static _Atomic int     s_own_n;
+
+static int spu_alias_own_overlaps(uint32_t addr, uint32_t size)
+{
+    const int count = atomic_load_explicit(&s_own_n, memory_order_acquire);
+    for (int i = 0; i < count; i++)
+        if (addr < s_own[i].addr + s_own[i].size && s_own[i].addr < addr + size)
+            return 1;
+    return 0;
+}
+
+/* Records such memory. The same range again changes nothing. Returns 0 when the
+ * table is full or the range is not above the window of the page answers. */
+int sysmem_alias_own(uint32_t addr, uint32_t size)
+{
+    if (!size || addr < 0x50000000u || addr + size < addr) return 0;
+    int known = 0;
+    spu_alias_record_lock();
+    const int count = atomic_load_explicit(&s_own_n, memory_order_relaxed);
+    for (int i = 0; i < count; i++) known |= s_own[i].addr == addr && s_own[i].size == size;
+    if (!known && count < SPU_ALIAS_OWN_MAX) {
+        s_own[count].addr = addr;
+        s_own[count].size = size;
+        atomic_store_explicit(&s_own_n, count + 1, memory_order_release);
+        known = 1;
+    }
+    spu_alias_record_unlock();
+    return known;
+}
+
 /* Per-page answers for the window the PPU fast path sends here.
  *
  * Every lifted guest access in [0x45000000, 0x50000000) calls
@@ -196,7 +231,7 @@ uint32_t sysmem_spu_alias_fixup(uint32_t ea)
         if (state == SPU_ALIAS_PAGE_IDENTITY) return ea;
         if (state == SPU_ALIAS_PAGE_ALIAS) return prim;
     }
-    if (spu_alias_in_table(prim) && !spu_alias_in_table(ea)) return prim;
+    if (spu_alias_in_table(prim) && !spu_alias_in_table(ea) && !spu_alias_own_overlaps(ea, 1u)) return prim;
     return ea;
 }
 
@@ -209,6 +244,7 @@ uint32_t sysmem_spu_alias_fixup(uint32_t ea)
  * block's image was an impossible layout and made every EA in it ambiguous. */
 int sysmem_alias_va_conflicts(uint32_t addr, uint32_t size)
 {
+    if (spu_alias_own_overlaps(addr, size)) return 1;    /* the runtime uses it */
     const int count = atomic_load_explicit(&s_alias_n, memory_order_acquire);
     for (int i = 0; i < count; i++) {
         uint32_t a = s_alias[i].addr, b = a + s_alias[i].size;
