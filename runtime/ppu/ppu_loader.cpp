@@ -34,6 +34,7 @@
 #endif
 
 #include "ppu_tls.h"   /* PPU_THREAD_LOCAL, without a second ppu_context */
+#include "ppu_flat_lookup.h"
 #define PPU_NO_INLINE_LOADS   /* this file defines the out-of-line accessors */
 #include "ppu_recomp.h"
 #include "ps3emu/ppu_function_registry.h"
@@ -2276,6 +2277,7 @@ typedef ps3emu_ppu_function ppu_fn;
 static uint32_t g_addr[PPU_HASH_SIZE];
 static ppu_fn   g_fn[PPU_HASH_SIZE];
 static uint32_t g_fn_count = 0;
+static PpuFlatTable g_fn_flat;
 
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
@@ -2284,8 +2286,9 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
     /* Bounded probe: never loop past the whole table. A full table (function
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return; }
-        if (g_addr[i] == a) { g_fn[i] = fn; return; } /* overwrite */
+        if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++;
+                                  ppu_flat_put(&g_fn_flat, a, (void*)fn); return; }
+        if (g_addr[i] == a) { g_fn[i] = fn; ppu_flat_put(&g_fn_flat, a, (void*)fn); return; } /* overwrite */
         i = (i + 1) & PPU_HASH_MASK;
     }
     static int warned = 0;
@@ -2335,6 +2338,7 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
 
 static ppu_fn ppu_lookup(uint32_t a)
 {
+    if (void* f = ppu_flat_get(&g_fn_flat, a)) return (ppu_fn)f;
     uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
         if (g_fn[i] == nullptr) return nullptr;
